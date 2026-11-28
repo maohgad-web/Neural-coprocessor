@@ -1015,7 +1015,11 @@ struct depth_lane_t
     unsigned width, height, format, row_pitch;
     unsigned slot;
 };
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx);
+// [S1d 2026-11-25] `why` (optional) names WHICH door refused: 1 not armed, 2 lock busy, 3 lane torn
+// down, 4 lane empty, 5 slot already filled this frame, 6 the callback refused. It exists because the
+// lump "stream not live, lane busy or slot already filled" could not be attributed, and 10% of a run's
+// depth attempts land there. Log-only; passing nullptr changes nothing.
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why = nullptr);
 
 // Bridge thread, once per present. Consumes whatever the fence says has
 // arrived, checks each seal, and prints the summary once the producer has

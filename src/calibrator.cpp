@@ -59,6 +59,7 @@
 #include "../ext/ngx/nvsdk_ngx.h"
 #include "../ext/ngx/nvsdk_ngx_defs_dlssg.h"   // D2.0 NR step one: frame generation's public parameter names
 #include "depth_src.hpp"   // R376: the game's own depth at the DLSS evaluate. Off unless DepthSource=1
+#include <vector>
 
 namespace mgpu
 {
@@ -189,11 +190,22 @@ std::atomic<unsigned long long> g_gpa_calls{0};    // GetProcAddress seen
 std::atomic<unsigned long long> g_resolved{0};     // times NGX eval handed out
 std::atomic<unsigned long long> g_evals{0};        // evaluates intercepted
 std::atomic<unsigned long long> g_captures{0};     // evaluates we read
+// [N1-b 2026-11-25] ... of which this many came from the game's FRAME GENERATOR (id 11). Its block is not a
+// scene declaration: on a title that upscales with FSR it is the only NGX evaluate, and counting it as a scene
+// capture made the FSR route stand down for the whole run (measured 22:00: published 524, then 0 for 40 s,
+// yielded fg=1152 scene=1). The one-writer rule reads scene_captures() - fg_captures().
+std::atomic<unsigned long long> g_fg_captures{0}; // evaluates read from the frame generator (not a scene table)
 // R283: the thread of the evaluates capture() reads (own_reflex's thread guard).
 std::atomic<unsigned long> g_eval_tid_first{0}, g_eval_tid_last{0};
 std::atomic<unsigned>      g_eval_tid_changes{0};
 std::atomic<unsigned long long> g_creates{0};      // CreateFeature seen
 std::atomic<unsigned long long> g_releases{0};     // R183: ReleaseFeature seen
+// [R141o 2026-11-25] The game's own frame-generation contract, independent of fgmap/NRFrameFilter:
+// the DLSS-G feature is NGX feature id 11. Declared at CreateFeature, "in use" while that handle
+// evaluates. SignalAt=3 reads game_fg_active().
+std::atomic<unsigned long long> g_game_fg_handle{0};
+std::atomic<unsigned long long> g_game_fg_last_ms{0};
+std::atomic<bool> g_game_fg_declared{false};
 std::atomic<unsigned long long> g_unlatches{0};    // R180: latched handles freed
 std::atomic<unsigned long long> g_relatches{0};    // R180: freed slots reused
 std::atomic<unsigned long long> g_latch_refused{0};// R180: set full, handle dropped
@@ -514,7 +526,41 @@ bool get_f(const NVSDK_NGX_Parameter *p, const char *k, float &out)
     return true;
 }
 
-void capture(const NVSDK_NGX_Parameter *p)
+// ---- [DF-19 2026-11-25] TWO PROVIDERS, ONE FRAME, ONE TABLE: MERGE, DO NOT CLOBBER ----
+//
+// The FFX route already published into this table (alt_ffx_hook.cpp calls publish_external), so the
+// storage was shared all along - but whoever wrote last won. Measured on the FSR lane that same day:
+// the FSR upscale call declared mvec=0x13ea2a4090 every frame ([R381]), and the game's NGX feature -
+// a different one, evaluated later in the same frame - published a table without KEY_MVEC, so
+// [R139b] read declared=0x0 in 14 of 17 samples while the contract had been sitting right there.
+//
+// THE RULE: a provider may ADD to this frame's table, never clear a key another provider measured for
+// the same frame. Clearing would need a provider that knows the key is gone, which neither of them
+// does - both read an optional parameter block. The merged keys are the ones a consumer acts on: the
+// resources, the render extent, and the vector scale.
+static void store_table(table t)
+{
+    const table prev = g_tbl;
+    if ((g_seq.load(std::memory_order_relaxed) & 1u) == 0u && prev.frame == t.frame)
+    {
+        if ((t.have & KEY_COLOR) == 0u && (prev.have & KEY_COLOR) != 0u) { t.color = prev.color; t.have |= KEY_COLOR; }
+        if ((t.have & KEY_DEPTH) == 0u && (prev.have & KEY_DEPTH) != 0u) { t.depth = prev.depth; t.have |= KEY_DEPTH; }
+        if ((t.have & KEY_MVEC) == 0u && (prev.have & KEY_MVEC) != 0u) { t.mvec = prev.mvec; t.have |= KEY_MVEC; }
+        if ((t.have & KEY_OUTPUT) == 0u && (prev.have & KEY_OUTPUT) != 0u) { t.output = prev.output; t.have |= KEY_OUTPUT; }
+        if ((t.have & KEY_MV_SCALE) == 0u && (prev.have & KEY_MV_SCALE) != 0u)
+        { t.mv_scale_x = prev.mv_scale_x; t.mv_scale_y = prev.mv_scale_y; t.have |= KEY_MV_SCALE; }
+        if ((t.have & KEY_RENDER_EXT) == 0u && (prev.have & KEY_RENDER_EXT) != 0u)
+        { t.render_w = prev.render_w; t.render_h = prev.render_h; t.have |= KEY_RENDER_EXT; }
+    }
+    // Publish. Odd sequence while the fields are in flux.
+    g_seq.fetch_add(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_tbl = t;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_seq.fetch_add(1u, std::memory_order_release);
+}
+
+void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
 {
     if (p == nullptr) return;
 
@@ -576,12 +622,18 @@ void capture(const NVSDK_NGX_Parameter *p)
         t.have |= KEY_SUBRECTS;
     }
 
-    // Publish. Odd sequence while the fields are in flux.
-    g_seq.fetch_add(1u, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_tbl = t;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_seq.fetch_add(1u, std::memory_order_release);
+    // [DF-19] this table came from the game's NGX evaluate; store_table merges it with anything the
+    // FFX route already published for this same frame instead of clearing those keys.
+    //
+    // [N1-c 2026-11-25] EXCEPT WHEN IT CAME FROM THE FRAME GENERATOR. Measured 22:17 (N1-b): the FSR route
+    // published every frame (3566/3566), yet 5 of 29 [R139b] samples read `declared mvec=0x0 src=ngx` while the
+    // lane's last copy was still the contract's handle. The merge above only fires when the frame stamp is
+    // identical, and the frame generator's evaluate lands on a different stamp often enough to clear the key.
+    // Its block is not a scene table (22:17 [R101] read have=0x100, every resource zero), so it is read and
+    // counted but never published. The counters keep counting it: [R381]'s fg_captures and scene_nonfg depend
+    // on the increment below, not on this store.
+    t.src = 1u;
+    if (!from_fg) store_table(t);
 
     // R283: which thread evaluates the game's scene. One thread-id read and
     // one load per capture; the stores run only when the thread changes.
@@ -600,6 +652,7 @@ void capture(const NVSDK_NGX_Parameter *p)
     }
 
     g_captures.fetch_add(1, std::memory_order_relaxed);
+    if (from_fg) g_fg_captures.fetch_add(1ull, std::memory_order_relaxed);   // [N1-b] after g_captures, so fg <= captures always
     g_cost_ns.fetch_add((unsigned long long)((double)(qpc() - t0) * g_qpc_to_ns),
                         std::memory_order_relaxed);
 }
@@ -677,6 +730,11 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 {
     g_evals.fetch_add(1, std::memory_order_relaxed);
 
+    // [R141o] the game's DLSS-G feature: one atomic compare, no lock.
+    const bool is_fg = (h != nullptr &&
+                        (unsigned long long)(uintptr_t)h == g_game_fg_handle.load(std::memory_order_relaxed));
+    if (is_fg) g_game_fg_last_ms.store(GetTickCount64(), std::memory_order_relaxed);
+
     // D2.0 NR step one. Off: one load.
     if (mgpu::fgmap::on()) fgmap_tap(h, p);
 
@@ -710,7 +768,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 
         if (take)
         {
-            capture(p);
+            capture(p, is_fg);
 
             // ---- R106: THE COPY, TAKEN HERE INSTEAD OF AT A BARRIER ----
             // Before the real evaluate runs, because the game has finished
@@ -721,7 +779,25 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
             // make auto identical to on and there would be no fallback, just
             // a second name for the same setting.
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
-            if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
+            // ---- [A-arm 2026-11-23] WHICH ROUTE IS THE LANE'S LAST WRITER ----
+            //
+            // Measured: 0.5.1's lane probe read the TRANSPORT SOURCE handle ([R71] == [R486] h),
+            // while this tree reads the CONTRACT handle ([R139b] SAME=yes, [R486] h == declared) -
+            // because this copy runs after the barrier route's copy every frame and overwrites it.
+            // MVecContract=0 turns it off, which restores the order the two-day run delivered.
+            if (ec == 1 && !mgpu::t119::mvec_contract() && cl != nullptr && g_mvec_hook_fn != nullptr)
+            {
+                static bool said_off = false;
+                if (!said_off)
+                {
+                    said_off = true;
+                    mgpu::diag::warn("[MGPU][R106c] MVecContract=0: the contract's evaluate copy is DISABLED, so the "
+                                     "vector lane's last writer is the BARRIER route (the census/transport source) - the "
+                                     "0.5.1 delivery order. [R139b] should now read SAME=no, and [R486] h should equal "
+                                     "[R71] TRANSPORT SOURCE.");
+                }
+            }
+            else if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
             {
                 // ---- R106b: ONCE PER FRAME, AND ONLY THE SUPERSAMPLING
                 //      FEATURE. THIS IS WHAT WAS CORRUPTING THE PICTURE ----
@@ -1061,6 +1137,12 @@ NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
     }
     const NVSDK_NGX_Result r = g_real_create(cl, id, p, out);
     after_create(id, p, out, r);   // R232: the post-call block, moved verbatim to after_create above
+    if (id == NVSDK_NGX_Feature_FrameGeneration && r == NVSDK_NGX_Result_Success &&
+        out != nullptr && *out != nullptr)
+    {
+        g_game_fg_handle.store((unsigned long long)(uintptr_t)*out, std::memory_order_relaxed);
+        g_game_fg_declared.store(true, std::memory_order_relaxed);
+    }
     return r;
 }
 
@@ -2161,6 +2243,18 @@ bool game_ngx_init_seen()
     return g_game_init_entered.load(std::memory_order_acquire) != 0ull;
 }
 
+bool game_fg_declared()
+{
+    return g_game_fg_declared.load(std::memory_order_relaxed);
+}
+
+bool game_fg_active()
+{
+    if (!g_game_fg_declared.load(std::memory_order_relaxed)) return false;
+    const unsigned long long t = g_game_fg_last_ms.load(std::memory_order_relaxed);
+    return t != 0ull && (GetTickCount64() - t) <= 100ull;   // the game evaluates it every rendered frame
+}
+
 int eval_copy_mode()
 {
     return g_eval_copy_mode.load(std::memory_order_relaxed);
@@ -2174,6 +2268,11 @@ unsigned long long eval_copies()   // R280o
 unsigned long long scene_captures()   // R281
 {
     return g_captures.load(std::memory_order_relaxed);
+}
+
+unsigned long long fg_captures()      // [N1-b] the subset of scene_captures() that came from the frame generator
+{
+    return g_fg_captures.load(std::memory_order_relaxed);
 }
 
 bool installed()   // R281
@@ -2775,11 +2874,11 @@ bool publish_external(table t)
     g_contract_frames.fetch_add(1ull, std::memory_order_relaxed);
     t.frame = g_frames.load(std::memory_order_relaxed);
     t.evals = g_evals.load(std::memory_order_relaxed);
-    g_seq.fetch_add(1u, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_tbl = t;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_seq.fetch_add(1u, std::memory_order_release);
+    // [DF-19 2026-11-25] SAME TABLE, SAME MERGE RULE, AND NOW LABELLED. The FFX upscale call is the
+    // provider that actually drove this frame's guides; labelling it lets [R139b] and any future
+    // consumer tell it apart from a DLSS evaluate's table.
+    t.src = 2u;
+    store_table(t);
     g_captures.fetch_add(1, std::memory_order_relaxed);
     return true;
 }
