@@ -12293,6 +12293,8 @@ namespace {
         for (unsigned di = 0; di < 2; ++di)
             if (s.tex_depth[di] != nullptr)
             { s.tex_depth[di]->Release(); s.tex_depth[di] = nullptr; }
+        if (s.tex_depth_keep != nullptr) { s.tex_depth_keep->Release(); s.tex_depth_keep = nullptr; }   // [DF-11]
+        s.depth_keep_f = 0ull;
         s.mvec_dirty = true;
         s.mvec_in_read = false;
         if (s.tex_pong != nullptr) { s.tex_pong->Release(); s.tex_pong = nullptr; }
@@ -15513,6 +15515,13 @@ namespace
                 h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
                              D3D12_RESOURCE_FLAG_NONE,
                              D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_depth[1]);
+            // [DF-11 / DepthCarry, 0.5.1 parity] one more of the same size: the last depth from the game's
+            // declaration. Created always so DepthCarry can be flipped between runs without a rebuild.
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.depth_w, s.depth_h, (DXGI_FORMAT)s.depth_format,
+                             D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, &s.tex_depth_keep);
+            s.depth_keep_f = 0ull;
         }
 
         // ---- R78: the MVec pair, at the GAME'S velocity size and format ----
@@ -24459,6 +24468,17 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         s.depth_unpacks, s.depth_bound, s.depth_skipped,
                         s.depth_inverted, s.depth_flag_disagree);
                     mgpu::diag::info(line);
+                    // [DF-11 / DepthCarry] the carry's three outcomes, same period as the route line.
+                    {
+                        char cl[300];
+                        snprintf(cl, sizeof cl,
+                                 "[MGPU][R809c] DEPTH CARRY: kept=%llu used=%llu stale=%llu | DepthCarry=%u "
+                                 "keep_f=%llu f=%llu. used>0 with stale small means the delivered depth is one "
+                                 "convention; used=0 everywhere means the key is off or the keep never filled.",
+                                 s.depth_carry_kept, s.depth_carry_used, s.depth_carry_stale,
+                                 s.depth_carry_on, s.depth_keep_f, f);
+                        mgpu::diag::info(cl);
+                    }
                 }
             }
 
