@@ -832,7 +832,9 @@ namespace mgpu::psimple
                 fg_write(0, 0, 2);
                 // [HOT 2026-11-28] off is live, not just the ini key. The feature stays armed; the
                 // next pair onward presents real frames at 1x with no re-arm and no chain change.
-                // [G/0.6.0] No live off in this build: FrameGen is read at arm only.
+                // [HUD/HOT 2026-11-29] this pair IS in this build again (fg::ui_set_enabled), so the
+                // radio is live exactly as the old panel had it.
+                if (mgpu::fg::on()) mgpu::fg::ui_set_enabled(false);
             }
         }
 
@@ -849,9 +851,15 @@ namespace mgpu::psimple
             if (ImGui::RadioButton(L("ui.fgopt", label, id).c_str(), c_fg == fg && c_be == be && c_mul == mul))
             {
                 fg_write(fg, be, mul);
-                // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch.
-                // [G/0.6.0] No ui_set_enabled / ui_set_mult here: the multiplier goes live through
-                // FGMulti + FGLive=1 written above, which is the path 0.6.0 actually has.
+                if (fg == 4)
+                {
+                    // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch.
+                    // [HUD/HOT 2026-11-29] ON is live (fg::ui_set_enabled). The multiplier stays on the
+                    // FGMulti + FGLive=1 path 0.6.0 actually has; fg::ui_set_mult is the pacing block's
+                    // on-demand texture growth and is NOT in this build, so the ceiling is what the arm
+                    // prepared (g_mult_armed = FGMulti at launch).
+                    if (mgpu::fg::on()) mgpu::fg::ui_set_enabled(true);
+                }
             }
         }
 
@@ -866,10 +874,13 @@ namespace mgpu::psimple
             else if (be != 1)
                 ImGui::TextDisabled("%s: %s", tag, T("ui.fg_notbuilt",
                     "RECORDED, NOT BUILT in this build - DLSS-G keeps running, see [R341]").c_str());
-            else if (armed)
+            else if (armed && mgpu::fg::ui_enabled())
                 ImGui::TextDisabled("%s: %s %d%s", tag,
-                    T("ui.fg_live", "live multiplier via FGMulti+FGLive=1 at the next pair: armed").c_str(),
+                    T("ui.fg_live", "live: on/off now, multiplier at the next pair, armed").c_str(),
                     c_mul, T("ui.fg_x", "x").c_str());
+            else if (armed)
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_hot_off",
+                    "generation OFF live (feature still armed) - click 2x/3x/4x to resume").c_str());
             else
                 ImGui::TextDisabled("%s: %s", tag, T("ui.fg_restart",
                     "takes effect next launch (the feature is not armed this run)").c_str());
@@ -1046,12 +1057,24 @@ namespace mgpu::psimple
             // 0.6.0) still tells the operator whether the feature is armed THIS run, which is what
             // decides whether the tick can matter before the next launch.
             const bool armed = mgpu::fg::on();
-            bool on = (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
+            bool on = armed ? mgpu::fg::ui_enabled()
+                            : (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
             if (ImGui::Checkbox(L("ui.fg1_live", "on", "fg1_live").c_str(), &on))
-                (void)mgpu::gpu1::ui_ini_write("FrameGen", on ? 4 : 0);
+            {
+                if (on)
+                {
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
+                    if (armed) mgpu::fg::ui_set_enabled(true);
+                }
+                else
+                {
+                    if (armed) mgpu::fg::ui_set_enabled(false);
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+                }
+            }
             ImGui::SameLine();
             ImGui::TextDisabled("%s", armed
-                ? T("ui.fg1_live_hint", "armed this run; on/off takes effect next launch").c_str()
+                ? T("ui.fg1_live_hint", "live; no restart, no re-arm").c_str()
                 : T("ui.fg1_arm_hint", "not armed - takes effect next launch").c_str());
         }
         void row_pass_best()

@@ -74,6 +74,8 @@ struct set_t
 std::atomic<bool> g_on{false};
 // [HUD 2026-11-28] during-play readout (fg_hud.hpp), same switch as fg_ours: FgHud=0 turns it off.
 std::atomic<bool> g_hud{true};
+// [HOT 2026-11-28] live generation switch, the author's module's counterpart of fg_ours::ui_set_enabled.
+std::atomic<bool> g_hot{true};
 bool g_armed = false;
 arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
@@ -1276,6 +1278,13 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         ++g_nomv;   // no vectors (or depth) this frame: the real frame alone; the next pair resets
         g_last_fid = 0ull;
     }
+    else if (!g_hot.load(std::memory_order_relaxed))
+    {
+        // [HOT 2026-11-28] live OFF: the real frame is already copied above, so the pacing thread
+        // presents it normally; no Evaluate, no generated frame. The pair history is dropped, so
+        // switching back on starts a fresh pair. Same contract as fg_ours' ui_set_enabled.
+        g_last_fid = 0ull;
+    }
     else
     {
         const unsigned long long fid = ++g_fid;
@@ -1912,6 +1921,28 @@ void ui_set_hud(bool on)
 bool ui_hud()
 {
     return g_hud.load(std::memory_order_relaxed);
+}
+
+// [HOT 2026-11-28] live generation switch. Turning it off does not release the feature or re-arm:
+// record() keeps copying the real frame and the pacing thread keeps presenting, so the picture
+// continues at 1 frame per source with no stall. Turning it on again resets the pair history.
+void ui_set_enabled(bool on)
+{
+    const bool was = g_hot.exchange(on, std::memory_order_acq_rel);
+    if (was == on) return;
+    char l[260];
+    if (on && !g_on.load(std::memory_order_relaxed))
+        snprintf(l, sizeof l,
+                 "[MGPU][R341] hot switch: frame generation ON requested, but the feature is not armed in this "
+                 "session (FrameGen was not 4 at arm). It takes effect on the NEXT launch; nothing was re-armed.");
+    else
+        snprintf(l, sizeof l, "[MGPU][R341] hot switch: frame generation %s (live; no re-arm, no chain change).",
+                 on ? "ON" : "OFF");
+    mgpu::diag::info(l);
+}
+bool ui_enabled()
+{
+    return g_hot.load(std::memory_order_relaxed) && g_on.load(std::memory_order_relaxed);
 }
 
 int ui_get(int what)
