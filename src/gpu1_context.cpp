@@ -22850,6 +22850,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // correct.
     ID3D12Resource *dsrc = nullptr;
     bool depth_ok = false;
+    s.depth_route_kind[slot] = 0u;   // [DF-11] which route this frame's depth took; the carry reads it
     if (s.depth_mode != 0)
     {
         // R376: the game's own depth already landed in this slot (DepthSource; with the key absent the flag is
@@ -22857,6 +22858,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         if (s.depth_bytes != 0 && s.depth_eval_valid[slot].load(std::memory_order_acquire) != 0u)
         {
             depth_ok = true;
+            s.depth_route_kind[slot] = 2u;   // [DF-11] the game's own declaration
             mgpu::depthsrc::note_sealed();
         }
         else if (depth_handle != 0 && s.depth_bytes != 0)
@@ -22873,6 +22875,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 (unsigned)dd.Format == s.depth_format)
             {
                 depth_ok = true;
+                s.depth_route_kind[slot] = 1u;   // [DF-11] the tap
             }
             else
             {
