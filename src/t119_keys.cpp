@@ -37,6 +37,10 @@ void load(const char *b, std::size_t n)
 {
     if (b == nullptr) return;
     g_shs.store(is1(b, n, "SceneHandleSet"), std::memory_order_relaxed);
+    {
+        const char *mc = val(b, n, "MVecContract");
+        g_mvcopy.store(mc == nullptr || atoi(mc) != 0, std::memory_order_relaxed);
+    }
     g_fdiag.store(is1(b, n, "FeatureDiag"), std::memory_order_relaxed);
 
     // ---- temporal / jitter (Dom's T1.9-T1.11). Same meanings as his keys. ----

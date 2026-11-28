@@ -580,7 +580,14 @@ namespace
         if (cnt0 > 1000ull && e0 >= still)
         {
             ++g_sw_cur.motion;
-            g_sw_cur.ratio_sum += (e0 > 0.0) ? eb / e0 : 1.0;
+            // [N2-e 2026-11-25] CLAMP. Measured 22:50: setting #4 printed a score of 8.7e200 - the per-probe
+            // ratio eb/e0 explodes when the reconstruction's error is huge or e0 is microscopic, and one such
+            // probe swamps a whole setting's average (the other four probes of that setting were ~1.0). A ratio
+            // above 10 carries no information: "far worse than none" is all it can mean. The average is what
+            // the pin decision reads, so a single outlier must not own it.
+            double r = (e0 > 0.0) ? eb / e0 : 1.0;
+            if (!(r >= 0.0) || r > 10.0) r = 10.0;
+            g_sw_cur.ratio_sum += r;
             if (eb > e0 * 1.10) ++g_sw_cur.worse;
         }
         if (decisive) { ++g_sw_cur.decisive; if (bestc >= 0 && bestc < 13) ++g_sw_cur.win[bestc]; }
@@ -23264,6 +23271,9 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
         if (t_tap_copy_scope) ++s.mvec_copies_tap;   // R280o: same point, same condition, so tap <= copies
         else ++s.mvec_copies_own;                     // R289: counted directly - no subtraction, no fake delivery
     }
+    s.mvec_slot_src[slot].store(mvec_handle, std::memory_order_relaxed);   // [C2/O6] the slot's writer
+    s.mvec_fresh_slot.store(slot, std::memory_order_relaxed);            // [C3a] the carry anchor
+    s.mvec_fresh_f.store(s.produced_a.load(std::memory_order_acquire) + 1ull, std::memory_order_relaxed);
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
     if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
     // D2.0 NR step one: record that this slot got its copy. Off: one load.
@@ -23301,23 +23311,28 @@ void stream_mvec_copy_declared(void *cmd_list_v, unsigned long long mvec_handle,
 // R376 (0.5.1 discovery): the door depth_src.cpp records the game's own depth through. The guard is
 // stream_mvec_copy's, for the same reasons (R88): mvec_live is cleared under mvec_cs before gxfer is freed, so
 // while this holds the lock with the flag set the buffer and the lane geometry are final. Nothing here waits.
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx)
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why)
 {
     stream_state &s = str();
-    if (fn == nullptr || !s.mvec_live.load(std::memory_order_acquire)) return false;
+    // [S1d 2026-11-25] WHY, ONE NUMBER PER DOOR. depth_src.cpp used to report the last of these three
+    // refusals as one lump ("stream not live, lane busy or slot already filled"), so 10% of a run's
+    // depth attempts could not be attributed. Codes: 1 not armed, 2 lock busy, 3 lane torn down,
+    // 4 lane empty, 5 slot already filled this frame, 6 the callback refused (its own reason).
+    if (why != nullptr) *why = 0;
+    if (fn == nullptr || !s.mvec_live.load(std::memory_order_acquire)) { if (why) *why = 1; return false; }
     std::unique_lock<std::mutex> lk(s.mvec_cs, std::try_to_lock);
-    if (!lk.owns_lock()) return false;
-    if (!s.mvec_live.load(std::memory_order_relaxed)) return false;
-    if (s.gxfer == nullptr || s.depth_mode == 0 || s.depth_bytes == 0) return false;
+    if (!lk.owns_lock()) { if (why) *why = 2; return false; }
+    if (!s.mvec_live.load(std::memory_order_relaxed)) { if (why) *why = 3; return false; }
+    if (s.gxfer == nullptr || s.depth_mode == 0 || s.depth_bytes == 0) { if (why) *why = 4; return false; }
     const unsigned slot = (unsigned)(s.produced_a.load(std::memory_order_acquire) % stream_state::RING);
-    if (s.depth_eval_valid[slot].load(std::memory_order_relaxed) != 0u) return false;   // one copy per frame: the first
+    if (s.depth_eval_valid[slot].load(std::memory_order_relaxed) != 0u) { if (why) *why = 5; return false; }   // one copy per frame: the first
     depth_lane_t ln{};
     ln.dst = mgpu::stage::dst(s.gxfer);   // R333: same layout either way
     ln.offset = (UINT64)slot * s.slot_bytes + s.depth_off;
     ln.width = s.depth_w; ln.height = s.depth_h; ln.format = s.depth_format;
     ln.row_pitch = (unsigned)s.depth_fp.Footprint.RowPitch;
     ln.slot = slot;
-    if (!fn(ctx, ln)) return false;
+    if (!fn(ctx, ln)) { if (why) *why = 6; return false; }
     s.depth_eval_valid[slot].store(1u, std::memory_order_release);
     return true;
 }
@@ -24591,7 +24606,8 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         "frame(s) | consumer: "
                         "seals seen valid=%llu invalid=%llu contract mismatches=%llu flag "
                         "disagreements=%llu | region %ux%u fmt=%u pitch=%u bytes=%llu at slot "
-                        "offset %llu of %llu | GPU 1: unpacked=%llu bound=%llu skipped=%llu, "
+                        "offset %llu of %llu | GPU 1: unpacked=%llu bound=%llu skipped=%llu "
+                        "(bound-fresh=%llu bound-keep=%llu keep-age 1/2/3+=%llu/%llu/%llu), "
                         "scale=(%.3f, %.3f). %.1f%% of sealed frames carried vectors. COPIES IS "
                         "THE ONE TO WATCH: it counts frames where the bind hook fired and a copy "
                         "was recorded. If it stays at zero the probe published a handle nobody "
@@ -27100,7 +27116,17 @@ void stream_poll()
                 // extract never earns one (Far Cry 6), the zero field is what DLSS-NR gets - from the first evaluate,
                 // not after a judge stepped aside from strobing vectors. The copies and the probes carry on so the
                 // verdict can still arrive. The tap path (Skyrim) and contract titles are not on this branch.
-                const bool r311e_zero = s.r309_aside || (g_mvec_x_active.load(std::memory_order_relaxed) && s.x_verdicts == 0u);
+                //
+                // [N2-d 2026-11-25] EXCEPT DURING THE SWEEP. Measured 22:39 (TSR, MVecSource=1, MVecSweep=1):
+                // [R78] read bound=0 in all 30 samples while copies=8703, unpacked=8686 - the model never bound a
+                // field. Cause: this gate holds the model on the synthetic zero field until x_verdicts > 0, and the
+                // verdict path is disabled while the sweep runs (line ~26454, `!sw_on`). So the sweep fed settings
+                // that nobody - not the model, not the eye - could see, and a zero field means no reprojection at
+                // all: exactly the flicker the operator reported at slow camera motion. With the sweep on, bind
+                // what the sweep feeds; the zero field still guards the normal path until the judge has a verdict.
+                const bool r311e_zero = s.r309_aside ||
+                    (g_mvec_x_active.load(std::memory_order_relaxed) && s.x_verdicts == 0u &&
+                     !g_sweep_on.load(std::memory_order_relaxed));
                 if (s.mvec_mode == 3 && r311e_zero && !s.r309_zero_ready &&
                     s.tex_mvec != nullptr && s.mvec_cpu != nullptr && s.mvec_up != nullptr)
                 {
@@ -27703,7 +27729,7 @@ void stream_poll()
                         // motion while frame generation is active (fg_frac is
                         // 1.0 otherwise). With a thinned frame before this one
                         // mv_el is 2 and the product is one rendered step.
-                        const float mv_k = cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single
+                        const float mv_k = cv_here ? 1.0f : ((t119_temporal && !own_el) ? tdec.mv_k : mv_el) * fg_frac * s.vec_fresh_frac;   // R217 / R300a1: tdec.mv_k == mv_el unless TemporalMV=single; [OURS] FreshFrac
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
                         if (jout.apply)   // R300a7 (JitterSlot=1 only): the SLOT delta replaces R104's for this evaluate
@@ -27748,9 +27774,18 @@ void stream_poll()
                         // cannot drift apart. Bounded to the reuse window: a
                         // kept copy older than two rendered frames falls
                         // through to R61's unset below.
+                        //
+                        // [OURS 2026-11-24] With KeepCarry=1 the first sentence of the
+                        // paragraph above no longer applies: the branch also fires when
+                        // our own frame generation is OFF and the fgmap is not acting,
+                        // which is the point - the carry is then exactly "this frame has
+                        // no fresh field, hand it the last good one", and KeepFrac decides
+                        // how much of it to hand. That is a diagnostic mode, not the
+                        // shipped behaviour: default KeepCarry=0 keeps this branch on the
+                        // author's gate byte for byte.
                         s.nr_params->Set("DLSSNR.MVec", s.tex_mvec_keep);
                         mgpu::calibrator::override_scale(s.mvec_scale_x, s.mvec_scale_y);   // R105
-                        const float mv_k = mv_el * fg_frac;
+                        const float mv_k = mv_el * fg_frac * s.vec_keep_frac;   // [OURS] KeepFrac: signed, so a negative value tests the other side of the interval
                         s.nr_params->Set("DLSSNR.MVecScaleX", s.mvec_scale_x * mv_k);
                         s.nr_params->Set("DLSSNR.MVecScaleY", s.mvec_scale_y * mv_k);
                         mgpu::calibrator::apply_jitter_offset(s.nr_params, s.mvec_scale_x, s.mvec_scale_y);   // R104
@@ -27764,7 +27799,16 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.MVecSubrectHeight", p2r_in
                             ? (unsigned int)(((unsigned long long)rh * s.mvec_h) / s.height)
                             : (unsigned int)s.mvec_h);
-                        if (pi == 0 && sk == 0) { ++s.mvec_bound; mgpu::fgmap::on_reuse(); }
+                        if (pi == 0 && sk == 0)
+                        {
+                            ++s.mvec_bound; s.mvec_bound_a.store(s.mvec_bound, std::memory_order_relaxed);
+                            ++s.mvec_bound_keep;   // [R78] the keep half of the same counter
+                            const unsigned long long keep_age = f - s.mvec_keep_f;
+                            if (keep_age <= 1ull) ++s.mvec_keep_age1;
+                            else if (keep_age == 2ull) ++s.mvec_keep_age2;
+                            else ++s.mvec_keep_age3p;
+                            mgpu::fgmap::on_reuse();
+                        }
                     }
                     else if (!r309_zero && s.mvec_mode == 3)
                     {
