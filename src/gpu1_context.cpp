@@ -11927,7 +11927,7 @@ namespace
         if (k == nullptr) return 0;
         if (*k < '0' || *k > '9') return 0;
         const int v = atoi(k);
-        return (v == 0 || v == 1 || v == 2) ? v : 0;   // R404: 2 = at finish_present of the same frame
+        return (v == 0 || v == 1 || v == 2 || v == 3) ? v : 0;   // R404: 2 = finish_present; 3 = conditional [R141o]
     }
 
     int ini_read_sr_int(const char *key, int dflt, int lo, int hi)
@@ -20169,6 +20169,10 @@ void stream_request()
                 s.sr_on = 0u;
             }
             s.signal_at    = (unsigned)ini_read_signal_at();
+            if (s.signal_at == 3u)
+                mgpu::diag::info("[MGPU][R141o] SignalAt=3 CONDITIONAL: game FG active -> 0 (effects-time, the "
+                                 "stable slow signal), inactive -> 2 (finish_present, one frame earlier). The "
+                                 "detector is the game's own DLSS-G NGX feature (id 11) at CreateFeature/Evaluate.");
             if (s.signal_at == 1u && mgpu::dx11producer::on())
             {   // R408: SignalAt=1 signals from the PRESENT event, whose queue on a DX11 title is a D3D11 context.
                 mgpu::diag::info("[MGPU][R408] SignalAt=1 is for D3D12 games; this is the DX11 producer - SignalAt=0 for this arm.");
@@ -22326,7 +22330,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             return;
         }
         s.armed = true;
-        if (s.signal_at == 2u && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
+        if ((s.signal_at == 2u || s.signal_at == 3u) && s.gfence != nullptr) s.sig_fence.store(s.gfence, std::memory_order_seq_cst);   // R409: open the gate
         // R270b. Off unless mgpu.ini says LaunchRecord=1 (the launcher writes it).
         QueryPerformanceCounter(&s.ll_t0); s.ll_p0 = s.produced; s.ll_c0 = s.consumed;
         s.rec_on = ini_read_flag("LaunchRecord");
@@ -25838,8 +25842,8 @@ void stream_poll()
         // NR3: evaluate only 1 generated frame in N; the rest keep the last
         // output on screen (the same path as a superseded frame below).
         const bool fg_thin = fg_gen && mgpu::fgmap::thin_this();
-        const bool run_nr = s.nr_ok && newest && s.neural && !fg_thin;
-        if (!newest) ++s.nr_skipped;
+        const bool run_nr = s.nr_ok && (newest || s.nr_eval_all != 0u) && s.neural && !fg_thin;
+        if (!newest && s.nr_eval_all == 0u) ++s.nr_skipped;
         if (mgpu::t119::perf_active())
             mgpu::perf::job_begin(f, slot, completed, run_nr, newest, s.game_frames, s.slot_game_frame[slot]);   // R300e1
         if (run_nr && mgpu::t119::producer_active()) mgpu::pdiag::note_evaluated(f);   // R300g3
@@ -28068,6 +28072,23 @@ void stream_poll()
                     if (pi == 1u && s.r332_p2_reset) { rst = 1u; s.r332_p2_reset = false;   // R332 (E12)
                         mgpu::diag::info("[MGPU][R332] Pass2Reset: live x1 -> x2, pass 2's first evaluate runs with "
                                          "DLSSNR.Reset=1 (its history predates the switch)."); }
+                    // [R141g] StopReset: one reset on the first evaluate after the still edge. Pass 0
+                    // only, so a multi-pass feature does not burn it on pass 1.
+                    if (pi == 0u && s.stop_reset_on != 0u &&
+                        s.stop_reset_next.exchange(0u, std::memory_order_acq_rel) != 0u)
+                    {
+                        rst = 1u;
+                        const unsigned long long nstop = s.stop_resets.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+                        if (nstop <= 5ull || (nstop % 100ull) == 0ull)
+                        {
+                            char sl[240];
+                            snprintf(sl, sizeof sl,
+                                     "[MGPU][R826] STOP RESET at f=%llu (#%llu): the lane went still, so this "
+                                     "evaluate discards the history once (StopReset=1).",
+                                     f, nstop);
+                            mgpu::diag::info(sl);
+                        }
+                    }
                     s.nr_params->Set("DLSSNR.Reset", rst);
                     // [OURS] NRS: a feature rebuilt by a live scale change has no history;
                     // the first evaluate on it must discard whatever the module still has.

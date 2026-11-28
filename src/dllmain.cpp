@@ -3971,6 +3971,7 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     if (mgpu::altngx::pending()) mgpu::altngx::try_install();   // R377: NgxHook absent = one relaxed load
                     if (mgpu::slcam::on()) mgpu::slcam::tick();                 // R379: FGCamera absent = one relaxed load
                     if (mgpu::altffx::pending()) mgpu::altffx::try_install();   // R381: FfxHook absent = one relaxed load
+                    mgpu::altffx::tick();                                       // [N1-a] FSR route counters; FfxHook absent = one relaxed load
 
                     // ---- R103: HAND THE TRANSPORT THE GAME'S OWN HANDLE ----
                     //
