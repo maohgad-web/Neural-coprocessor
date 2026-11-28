@@ -842,23 +842,25 @@ namespace mgpu::psimple
         {
             const int c_fg  = mgpu::gpu1::ui_ini_read("FrameGen", 0);
             const int c_be  = mgpu::gpu1::ui_ini_read("FgBackend", (c_fg == 4) ? 1 : 0);
-            // [LIVEMULT 2026-11-28] the marked row is the multiplier the module is running, not just
-            // the ini key: with FGLive=1 the two can disagree for a moment (the re-read is every 120
-            // hand-overs). 0.6.0 exposes it as ui_get(5)? No - ui_get what=5 is FGMvScaleNow. The
-            // author's module reports FGPace/FGMulti in [R372] when the live re-read fires, so the row
-            // marks the file and the log is the proof.
-            const int c_mul = mgpu::gpu1::ui_ini_read("FGMulti", 2);
+            // [LIVEMULT 2026-11-28] the marked row is the multiplier IN USE while the feature is
+            // armed, not the ini key: with a live switch the two can disagree for a moment (or
+            // for good, if a request was refused), and a panel that marks the file would then
+            // show 4x while the picture runs 2x.
+            const int c_mul = (fg == 4 && mgpu::fg::ui_enabled())
+                                  ? mgpu::fg::ui_mult()
+                                  : mgpu::gpu1::ui_ini_read("FGMulti", 2);
             if (ImGui::RadioButton(L("ui.fgopt", label, id).c_str(), c_fg == fg && c_be == be && c_mul == mul))
             {
                 fg_write(fg, be, mul);
                 if (fg == 4)
                 {
-                    // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch.
-                    // [HUD/HOT 2026-11-29] ON is live (fg::ui_set_enabled). The multiplier stays on the
-                    // FGMulti + FGLive=1 path 0.6.0 actually has; fg::ui_set_mult is the pacing block's
-                    // on-demand texture growth and is NOT in this build, so the ceiling is what the arm
-                    // prepared (g_mult_armed = FGMulti at launch).
-                    if (mgpu::fg::on()) mgpu::fg::ui_set_enabled(true);
+                    // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch:
+                    // on, then the multiplier (record() grows the missing textures on demand).
+                    if (mgpu::fg::on())
+                    {
+                        mgpu::fg::ui_set_enabled(true);
+                        mgpu::fg::ui_set_mult((unsigned)mul);   // [GROW] allocates at the next pair
+                    }
                 }
             }
         }

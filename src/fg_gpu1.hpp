@@ -122,6 +122,11 @@ bool ui_hud();
 // Off: real frames keep being presented, no Evaluate; on again resets the pair history. No re-arm.
 void ui_set_enabled(bool on);
 bool ui_enabled();
+// [GROW 2026-11-28] live multiplier request (2..4). Textures are grown on demand by record().
+void ui_set_mult(unsigned n);
+// [LIVEMULT 2026-11-28] the multiplier in use (frames shown per source frame, 2/3/4), for the
+// panel's selected row. request, not proof: record() prints the multiplier it actually evaluates.
+int ui_mult();
 // R399 (FGAhead): what = 6 in ui_get / ui_set (on = the file's own 1 or 2).
 // R400: what = 7 FGSkipJump, 8 FGGameClock (on = the file's own value; 3 and 1 when the file never said).
 // R401: what = 9 FGPhase (on = the file's own 67 or 75; 75 when the file never said).
