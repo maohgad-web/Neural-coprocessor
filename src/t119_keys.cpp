@@ -23,6 +23,11 @@ namespace
     mgpu::pdiag::config g_dc;
     bool g_said = false;
 
+    // [A-arm 2026-11-23] MVecContract (default 1): 1 = the game's evaluate copy may
+    // write the vector lane; 0 = it may not, so the BARRIER route's copy (the census/transport
+    // source) is the lane's last writer - the order the verified 0.5.1 run delivered.
+    std::atomic<bool> g_mvcopy{true};
+
     const char *val(const char *b, std::size_t n, const char *k) { return mgpu::config::find(b, n, k); }
     bool is1(const char *b, std::size_t n, const char *k) { const char *v = val(b, n, k); return v != nullptr && *v == '1'; }
     int  num(const char *b, std::size_t n, const char *k, int d) { const char *v = val(b, n, k); return v != nullptr ? atoi(v) : d; }
@@ -125,6 +130,7 @@ void load(const char *b, std::size_t n)
     }
 }
 
+bool mvec_contract()        { return g_mvcopy.load(std::memory_order_relaxed); }   // [A-arm]
 bool scene_handle_set()     { return g_shs.load(std::memory_order_relaxed); }
 bool feature_diag()         { return g_fdiag.load(std::memory_order_relaxed); }
 bool temporal_active()      { return g_tact.load(std::memory_order_relaxed); }

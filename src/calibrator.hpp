@@ -61,6 +61,13 @@ struct table
     unsigned long long depth;
     unsigned long long mvec;
     unsigned long long output;
+    // [DF-19 2026-11-25] WHICH PROVIDER THIS TABLE'S FIELDS CAME FROM: 1 = the game's NGX evaluate
+    // (calibrator::capture), 2 = the game's FFX upscale dispatch (alt_ffx_hook.cpp ->
+    // publish_external). Both already wrote this one table; nothing recorded which, so "whoever wrote
+    // last" silently decided. [R139b] now prints it: src=ngx means the guides came from a DLSS call,
+    // src=ffx means the upscaler that actually drove the frame declared them.
+    unsigned char src;   // 0 unknown
+
 
     // Motion vector units. The question R83 through R100 kept guessing at.
     float mv_scale_x;
@@ -288,7 +295,12 @@ unsigned long long eval_copies();
 // same counter the [R101] line prints as captured). Non-zero = the game's
 // scene has started evaluating. own_reflex's Streamline wait reads it once
 // per present while it waits. Lock-free: one load.
-unsigned long long scene_captures();
+unsigned long long scene_captures();// [N1-b 2026-11-25] The subset of scene_captures() that came from the game's FRAME GENERATION feature (NGX id
+// 11). Its parameter block is not a scene declaration, so a consumer that wants "another upscaler declared this
+// frame" must read scene_captures() - fg_captures(). Non-zero only after CreateFeature(id 11) was seen.
+// Lock-free: one load.
+unsigned long long fg_captures();
+
 // R281. The calibrator's hooks are in (install ran, uninstall has not), so
 // scene_captures() can move. Lock-free: one load.
 bool installed();
@@ -312,7 +324,11 @@ void eval_threads(unsigned long *first, unsigned long *last, unsigned *changes);
 // in_flight = entered and not returned yet; seen = at least one entered.
 // gpu1_context waits (bounded) before its own Init while one is in flight.
 bool game_ngx_init_in_flight();
-bool game_ngx_init_seen();
+bool game_ngx_init_seen();// [R141o] the game's own frame-generation feature (NGX id 11): declared at CreateFeature,
+// active when that handle evaluated within the last 100 ms. Independent of fgmap/NRFrameFilter.
+bool game_fg_declared();
+bool game_fg_active();
+
 
 // R300 (T1.19, Dom). R300f1 (FeatureDiag=1): CreateFeature / ReleaseFeature / Evaluate calls
 // seen so far, any handle. JitterFallback=sync|zero: sets R104's previous-jitter state to the newest
