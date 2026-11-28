@@ -2,6 +2,7 @@
 // fg_gpu1.hpp. Design: Dave (davidm71), DGP1/DLSSG1.
 
 #include "fg_gpu1.hpp"
+#include "fg_hud.hpp"   // [HUD 2026-11-28] the same layered GDI readout fg_ours has
 
 #include <atomic>
 #include <cmath>
@@ -71,6 +72,8 @@ struct set_t
 };
 
 std::atomic<bool> g_on{false};
+// [HUD 2026-11-28] during-play readout (fg_hud.hpp), same switch as fg_ours: FgHud=0 turns it off.
+std::atomic<bool> g_hud{true};
 bool g_armed = false;
 arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
@@ -248,6 +251,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_far  = fkey("FGFar", 10000.0f, 1.0f, 1.0e7f);
     const char *inv = mgpu::config::find(buf.data(), got, "FGInvertMV"); g_invert = inv != nullptr && atoi(inv) == 1;
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");      g_pace = !(pc != nullptr && atoi(pc) == 0);
+    const char *hd = mgpu::config::find(buf.data(), got, "FgHud");       g_hud.store(!(hd != nullptr && atoi(hd) == 0), std::memory_order_relaxed);
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
@@ -936,6 +940,17 @@ void thread_main()
         if (ok && job.ahead != 0u) ok = r399_ahead_job(job, fv);   // R399 (FGAhead): never with the key absent
         job.set->fence = fv;   // the set is reusable once the present fence passes this (record() checks)
         job.set->busy.store(false, std::memory_order_release);
+        // [HUD 2026-11-28] the during-play readout fg_ours already had: source hand-overs vs frames
+        // presented, plus the current hand-over interval. Drawn by the layered GDI window in
+        // fg_hud.hpp, which lives outside the render path; it cannot touch the chain or the sets.
+        {
+            wchar_t hx[96];
+            _snwprintf_s(hx, 96, _TRUNCATE, L"| %.2f ms", g_ema_ms);
+            mgpu::fghud::tick(g_hud.load(std::memory_order_relaxed),
+                              g_handoffs.load(std::memory_order_relaxed),
+                              g_pres_gen.load(std::memory_order_relaxed) + g_pres_real.load(std::memory_order_relaxed),
+                              hx);
+        }
         if (!ok)
         {
             mgpu::diag::error("[MGPU][R341] the pacing thread could not present a frame - FrameGen=4 stops for this arm; "
@@ -1887,6 +1902,18 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
 
 // R392: the panel's live switches (any thread; atomics only). what: 0 FGMvUnit, 1 FGSkipCarry, 2 FGLimit, 3 FGFill,
 // 4 FGDisplayCheck.
+// [HUD 2026-11-28] the frame-rate overlay's live switch, the same pair fg_ours exposes. The panel
+// writes FgHud as well, so the choice survives a restart; this is only the live path.
+void ui_set_hud(bool on)
+{
+    g_hud.store(on, std::memory_order_relaxed);
+    mgpu::fghud::force_refresh();
+}
+bool ui_hud()
+{
+    return g_hud.load(std::memory_order_relaxed);
+}
+
 int ui_get(int what)
 {
     switch (what)

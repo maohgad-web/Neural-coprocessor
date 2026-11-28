@@ -1987,12 +1987,22 @@ namespace
                     mgpu::strace::note_first_present();   // R313
                 }
                 else if (frame % 600 == 0)
+                {
+                    snprintf(line, sizeof line,
+                             "[MGPU][T5] present loop alive: frame %llu thread id 0x%X",
+                             (unsigned long long)frame, (unsigned)tid);
+                    mgpu::diag::info(line);
+                }
 
                 // [MP-2 2026-11-27] THE PUMP'S OWN LINE. Without it the census counters cannot speak, and
                 // a pump that forwards nothing looks exactly like one that forwards everything. Every 10 s:
                 // messages received, clicks received, the game window it posts to, and - the part that
                 // decides everything - WHO OWNS THE FOREGROUND right now. A game that does not own the
                 // foreground reads neither raw input (camera) nor clicks, whatever we post to it.
+                // 2026-11-29 (port audit): this block used to sit between `else if (frame % 600 == 0)` and
+                // its body, so the [T5] block below became unconditional and printed EVERY frame (10,804
+                // lines in a 69 s run; the old tree's own S82 log had 10,427). Moved after it: [T5] keeps
+                // its 600-frame cadence and MP-2 keeps its own 10 s timer. Log-only change.
                 if (input_pump_enabled())
                 {
                     static unsigned long long mp_last_ms = 0ull;
@@ -2010,13 +2020,6 @@ namespace
                                  (mgpu::gpu1::dcomp_game_hwnd() != nullptr) ? "known" : "NOT known yet - using the foreground window");
                         mgpu::diag::info(line);
                     }
-                }
-
-                {
-                    snprintf(line, sizeof line,
-                             "[MGPU][T5] present loop alive: frame %llu thread id 0x%X",
-                             (unsigned long long)frame, (unsigned)tid);
-                    mgpu::diag::info(line);
                 }
 
                 // P7.10: the title as a status line. Every 30 frames (~0.5 s)

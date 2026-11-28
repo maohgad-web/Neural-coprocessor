@@ -115,6 +115,9 @@ void stop();
 // ui_set returns the value now in use (FGFill: the file's own 1 or 2 when switched on), which is what the panel writes.
 int ui_get(int what);
 int ui_set(int what, int value);
+// [HUD 2026-11-28] the during-play frame-rate readout (fg_hud.hpp) - the same live switch fg_ours has.
+void ui_set_hud(bool on);
+bool ui_hud();
 // R399 (FGAhead): what = 6 in ui_get / ui_set (on = the file's own 1 or 2).
 // R400: what = 7 FGSkipJump, 8 FGGameClock (on = the file's own value; 3 and 1 when the file never said).
 // R401: what = 9 FGPhase (on = the file's own 67 or 75; 75 when the file never said).
