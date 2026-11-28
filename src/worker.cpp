@@ -44,6 +44,7 @@
 #include "gpu1_context.hpp"
 #include "fg_gpu1.hpp"   // R341
 #include "panel_simple.hpp"   // the simple-panel hotkey below
+#include "live_panel.hpp"   // [CT-1] drawn_recently(): keep the over-picture panel clickable
 #include "startup_trace.hpp"   // R313
 #include "worker.hpp"
 
@@ -149,9 +150,317 @@ namespace
     // not DestroyWindow immediately: the window is destroyed by the ordered
     // teardown on this same thread, which is what keeps "no DestroyWindow
     // failure in the log" true.
+    // [MP-1 2026-11-27] THE MOUSE PUMP, PORTED FROM THE 0.5.1 TREE (nc-051 src/worker.cpp:155-175,
+    // 445-501). That tree records the measurement this design comes from: on PBZ "HTTRANSPARENT proven
+    // useless cross-thread"; the picture window TAKES the mouse and POSTS it to the game's client area,
+    // which is what the presenter shipped. Click-through was tried here on 2026-11-27 and failed the same
+    // way: with HTTRANSPARENT the clicks went nowhere the game could see. So this window keeps the hits
+    // (it is topmost and covers the screen) and converts each one into the game's client space.
+    //
+    // THE WINDOW MUST NOT ACTIVATE. WM_MOUSEACTIVATE answers MA_NOACTIVATE, so the game keeps the
+    // foreground - keyboard and raw input stay its own - and only the mouse is relayed. No
+    // AttachThreadInput, no SetForegroundWindow, no ClipCursor.
+    //
+    // DispClickThrough=1 is the old pass-through arm (no pump, no forwarding): the rollback, with the
+    // same key name and the same default (0 = pump ON) the 0.5.1 tree uses.
+    // [MP3 2026-11-27] MAGPIE'S HIT-TEST. COPIED, NOT INVENTED.
+    //
+    // Source (local checkout tmp_magpie\magpie-dlss5-amd, Magpie Experimental -
+    // "大力喜鹊"):
+    //   ScalingWindow.cpp:290-303, 354-367  the output window is created
+    //       WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
+    //   ScalingWindow.cpp:807-810           SetLayeredWindowAttributes(hwnd, 0, 255,
+    //       LWA_ALPHA), with the comment "设置窗口不透明。不完全透明时可关闭 DirectFlip"
+    //       - opaque on purpose, because a partly transparent layered window can lose
+    //       DirectFlip;
+    //   CursorManager.cpp:685-700, 758-761  WS_EX_TRANSPARENT is toggled on the window
+    //       while the source is the thing under the cursor. The window is then skipped
+    //       by hit testing and the SOURCE window receives the real mouse input;
+    //   ScalingWindow.cpp:1033-1036         WM_MOUSEACTIVATE -> MA_NOACTIVATE.
+    //
+    // Microsoft's own rule (DWM performance best practices): "Top-level WS_EX_TRANSPARENT
+    // windows should be combined with a WS_EX_LAYERED style for the purposes of hit testing.
+    // WS_EX_TRANSPARENT in the classic sense, without redirection, is useful for child
+    // windows in a hierarchy of windows that belong to the same thread, but is not intended
+    // for top-level windows." That is exactly why the 2026-11-27 HTTRANSPARENT and
+    // WS_EX_TRANSPARENT attempts failed: the window was never layered, so the style bit did
+    // nothing to hit testing. The missing half is the LAYERED style, not another trick.
+    //
+    // Why this beats the 0.5.1 PostMessage pump: the pump hands the game a SYNTHESISED
+    // message. A game that reads raw input (camera) or the real cursor never sees it, and
+    // the system cursor still belongs to our window. With hit-test transparency the GAME
+    // window itself is under the pointer: it receives real WM_MOUSEMOVE / buttons, keeps
+    // its own WM_SETCURSOR cursor, and its raw input stays intact because it is still the
+    // foreground window. Nothing is forwarded, so nothing can be forwarded wrong.
+    //
+    // Verified on this rig before touching the bridge (30_experiments\layered_flip_probe):
+    // a 4K WS_EX_LAYERED|WS_EX_NOREDIRECTIONBITMAP window with LWA_ALPHA 255, with and
+    // without WS_EX_TRANSPARENT, still reports DXGI_FRAME_PRESENTATION_MODE_OVERLAY
+    // (direct flip) for a FLIP_DISCARD + ALLOW_TEARING chain - the same mode the bridge's
+    // mode-0 window gets today. DispHitThrough=0 is the rollback arm: the 0.5.1 pump.
+    static bool hit_through_enabled()
+    {
+        static int v = -1;
+        if (v < 0)
+            v = (mgpu::gpu1::dcomp_overlay_mode() == 0 &&
+                 mgpu::gpu1::ui_ini_read("DispHitThrough", 1) != 0) ? 1 : 0;
+        return v != 0;
+    }
+
+    static bool input_pump_enabled()
+    {
+        static int v = -1;
+        if (v < 0)
+            v = (mgpu::gpu1::dcomp_overlay_mode() == 0 && !hit_through_enabled() &&
+                 mgpu::gpu1::ui_ini_read("DispClickThrough", 0) == 0) ? 1 : 0;
+        return v != 0;
+    }
+
+    static HWND input_game_window()
+    {
+        HWND game = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+        if (game == nullptr || !IsWindow(game)) game = GetForegroundWindow();
+        return game;
+    }
+
+    static void set_hit_through(HWND hwnd, bool through, const char *why)
+    {
+        if (hwnd == nullptr || !IsWindow(hwnd)) return;
+        const LONG_PTR ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        const bool has = (ex & WS_EX_TRANSPARENT) != 0;
+        if (has == through) return;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                          through ? (LONG_PTR)(ex | WS_EX_TRANSPARENT)
+                                  : (LONG_PTR)(ex & ~WS_EX_TRANSPARENT));
+        char l[300];
+        snprintf(l, sizeof l,
+                 "[MGPU][MP3] hit-test %s: %s. WS_EX_TRANSPARENT=%d ex=0x%08llX",
+                 through ? "THROUGH - the game window is under the pointer and takes the real mouse"
+                         : "TAKEN by the bridge window (the over-picture panel needs the clicks)",
+                 why, through ? 1 : 0,
+                 (unsigned long long)GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+        mgpu::diag::info(l);
+    }
+
+    // [MP-1] Input census, the 0.5.1 [R457] shape: tells a dead window (0 msgs) from a pump that
+    // forwards past the overlay (clicks climbing, panel ignoring them).
+    static std::atomic<unsigned long long> s_mouse_msgs{0};
+    static std::atomic<unsigned long long> s_mouse_clicks{0};
+
+    // [FOL-1 2026-11-27] FOREGROUND FOLLOW, ported from the 0.5.1 tree (nc-051 src/worker.cpp:218-353,
+    // [H7/B] / [R454] / [R455]). 0.6.0 never had it: our window was shown once and stayed topmost for the
+    // session, so nothing kept the GAME in front of it. That is the difference between the two trees that
+    // this symptom traces to.
+    //
+    // The rule, verbatim in intent: while the game owns the foreground the window is shown
+    // (SW_SHOWNOACTIVATE) and HWND_TOPMOST is re-asserted; the moment the foreground belongs to anything
+    // else the window is SW_HIDE, so Alt+Tab works and the game underneath is clickable again.
+    //
+    // WHY HIDING IS SAFE: the mode-0 chain presents into this window and is not composited while hidden,
+    // so a hidden window never blocks the bridge thread on a vblank.
+    //
+    // THE DEBOUNCE IS ABOUT THE CRASH, NOT POLISH (0.5.1's own words): a hide/show is a transition of the
+    // present target, so it must not be driven by a one-frame foreground flick - a loading screen grabbing
+    // focus, a UAC prompt, an engine re-creating its window. SHOW on the first frame the game owns the
+    // foreground; HIDE only after it has been out for 250 ms continuously; never during the first 120
+    // presents.
+    //
+    // DispFollow=1 turns it on; 0 (this tree's default) keeps 0.6.0's shipped behaviour. The
+    // test ini sets 1 explicitly: with a layered hit-through window the follow is what makes
+    // Alt+Tab reveal the app underneath instead of an opaque topmost picture.
+    static HWND s_game_hwnd = nullptr;
+    static bool follow_enabled()
+    {
+        static int v = -1;
+        if (v < 0)
+        {
+            v = mgpu::gpu1::ui_ini_read("DispFollow", 0) != 0 ? 1 : 0;   // 0.5.1's default, restored: my 1 was my own invention
+            mgpu::diag::info(v != 0
+                                 ? "[MGPU][R454] foreground follow ON (DispFollow=1): topmost while the game "
+                                   "owns the foreground, SW_HIDE when it does not - Alt+Tab gets the window "
+                                   "out of the way and the game underneath is clickable."
+                                 : "[MGPU][R454] foreground follow DISABLED (DispFollow=0): the neural "
+                                   "window keeps HWND_TOPMOST for the whole session - 0.6.0's shipped "
+                                   "behaviour. Alt+Tab will NOT get it out of the way.");
+        }
+        return v != 0;
+    }
+
+    static HWND game_window_for_follow(HWND bridge)
+    {
+        HWND game = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+        if (game != nullptr && game != bridge && IsWindow(game)) return game;
+        if (s_game_hwnd != nullptr && IsWindow(s_game_hwnd)) return s_game_hwnd;
+        // Before that is known: the first foreground window of THIS process that is not the bridge
+        // window is the game (a launcher can own the foreground while the engine starts).
+        HWND fg = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fg != nullptr && fg != bridge) GetWindowThreadProcessId(fg, &pid);
+        if (fg != nullptr && fg != bridge && pid == GetCurrentProcessId()) s_game_hwnd = fg;
+        return s_game_hwnd;
+    }
+
+    // [V52 / 2026-11-28] CTRL+ALT+F6 IN MODE 0: HIDE THE PICTURE, SHOW THE LIVE GAME.
+    //
+    // In mode 1 F6 unroots the composition visual and the game (with its own ReShade overlay) is
+    // already underneath it. Mode 0 has no visual: this window IS what covers the game. The same
+    // contract therefore maps to SW_HIDE / show - the stream is never touched, the chain keeps
+    // presenting to a hidden window (that is the state Alt+Tab already puts it in), and F6 again
+    // brings the neural picture back.
+    //
+    // WHY NOT MAGPIE'S PASS-THROUGH INSTEAD: Magpie's comparison swaps the presented texture for
+    // the original captured frame. Our equivalent is Present=in, and under FrameGen=4 it is
+    // unreachable - stream_present_source returns the pacing thread's frame at gpu1_context.cpp
+    // 11052-11073 BEFORE the present_mode test at 11087, so the FG path ignores Present=in/split
+    // entirely. Hiding the window needs none of that machinery and works with FG on.
+    static bool g_peek = false;
+
+    static void peek_toggle(HWND bridge)
+    {
+        if (bridge == nullptr || !IsWindow(bridge)) return;
+        g_peek = !g_peek;
+        if (g_peek)
+        {
+            ShowWindow(bridge, SW_HIDE);
+            mgpu::diag::info("[MGPU][V52] peek ON: the bridge window is hidden and the game is on "
+                             "screen live (native). The stream is untouched - the chain keeps "
+                             "presenting. CTRL+ALT+F6 brings the neural output back.");
+            return;
+        }
+        // Come back only when the game is the foreground; otherwise leave it hidden and let the
+        // follow show it when the game returns, exactly as [R454] does.
+        const HWND game = game_window_for_follow(bridge);
+        const HWND fg = GetForegroundWindow();
+        DWORD fpid = 0;
+        if (fg != nullptr) GetWindowThreadProcessId(fg, &fpid);
+        const bool game_fg = (fg != nullptr) &&
+                             (fg == bridge || fg == game || fpid == GetCurrentProcessId());
+        if (game_fg)
+        {
+            ShowWindow(bridge, SW_SHOWNOACTIVATE);
+            SetWindowPos(bridge, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                             SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            mgpu::diag::info("[MGPU][V52] peek OFF: the neural output is back on screen.");
+        }
+        else
+        {
+            mgpu::diag::info("[MGPU][V52] peek OFF: the game is not the foreground, so the window "
+                             "stays hidden; the follow shows it when the game returns.");
+        }
+    }
+
+    static void follow_foreground(HWND bridge, unsigned long long frame)
+    {
+        if (bridge == nullptr || !IsWindow(bridge)) return;
+        // [R456 2026-11-28] MODE 1 HAS NO WINDOW TO FOLLOW - AND MUST NEVER SHOW ONE.
+        //
+        // V49's contract (see "A GHOST IS NEVER SHOWN" at the CreateWindowExW below) is that in
+        // DcompOverlay=1 the picture is a composition swapchain living as a topmost visual on the
+        // GAME's window; this HWND exists only for the message pump, the resize path and the title.
+        //
+        // [FOL-1] added the call to this function unconditionally in the present loop, and this
+        // function has no mode test: in mode 1 it ran ShowWindow(SW_SHOWNOACTIVATE) + HWND_TOPMOST
+        // on a window that was created WITHOUT WS_EX_LAYERED / WS_EX_TRANSPARENT (hit_through and
+        // the pump are both mode-0 only). Measured 2026-11-28 20:25-20:27, DcompOverlay=1: eleven
+        // "[R454] the game holds the foreground: window shown and topmost" transitions, and
+        // "[R455] bridge ex=0x00000100" - a plain, opaque, topmost 1280x720 window over the game's
+        // top-left corner. It swallowed the mouse there and, because WM_MOUSEACTIVATE only answers
+        // MA_NOACTIVATE on the mode-0 arms, a click on it activated it and took the foreground from
+        // the game: the pointer alternated between the desktop arrow and the game's own cursor, and
+        // the picture under that corner could not be clicked. That is the regression this fixes.
+        //
+        // In mode 1 the follow is not merely unnecessary - there is nothing to hide or topmost: the
+        // visual follows the game's window by itself. One relaxed load per frame, one line once.
+        if (mgpu::gpu1::dcomp_overlay_mode() != 0)
+        {
+            static bool s_said_mode1 = false;
+            if (!s_said_mode1)
+            {
+                s_said_mode1 = true;
+                mgpu::diag::info("[MGPU][R456] DispFollow does not apply in mode 1: the picture is a "
+                                 "composition visual on the GAME's window and the bridge window is "
+                                 "never shown (V49). The follow is skipped, so the window can neither "
+                                 "cover the game nor take its clicks. Mode 0 is unchanged.");
+            }
+            return;
+        }
+        static bool s_last_want = true;
+        // F6 peek wins over the follow: the operator asked to look at the live game.
+        if (g_peek)
+        {
+            if (s_last_want)
+            {
+                s_last_want = false;
+                ShowWindow(bridge, SW_HIDE);
+            }
+            return;
+        }
+        if (!follow_enabled()) return;
+        const HWND fg = GetForegroundWindow();
+        const HWND game = game_window_for_follow(bridge);
+        DWORD fpid = 0;
+        if (fg != nullptr) GetWindowThreadProcessId(fg, &fpid);
+        // This process owns the game AND the bridge window. The bridge counts as "ours" too:
+        // WS_EX_NOACTIVATE keeps it out of the foreground, but if Windows ever hands it over, hiding it
+        // would be a self-inflicted black screen.
+        const bool game_fg = (fg != nullptr) &&
+                             (fg == bridge || fg == game || fpid == GetCurrentProcessId());
+        static const ULONGLONG kHideAfterMs = 250ull;
+        static const unsigned long long kWarmupPresents = 120ull;
+        static ULONGLONG unfocused_since = 0;
+        static bool s_said_styles = false;
+        static unsigned long long s_reassert_at = 0ull;
+        if (game_fg) unfocused_since = 0;
+        else if (unfocused_since == 0) unfocused_since = GetTickCount64();
+        const ULONGLONG now_ms = GetTickCount64();
+        const ULONGLONG out_ms = (unfocused_since != 0) ? (now_ms - unfocused_since) : 0;
+        // The over-picture panel needs the window on screen: never hide under it, the same rule [R454]
+        // learned when Alt+Tab could not get past an open overlay.
+        const bool panel_hold = mgpu::live_panel::drawn_recently();
+        const bool want = game_fg || (out_ms < kHideAfterMs) || (frame < kWarmupPresents) || panel_hold;
+        if (!s_said_styles)
+        {
+            s_said_styles = true;
+            const LONG_PTR gex = (game != nullptr) ? GetWindowLongPtrW(game, GWL_EXSTYLE) : 0;
+            const LONG_PTR bex = GetWindowLongPtrW(bridge, GWL_EXSTYLE);
+            char l[280];
+            snprintf(l, sizeof l,
+                     "[MGPU][R455] window styles: game hwnd=%p ex=0x%08llX topmost=%d | bridge ex=0x%08llX "
+                     "topmost=%d. A topmost GAME window is above every normal app after Alt+Tab no matter "
+                     "what this window does.",
+                     (void *)game, (unsigned long long)gex, ((gex & WS_EX_TOPMOST) != 0) ? 1 : 0,
+                     (unsigned long long)bex, ((bex & WS_EX_TOPMOST) != 0) ? 1 : 0);
+            mgpu::diag::info(l);
+        }
+        if (want != s_last_want)
+        {
+            s_last_want = want;
+            ShowWindow(bridge, want ? SW_SHOWNOACTIVATE : SW_HIDE);
+            if (want)
+            {
+                SetWindowPos(bridge, HWND_TOPMOST, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                                 SWP_SHOWWINDOW | SWP_ASYNCWINDOWPOS);
+            }
+            mgpu::diag::info(want ? "[MGPU][R454] the game holds the foreground: window shown and topmost."
+                                  : "[MGPU][R454] the foreground is not the game: window hidden, Alt+Tab "
+                                    "and the game underneath work again.");
+        }
+        // Topmost on every foreground change and, like the presenter, once every 32 presented frames:
+        // a game window that is itself topmost can end up in front of us without the foreground ever
+        // changing, which reads as flicker rather than as lag.
+        if (want && (s_reassert_at == 0ull || (frame >= s_reassert_at) || (frame % 32ull) == 0ull))
+        {
+            s_reassert_at = frame + 32ull;
+            SetWindowPos(bridge, HWND_TOPMOST, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER |
+                             SWP_ASYNCWINDOWPOS);
+        }
+    }
+
     LRESULT CALLBACK bridge_wndproc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam)
     {
-        (void)wParam; (void)lParam;
         switch (msg)
         {
         case WM_CLOSE:
@@ -164,9 +473,54 @@ namespace
                              "signalling bridge shutdown (the game is not affected)");
             stop();
             return 0;
+        // [MP-1] Never activate: a click must not take the foreground away from the game, or the
+        // keyboard and raw input die with it. 0.5.1's own note, kept verbatim in intent.
+        case WM_MOUSEACTIVATE:
+            if (input_pump_enabled() || hit_through_enabled()) return MA_NOACTIVATE;
+            break;
         default:
-            return DefWindowProcW(hWnd, msg, wParam, lParam);
+            break;
         }
+
+        // [MP-1] THE FORWARDING ITSELF, the 0.5.1 shape: client -> screen -> the game's client, then
+        // PostMessageW. Wheel coordinates are already screen coordinates, so that case skips
+        // ClientToScreen. While the over-picture panel is on screen nothing is forwarded: it needs
+        // the clicks itself.
+        if (input_pump_enabled() && !mgpu::live_panel::drawn_recently())
+        {
+            HWND game = input_game_window();
+            if (game != nullptr && game != hWnd)
+            {
+                switch (msg)
+                {
+                case WM_MOUSEMOVE:
+                case WM_LBUTTONDOWN: case WM_LBUTTONUP:
+                case WM_RBUTTONDOWN: case WM_RBUTTONUP:
+                case WM_MBUTTONDOWN: case WM_MBUTTONUP:
+                case WM_XBUTTONDOWN: case WM_XBUTTONUP:
+                {
+                    POINT pt{ (LONG)(short)LOWORD(lParam), (LONG)(short)HIWORD(lParam) };
+                    s_mouse_msgs.fetch_add(1ull, std::memory_order_relaxed);
+                    if (msg != WM_MOUSEMOVE) s_mouse_clicks.fetch_add(1ull, std::memory_order_relaxed);
+                    ClientToScreen(hWnd, &pt);
+                    ScreenToClient(game, &pt);
+                    PostMessageW(game, msg, wParam, MAKELPARAM((short)pt.x, (short)pt.y));
+                    return 0;
+                }
+                case WM_MOUSEWHEEL:
+                case WM_MOUSEHWHEEL:
+                {
+                    POINT pt{ (LONG)(short)LOWORD(lParam), (LONG)(short)HIWORD(lParam) };   // screen coords
+                    ScreenToClient(game, &pt);
+                    PostMessageW(game, msg, wParam, MAKELPARAM((short)pt.x, (short)pt.y));
+                    return 0;
+                }
+                default:
+                    break;
+                }
+            }
+        }
+        return DefWindowProcW(hWnd, msg, wParam, lParam);
     }
 
     // ---- P7.10: where the window is born ----
@@ -662,6 +1016,29 @@ namespace
                                      "is the same panel.");
                 }
 
+                // [MP3 2026-11-27] THE MAGPIE ARM. Mode 0 only, and it replaces the window's
+                // extended style wholesale: LAYERED + NOREDIRECTIONBITMAP are what make a
+                // top-level WS_EX_TRANSPARENT actually participate in hit testing (Microsoft's
+                // DWM rule; see the block above hit_through_enabled). NOACTIVATE + TOOLWINDOW
+                // keep the game foreground and keep this window out of Alt+Tab. The window is
+                // created already transparent: the present loop clears the bit while the
+                // over-picture panel is drawn, and re-arms it afterwards.
+                const bool hit_through = hit_through_enabled();
+                if (hit_through)
+                {
+                    ex_style |= WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP |
+                                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+                    mgpu::diag::info("[MGPU][MP3] mouse arm: HIT-THROUGH (Magpie layered window). "
+                                     "The window is skipped by hit testing, so the GAME window under "
+                                     "the pointer gets the real mouse; the 0.5.1 PostMessage pump is "
+                                     "OFF. Rollback: DispHitThrough=0.");
+                }
+                else if (mgpu::gpu1::dcomp_overlay_mode() == 0)
+                {
+                    mgpu::diag::info("[MGPU][MP3] mouse arm: 0.5.1 PostMessage pump (DispHitThrough=0). "
+                                     "The window takes the mouse and posts it to the game's client area.");
+                }
+
                 hwnd = CreateWindowExW(
                     ex_style,
                     class_name_w,
@@ -734,7 +1111,68 @@ namespace
                     if (mgpu::strace::on()) { char d[96]; snprintf(d, sizeof d, "mode=%d, settled in %.1f ms on this thread", r313_mode ? 1 : 0, mgpu::strace::now_ms() - r313_s0); mgpu::strace::ev(mgpu::strace::R_BT, "mode-settled", d); }   // R313
                     if (!r313_mode)
                     {
+                        // [MP3] The layered window must be made opaque BEFORE it is shown, or it
+                        // is simply never drawn (a layered window without UpdateLayeredWindow /
+                        // SetLayeredWindowAttributes has no surface). 255 is deliberate: Magpie's
+                        // own comment on this line is "设置窗口不透明。不完全透明时可关闭 DirectFlip"
+                        // - an opaque layered window can keep DirectFlip, a partly transparent one
+                        // cannot. The hit-test transparency comes from WS_EX_TRANSPARENT, not from
+                        // alpha, so 255 costs nothing.
+                        if (hit_through)
+                        {
+                            if (!SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA))
+                            {
+                                const DWORD gle = GetLastError();
+                                // A layered window without this call is never drawn. Drop the layering
+                                // so the picture is at least visible; the mouse stays unusable this
+                                // run and the log says so instead of pretending.
+                                const LONG_PTR fex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+                                SetWindowLongPtrW(hwnd, GWL_EXSTYLE,
+                                                  (LONG_PTR)(fex & ~(WS_EX_LAYERED | WS_EX_TRANSPARENT)));
+                                snprintf(line, sizeof line,
+                                         "[MGPU][MP3] ERROR SetLayeredWindowAttributes(LWA_ALPHA=255) failed "
+                                         "GetLastError=%lu - WS_EX_LAYERED was removed so the picture is "
+                                         "visible, but the mouse will NOT work this run. Set "
+                                         "DispHitThrough=0 to run the 0.5.1 pump arm instead.",
+                                         (unsigned long)gle);
+                                mgpu::diag::error(line);
+                            }
+                            else
+                            {
+                                mgpu::diag::info("[MGPU][MP3] layered window ready: WS_EX_LAYERED | "
+                                                 "WS_EX_NOREDIRECTIONBITMAP | WS_EX_NOACTIVATE | "
+                                                 "WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT, LWA_ALPHA=255 "
+                                                 "(opaque). Copied from Magpie: hit testing skips this "
+                                                 "window, so the GAME window under the pointer receives "
+                                                 "the real mouse and keeps its own cursor. Nothing is "
+                                                 "forwarded and raw input stays the game's.");
+                            }
+                        }
                         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+                        // [FG-1 2026-11-27] HAND THE FOREGROUND BACK - ONCE, WITHOUT AttachThreadInput.
+                        // Ported from the 0.5.1 tree (nc-051 gpu1_context.cpp:27160-27181, [H7/A-fg]):
+                        // "A NULL FOREGROUND IS WHAT KILLS KEYBOARD AND CLICKS. This window is topmost
+                        // and covers the screen, so Windows gave foreground to it; one request puts it
+                        // back on the game. No thread attach, no input-queue sharing, nothing to crash."
+                        //
+                        // This is the step the 0.6.0 port never had, and it explains the exact symptoms
+                        // reported on 2026-11-27: the camera (raw input, needs the foreground) dead, clicks
+                        // (delivered to the foreground window) dead, while Slate still reacts to the
+                        // cursor being over an option - hover is a position message, not a focus input.
+                        {
+                            HWND gh = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+                            if (gh == nullptr) gh = GetForegroundWindow();
+                            if (gh != nullptr && gh != hwnd)
+                            {
+                                SetForegroundWindow(gh);
+                                char lf[260];
+                                snprintf(lf, sizeof lf,
+                                         "[MGPU][FG1] foreground handed back to the game: hwnd=%p fg_now=%p equal=%d. A NULL FOREGROUND IS WHAT KILLS KEYBOARD AND CLICKS.",
+                                         (void *)gh, (void *)GetForegroundWindow(),
+                                         (GetForegroundWindow() == gh) ? 1 : 0);
+                                mgpu::diag::info(lf);
+                            }
+                        }
                         if (mgpu::strace::on()) mgpu::strace::ev(mgpu::strace::R_BT, "window-shown", "mode 0: ShowWindow(SW_SHOWNOACTIVATE)");
                     }
                     else
@@ -784,7 +1222,6 @@ namespace
                             const bool k_u = RegisterHotKey(nullptr, MGPU_HOTKEY_INT_UP,
                                                 MOD_CONTROL | MOD_ALT, VK_F11) != FALSE;
                             const bool k_p =
-                                mgpu::gpu1::dcomp_overlay_mode() &&
                                 RegisterHotKey(nullptr, MGPU_HOTKEY_PEEK,
                                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F6) != FALSE;
                             // Registered independently of the peek key, like every other
@@ -808,6 +1245,20 @@ namespace
                                          "you reach that overlay - and how you dismiss the "
                                          "run-end screen. It unroots a visual and roots it again; "
                                          "the stream is never touched.",
+                                         k_p ? "OK" : "FAILED");
+                                if (k_p) mgpu::diag::info(pk);
+                                else     mgpu::diag::warn(pk);
+                            }
+                            else
+                            {
+                                char pk[460];
+                                snprintf(pk, sizeof pk,
+                                         "[MGPU][V52] peek hotkey: CTRL+ALT+F6 hides and restores "
+                                         "the bridge window = %s. DcompOverlay=0 puts the neural "
+                                         "picture in this window, so hiding it shows the LIVE game "
+                                         "(native, no NR, native cadence) underneath; the stream is "
+                                         "untouched and F6 again brings the picture back. This is "
+                                         "the mode-0 form of the mode-1 visual unroot.",
                                          k_p ? "OK" : "FAILED");
                                 if (k_p) mgpu::diag::info(pk);
                                 else     mgpu::diag::warn(pk);
@@ -909,7 +1360,7 @@ namespace
                                 ngx_retry_t0 = GetTickCount64();
                             }
                         }
-                        else
+                        else if (mgpu::gpu1::ui_ini_read("NgxProbe", 0) == 1)
                         {
                             ngx_probe_pending = true;
                             ngx_probe_t0 = GetTickCount64();
@@ -920,6 +1371,17 @@ namespace
                                              "The first NGX Init in this process is then made after "
                                              "the game's own startup, not during it. NgxProbeAtStart=1 "
                                              "restores the old place.");
+                        }
+                        else
+                        {
+                            // [R246b 2026-11-26] OFF BY DEFAULT. The probe calls nvngx Init_Ext, CreateFeature,
+                            // Evaluate and Release on the GAME's device with this add-on's private
+                            // nvngx_dlssnr.dll. Measured 00:19:22, with a stale previous instance present, that
+                            // sequence ended in the game's render thread crashing about two seconds later (audio
+                            // kept playing). It answers a diagnostic question, so it is now opt-in: NgxProbe=1.
+                            mgpu::diag::info("[MGPU][R246] NGX probe OFF (NgxProbe absent or 0, the default since 2026-11-26): "
+                                             "this add-on makes no nvngx Init in the game's process. The neural arm path "
+                                             "is unchanged; set NgxProbe=1 only when the probe's answer is wanted.");
                         }
 
                         // P1.3: the first milestone that touches the bus.
@@ -1068,10 +1530,20 @@ namespace
                     // V52. Acted on HERE rather than counted like the others:
                     // it changes no stream state, so there is nothing for the
                     // present loop to pick up, and it runs on the thread that
-                    // owns the composition objects. Unreachable in mode 0 -
-                    // the key is not registered there.
+                    // owns the window/composition objects.
+                    //
+                    // Mode 1: unroot the composition visual - the game and its
+                    // own ReShade overlay are already underneath it.
+                    // Mode 0: there is no visual; the bridge's own window IS the
+                    // thing covering the game, so the equivalent is hiding that
+                    // window. Same contract either way: the stream is untouched
+                    // and CTRL+ALT+F6 brings the neural output back.
                     if (m.message == WM_HOTKEY && m.wParam == MGPU_HOTKEY_PEEK)
-                    { (void)mgpu::gpu1::dcomp_peek_toggle(); continue; }
+                    {
+                        if (mgpu::gpu1::dcomp_overlay_mode()) (void)mgpu::gpu1::dcomp_peek_toggle();
+                        else                                 peek_toggle(hwnd);
+                        continue;
+                    }
                     // The panel draws its next frame from the flag, so this is immediate and
                     // needs neither a restart nor the panel to be open. R330 (F1): toggle() only
                     // flips PanelSimple; the layout is never touched from this thread. Like
@@ -1259,6 +1731,7 @@ namespace
                     unsigned long prev_pid = 0;
                     const unsigned prev_n = (ready
                                              ? mgpu::gpu1::other_instances_of_this_exe(&prev_pid) : 0u);
+                    bool abandon = false;   // [R248b] set when a previous instance would not exit
                     if (ready && prev_n != 0u)
                     {
                         // R248: a previous instance of this exe is still alive.
@@ -1276,13 +1749,24 @@ namespace
                         if (pw < NGX_PREV_INSTANCE_WAIT_MAX_MS) { /* keep presenting; try again next iteration */ }
                         else
                         {
+                            // [R248b 2026-11-26] ABANDON; DO NOT GO AHEAD. Measured 00:19:22: a previous PBZ
+                            // instance (pid 17836) was still alive, this branch said "going ahead with the Init
+                            // anyway", the probe then ran Init_Ext/CreateFeature/Evaluate/Release on the GAME's
+                            // device with a private nvngx_dlssnr.dll - and the game's render thread crashed about
+                            // two seconds later while the audio kept playing. Two instances initialising NGX on
+                            // one machine is not a race worth winning: this probe answers a diagnostic question,
+                            // so it gives up and says so.
                             snprintf(line, sizeof line,
-                                     "[MGPU][R248] the previous instance (pid %lu) is STILL running after %llu ms - going "
-                                     "ahead with the Init anyway.", prev_pid, pw);
+                                     "[MGPU][R248] the previous instance (pid %lu) is STILL running after %llu ms - "
+                                     "PROBE ABANDONED: this instance makes NO NGX Init. Close the other instance and "
+                                     "relaunch if the probe's answer is wanted.", prev_pid, pw);
                             mgpu::diag::warn(line);
+                            ngx_probe_pending = false;
+                            ngx_prev_wait_logged = false;
+                            abandon = true;
                         }
                     }
-                    if (ready &&
+                    if (ready && !abandon &&
                         (prev_n == 0u || (GetTickCount64() - ngx_prev_wait_t0) >= NGX_PREV_INSTANCE_WAIT_MAX_MS))
                     {
                         ngx_probe_pending = false;
@@ -1482,6 +1966,20 @@ namespace
                 mgpu::gpu1::capture_poll();
 
                 ++frame;
+                // [FOL-1] topmost while the game owns the foreground, hidden while it does not (0.5.1's [H7/B]).
+                follow_foreground(hwnd, frame);
+                // [MP3 2026-11-27] KEEP THE HIT-TEST IN THE MAGPIE STATE. One cheap style read
+                // per frame; the style is written only when the answer changes. While the bridge's
+                // own over-picture panel is drawn the window must take the mouse back, otherwise
+                // the panel cannot be clicked; the moment it stops being drawn the window goes
+                // transparent again and the game underneath gets every event natively.
+                if (hit_through_enabled())
+                {
+                    const bool panel_up = mgpu::live_panel::drawn_recently();
+                    set_hit_through(hwnd, !panel_up,
+                                    panel_up ? "the over-picture panel was drawn recently and needs the clicks"
+                                             : "the game owns the screen underneath");
+                }
                 if (frame == 1)
                 {
                     mgpu::diag::info("[MGPU][T5] first successful present (frame 1) - the "
@@ -1489,6 +1987,31 @@ namespace
                     mgpu::strace::note_first_present();   // R313
                 }
                 else if (frame % 600 == 0)
+
+                // [MP-2 2026-11-27] THE PUMP'S OWN LINE. Without it the census counters cannot speak, and
+                // a pump that forwards nothing looks exactly like one that forwards everything. Every 10 s:
+                // messages received, clicks received, the game window it posts to, and - the part that
+                // decides everything - WHO OWNS THE FOREGROUND right now. A game that does not own the
+                // foreground reads neither raw input (camera) nor clicks, whatever we post to it.
+                if (input_pump_enabled())
+                {
+                    static unsigned long long mp_last_ms = 0ull;
+                    const unsigned long long mp_now = GetTickCount64();
+                    if (mp_last_ms == 0ull || (mp_now - mp_last_ms) >= 10000ull)
+                    {
+                        mp_last_ms = mp_now;
+                        HWND gh = input_game_window();
+                        HWND fgw = GetForegroundWindow();
+                        snprintf(line, sizeof line,
+                                 "[MGPU][MP2] mouse pump: received %llu msg(s), %llu click(s); target=%p fg=%p fg_is_game=%d; game window %s. fg_is_game=0 is the root cause: raw input (camera) and clicks both need the game to own the foreground. DispClickThrough=0 = this window TAKES the mouse and posts it on.",
+                                 (unsigned long long)s_mouse_msgs.load(std::memory_order_relaxed),
+                                 (unsigned long long)s_mouse_clicks.load(std::memory_order_relaxed),
+                                 (void *)gh, (void *)fgw, (fgw != nullptr && fgw == gh) ? 1 : 0,
+                                 (mgpu::gpu1::dcomp_game_hwnd() != nullptr) ? "known" : "NOT known yet - using the foreground window");
+                        mgpu::diag::info(line);
+                    }
+                }
+
                 {
                     snprintf(line, sizeof line,
                              "[MGPU][T5] present loop alive: frame %llu thread id 0x%X",

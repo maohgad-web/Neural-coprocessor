@@ -353,6 +353,17 @@ bool is_host(void *runtime)
            runtime == g_windowless.load(std::memory_order_relaxed);
 }
 
+// [CT-1 2026-11-27] IS THE OVER-PICTURE PANEL ON SCREEN RIGHT NOW. Same guard [R293] uses to decide
+// whether the game's input may be blocked: drawn within GUARD_BLOCK_MS means the player can see it,
+// and while it is visible the bridge window MUST keep the hit (otherwise the panel cannot be clicked).
+bool drawn_recently()
+{
+    if (!on()) return false;
+    const unsigned long long last = g_host_drawn_ms.load(std::memory_order_relaxed);
+    if (last == 0ull) return false;
+    return (GetTickCount64() - last) <= GUARD_BLOCK_MS;
+}
+
 void note_opened_on(void *runtime, bool open)
 {
     if (!on() || runtime == nullptr) return;
