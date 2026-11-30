@@ -1,4 +1,4 @@
-// MGPU Bridge - the bridge thread (T3; window + message pump arrive with T4)
+﻿// MGPU Bridge - the bridge thread (T3; window + message pump arrive with T4)
 //
 // Thread creation uses _beginthreadex, not CreateThread: this thread uses
 // CRT facilities (snprintf, std::mutex, std::atomic), and CreateThread
@@ -47,6 +47,16 @@
 #include "live_panel.hpp"   // [CT-1] drawn_recently(): keep the over-picture panel clickable
 #include "startup_trace.hpp"   // R313
 #include "worker.hpp"
+
+// R440 (PaceInstr=1): the loop's own clock. The marks are taken only when the instrument is on,
+// so an absent PaceInstr costs this file one relaxed load per iteration.
+static inline long long r440_qpc()
+{
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+
 
 // T4 (brief section 00, exception 1): the add-on's own module handle,
 // defined in dllmain.cpp and captured at DLL_PROCESS_ATTACH.
@@ -166,11 +176,11 @@ namespace
     // [MP3 2026-11-27] MAGPIE'S HIT-TEST. COPIED, NOT INVENTED.
     //
     // Source (local checkout tmp_magpie\magpie-dlss5-amd, Magpie Experimental -
-    // "大力喜鹊"):
+    // "婢堆冨閸犳粓绠?):
     //   ScalingWindow.cpp:290-303, 354-367  the output window is created
     //       WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
     //   ScalingWindow.cpp:807-810           SetLayeredWindowAttributes(hwnd, 0, 255,
-    //       LWA_ALPHA), with the comment "设置窗口不透明。不完全透明时可关闭 DirectFlip"
+    //       LWA_ALPHA), with the comment "鐠佸墽鐤嗙粣妤€褰涙稉宥夆偓蹇旀閵嗗倷绗夌€瑰苯鍙忛柅蹇旀閺冭泛褰查崗鎶芥４ DirectFlip"
     //       - opaque on purpose, because a partly transparent layered window can lose
     //       DirectFlip;
     //   CursorManager.cpp:685-700, 758-761  WS_EX_TRANSPARENT is toggled on the window
@@ -1114,7 +1124,7 @@ namespace
                         // [MP3] The layered window must be made opaque BEFORE it is shown, or it
                         // is simply never drawn (a layered window without UpdateLayeredWindow /
                         // SetLayeredWindowAttributes has no surface). 255 is deliberate: Magpie's
-                        // own comment on this line is "设置窗口不透明。不完全透明时可关闭 DirectFlip"
+                        // own comment on this line is "鐠佸墽鐤嗙粣妤€褰涙稉宥夆偓蹇旀閵嗗倷绗夌€瑰苯鍙忛柅蹇旀閺冭泛褰查崗鎶芥４ DirectFlip"
                         // - an opaque layered window can keep DirectFlip, a partly transparent one
                         // cannot. The hit-test transparency comes from WS_EX_TRANSPARENT, not from
                         // alpha, so 255 costs nothing.
@@ -1944,15 +1954,36 @@ namespace
                     mgpu::diag::error_direct(fb);
                     (void)mgpu::gpu1::ui_ini_write_word("DcompOverlay", "0");
                 }
+                // R440 (PaceInstr=1): the four marks that partition this iteration. When the
+                // instrument is off, pace_instr_on() is one relaxed load and no clock is read.
+                const bool r440_on = mgpu::gpu1::pace_instr_on();
+                const long long r440_t_iter = r440_on ? r440_qpc() : 0;
                 mgpu::gpu1::stream_poll();
-                if (!mgpu::gpu1::stream_present_gate(4))
+                const long long r440_t_poll = r440_on ? r440_qpc() : 0;
+                const bool r440_gate_ok = mgpu::gpu1::stream_present_gate(mgpu::gpu1::gate_timeout_ms());
+                const long long r440_t_gate = r440_on ? r440_qpc() : 0;
+                if (!r440_gate_ok)
+                {
+                    if (r440_on) mgpu::gpu1::pace_cycle(r440_t_iter, r440_t_poll, r440_t_gate, r440_t_gate, false, false);
                     continue;
+                }
 
                 // R341 (FrameGen=4): the pacing thread presents this frame (generated first, real half an
                 // interval later). False = not on, or not started yet: present as today.
                 const bool r341_paced = mgpu::fg::handoff(cr, cg, cb);
 
-                if (!r341_paced && !mgpu::gpu1::present_frame(cr, cg, cb))
+                bool r440_presented = true;
+                bool r440_failed = false;
+                if (!r341_paced)
+                {
+                    const bool ok = mgpu::gpu1::present_frame(cr, cg, cb);
+                    r440_presented = ok;
+                    r440_failed = !ok;
+                }
+                if (r440_on)
+                    mgpu::gpu1::pace_cycle(r440_t_iter, r440_t_poll, r440_t_gate,
+                                           r440_qpc(), true, r440_presented);
+                if (r440_failed)
                 {
                     // The first failure is already logged with its step,
                     // HRESULT and removal reason (one-shot, in
@@ -1964,6 +1995,7 @@ namespace
                 // frame has actually been captured. Placed after the present so
                 // its one expensive poll cannot delay a frame that was ready.
                 mgpu::gpu1::capture_poll();
+                mgpu::gpu1::pace_mark_post(1);   // R440: end of capture_poll
 
                 ++frame;
                 // [FOL-1] topmost while the game owns the foreground, hidden while it does not (0.5.1's [H7/B]).
@@ -1980,6 +2012,7 @@ namespace
                                     panel_up ? "the over-picture panel was drawn recently and needs the clicks"
                                              : "the game owns the screen underneath");
                 }
+                mgpu::gpu1::pace_mark_post(2);   // R440: end of follow_foreground + the hit-test read
                 if (frame == 1)
                 {
                     mgpu::diag::info("[MGPU][T5] first successful present (frame 1) - the "
@@ -2047,6 +2080,7 @@ namespace
                         if (mgpu::strace::on()) { char w[120]; snprintf(w, sizeof w, "GPU 1 device removed (poll) hr=0x%08X", (unsigned)reason); mgpu::strace::record(w, (unsigned)reason); }   // R313
                     }
                 }
+                mgpu::gpu1::pace_mark_post(3);   // R440: end of the title / device-removed pair
                 continue;
             }
 

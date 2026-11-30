@@ -57,6 +57,21 @@
 // system co-operation, and a timestamp cannot be stale in the way a version
 // constant that somebody forgot to bump can be. The version string beside it
 // is bumped by hand at release and the two disagreeing is itself information.
+// [R3-1 2026-12-01] THAT ARGUMENT HAS A HOLE, AND THIS EDIT IS HERE TO PLUG IT: __TIME__ is stamped
+// when THIS translation unit is compiled, so a build that only recompiles some other file relinks a
+// binary whose [R141n] still reports the previous build's time (seen today: a 04:39 link claiming
+// 03:07:35). Touching this file makes the stamp move with the link, which is the one thing an arm's
+// identity depends on. [R3-P1a 2026-12-01] bumped again for the flip-thread arm; bumped a second
+// time for the two review fixes (lost flip result, handover lost mid-run), so this stamp names the
+// binary that actually gets deployed and not the one before the audit. [X5 2026-12-01] bumped for
+// the 5x/6x panel rows, the one-click starter set and the DcompOverlay binding. [P1A-OFF 2026-12-01]
+// bumped when the flip thread was compiled out - the arm that made the picture disappear after arm;
+// its code stays behind #if 0 in gpu1_context.cpp, with the verdict that killed it. [X5-AUTO
+// 2026-12-01] bumped for the one-click starter set: Depth/MVec raised with the rest, and the note
+// that tells the player a restart will land the rate with DcompOverlay=0. [KEYS 2026-12-01] bumped
+// when the last two hard-coded thresholds (XeFGSceneThreshold, XeFGGapResetMs) became keys - same
+// defaults, so the picture is unchanged - and when both were put on the GATE 3c/5 line so a run
+// prints the values it is actually using.
 // R173. BUMPED 2026-09-19, and the comment above had already named this exact
 // hazard: "the version string beside it is bumped by hand at release and the
 // two disagreeing is itself information". It was not bumped when this tree
@@ -130,6 +145,7 @@
 #include "sl_probe.hpp"   // SL1
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
 #include "sl_camera.hpp"  // R379: the game's camera block for frame generation from slSetConstants, off unless FGCamera=1
+#include "xess_fg.hpp"    // XeSS-FG on the neural card: the unload tail calls release/disarm
 #include "alt_ffx_hook.hpp"  // R381: N01950's FidelityFX hook as the FSR contract route, off unless FfxHook=1
 #include "alt_ngx_hook.hpp"  // R377: N01950's inline NGX hook as an alternative route, off unless NgxHook=1
 #include "depth_src.hpp"  // R376: the game's own depth as a lane source, off unless DepthSource=1|2|3
@@ -4867,6 +4883,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
                              "DllMain, because ReShade does not always raise destroy_device "
                              "and an unclosed session poisons the next launch.");
             mgpu::gpu1::stream_shutdown();
+            // XeSS-FG tail. [GUIDE 2026-12-01] THIS USED TO RUN HERE, BEFORE worker::stop(), AND THAT WAS THE BUG:
+            // on the FreeLibrary path the bridge thread is still live (see the note above), and handover_disarm()
+            // ends in FreeLibrary(libxess_fg) - i.e. we unmapped the DLL that thread's Present/tag calls live in.
+            // The guide's own shutdown order (L1070-1074) puts "no longer being used" first; on this path that
+            // means the presenting thread has to be stopped first, so the two calls moved below worker::stop().
+            // They are idempotent: the ordered teardown in gpu1::shutdown() already did both when it ran.
         }
 #if defined(MGPU_HAVE_IMGUI)
         reshade::unregister_overlay("MGPU Bridge", draw_mgpu_overlay);
@@ -4876,6 +4898,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // and DllMain is single-threaded with respect to ReShade's dispatch.
         mgpu::probe::shutdown();
         mgpu::worker::stop();
+        // [GUIDE 2026-12-01] NOW the XeSS-FG tail, after the presenting thread has actually left. Reaching this line
+        // means no thread can be inside the proxy chain any more, which is what L1070-1074 asks for before a destroy.
+        mgpu::xess_fg::release();
+        mgpu::xess_fg::handover_disarm();
         // R101c: PUT THE IMPORT SLOTS BACK BEFORE THIS DLL GOES AWAY.
         // ~150 modules hold pointers into this image. Unloading without
         // restoring them leaves every one of those slots aimed at unmapped

@@ -30,6 +30,9 @@ const size_t OFF_PREV_TO_CLIP = 288;   // float4x4 prevClipToClip
 const size_t OFF_POS = 376;            // float3 cameraPos (jitterOffset 352, mvecScale 360, pinhole 368)
 const size_t OFF_UP = 388, OFF_RIGHT = 400, OFF_FWD = 412;
 const size_t OFF_NEAR = 424, OFF_FAR = 428, OFF_FOV = 432, OFF_ASPECT = 436;
+// [FEED 2026-11-29] the two scalars between cameraPos's neighbours that nothing read before:
+// jitterOffset sits at 352 and mvecScale at 360 (see the base-layout note above).
+const size_t OFF_JITTER = 352, OFF_MVSCALE = 360;
 const size_t BLOCK = 440;              // bytes copied: everything up to and including cameraAspectRatio
 // StructType of sl::Constants: { 0xdcd35ad7, 0x4e4a, 0x4bad, { 0xa9, 0xc, 0xe0, 0xc4, 0x9e, 0xb2, 0x3a, 0xfe } }
 const unsigned char GUID_CONSTANTS[16] = { 0xd7, 0x5a, 0xd3, 0xdc, 0x4a, 0x4e, 0xad, 0x4b,
@@ -48,9 +51,11 @@ struct rec
 {
     unsigned long long n;      // call number, 0 = empty
     bool ok;                   // the four matrices are finite
+    bool jit_ok, mvs_ok;       // [FEED] the two scalars are finite and inside Streamline's sentinel
     float c2p[16], p2c[16], v2c[16], c2v[16];
     float pos[3], up[3], right[3], fwd[3];
     float cam_near, cam_far, fov, aspect;
+    float jit[2], mvs[2];      // [FEED] jitterOffset @352, mvecScale @360
 };
 const unsigned CALLS = 32u;    // constants calls kept
 const unsigned SEALS = 64u;    // seal stamps kept
@@ -74,6 +79,7 @@ std::atomic<unsigned long long> g_seals{0}, g_seal_busy{0};
 // bridge thread only
 unsigned long long g_pairs = 0ull, g_pairs_ok = 0ull, g_no_stamp = 0ull, g_gap = 0ull, g_too_long = 0ull, g_bad_rec = 0ull;
 unsigned long long g_no_call = 0ull;           // R383: a game frame inside the pair had no new constants call
+std::atomic<unsigned long long> g_at_misses{0};   // [FEED] single-frame looks with no record for that frame
 // R393: the newest camera handed to the generator, kept for the totals line (bridge thread only)
 float g_smp_row3[4] = {}, g_smp_diag[2] = {}, g_smp_pos[3] = {}, g_smp_lens[4] = {};
 unsigned g_smp_frames = 0u; bool g_smp_have = false, g_smp_lens_ok = false;
@@ -122,6 +128,15 @@ bool finite16(const float *m)
     return true;
 }
 
+// [FEED 2026-11-29] the scalar twin. Streamline uses the same sentinel (3.4028235e38) for a
+// scalar it did not state, so a value at or beyond it means "not stated", not "huge".
+bool finite2(const float *v)
+{
+    for (int i = 0; i < 2; ++i)
+        if (!(v[i] == v[i]) || v[i] >= SL_INVALID || v[i] <= -SL_INVALID) return false;
+    return true;
+}
+
 void take(const void *values)
 {
     g_calls.fetch_add(1ull, std::memory_order_relaxed);
@@ -143,6 +158,8 @@ void take(const void *values)
     memcpy(r.pos, b + OFF_POS, 12); memcpy(r.up, b + OFF_UP, 12); memcpy(r.right, b + OFF_RIGHT, 12); memcpy(r.fwd, b + OFF_FWD, 12);
     memcpy(&r.cam_near, b + OFF_NEAR, 4); memcpy(&r.cam_far, b + OFF_FAR, 4);
     memcpy(&r.fov, b + OFF_FOV, 4); memcpy(&r.aspect, b + OFF_ASPECT, 4);
+    memcpy(r.jit, b + OFF_JITTER, 8); memcpy(r.mvs, b + OFF_MVSCALE, 8);   // [FEED]
+    r.jit_ok = finite2(r.jit); r.mvs_ok = finite2(r.mvs);                   // [FEED]
     r.ok = finite16(r.c2p) && finite16(r.p2c) && finite16(r.v2c) && finite16(r.c2v);
     if (!r.ok) g_not_finite.fetch_add(1ull, std::memory_order_relaxed);
 
@@ -349,6 +366,44 @@ bool pair(unsigned long long f_prev, unsigned long long f_cur, camera &out)
     }
     return ok;
 }
+
+// [FEED 2026-11-29] ONE frame's own statement. Same records `pair` reads and the same numbering
+// (a seal stamped with f = produced + 1, closed by tick()), but no pairing: the XeFG arm tags the
+// frame it is about to present, so what it needs is that frame's jitter / mvecScale / matrices.
+// A miss is counted and returns false - the caller then feeds nothing rather than a stale value,
+// because a one-frame-old jitter is a DIFFERENT small offset, not a better guess than 0.
+bool at(unsigned long long f, frame &out)
+{
+    out = frame{};
+    if (!g_installed.load(std::memory_order_relaxed) || f == 0ull) return false;
+    bool ok = false;
+    {
+        std::lock_guard<std::mutex> lk(g_mx);
+        const fclose_t fc = g_frame[(unsigned)(f % FRAMES)];
+        if (fc.t == f && fc.n != 0ull)
+        {
+            const rec &r = g_rec[(unsigned)(fc.n % CALLS)];
+            if (r.n == fc.n && r.ok)
+            {
+                memcpy(out.view_to_clip, r.v2c, 64); memcpy(out.clip_to_view, r.c2v, 64);
+                out.jit[0] = r.jit[0]; out.jit[1] = r.jit[1];
+                out.mvs[0] = r.mvs[0]; out.mvs[1] = r.mvs[1];
+                out.cam_near = r.cam_near; out.cam_far = r.cam_far; out.fov = r.fov; out.aspect = r.aspect;
+                out.ok = true;
+                out.jit_ok = r.jit_ok; out.mvs_ok = r.mvs_ok;
+                out.lens_ok = r.cam_near < SL_INVALID && r.cam_far < SL_INVALID &&
+                              r.fov < SL_INVALID && r.aspect < SL_INVALID &&
+                              r.cam_near == r.cam_near && r.cam_far == r.cam_far &&
+                              r.fov == r.fov && r.aspect == r.aspect;
+                ok = true;
+            }
+        }
+    }
+    if (!ok) g_at_misses.fetch_add(1ull, std::memory_order_relaxed);
+    return ok;
+}
+
+unsigned long long at_misses() { return g_at_misses.load(std::memory_order_relaxed); }
 
 void uninstall()
 {

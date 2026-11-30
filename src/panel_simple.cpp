@@ -57,6 +57,7 @@
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
 #include "fg_gpu1.hpp"          // [G/0.6.0] mgpu::fg::on() - this build only runs the author's FG module (FgOurs=0)
+#include "xess_fg.hpp"          // [HOT 2026-11-29] the XeSS live switch (on/off + SetNumInterpolatedFrames)
 #include "diag.hpp"
 
 namespace mgpu::psimple
@@ -822,6 +823,14 @@ namespace mgpu::psimple
             // [GROW 2026-11-28] multiplier is read live only with FGLive=1. Selecting a row is the
             // operator asking for a live change; without this the new FGMulti waits for a restart.
             (void)mgpu::gpu1::ui_ini_write("FGLive", 1);
+            // [PANEL XESS 2026-11-29] 0.5.1 的规矩照抄：选 DLSS / FSR / off 时把 XeFG 三键清 0。
+            // 否则一条残留的 XeFG=1 会让下一局去 arm Intel 库、占住链，而用户以为自己在跑 DLSS。
+            if (fg != 6)
+            {
+                (void)mgpu::gpu1::ui_ini_write("XeFG", 0);
+                (void)mgpu::gpu1::ui_ini_write("XeFGChain", 0);
+                (void)mgpu::gpu1::ui_ini_write("XeFGHandover", 0);
+            }
         }
 
         void fg_off_radio(const char *id)
@@ -904,13 +913,110 @@ namespace mgpu::psimple
             fg_row_note(3, 2, "FSR");
         }
 
+        // [HOT 2026-11-29] THE XeSS ROW IS LIVE NOW, the way the DLSS-G row is: off is
+        // xefgSwapChainSetEnabled(0) (the feature stays armed, the proxy passes real frames
+        // through, no re-arm and no chain change) and 2x/3x/4x are
+        // xefgSwapChainSetNumInterpolatedFrames(1/2/3). The keys below are what the next launch
+        // reads; the live calls are what this session uses.
+        //
+        // WHAT IS NOT COPIED FROM THE DLSS-G ROW: its grow/shrink. There the textures belong to
+        // us, so a down-shift really releases VRAM. Here the provider sizes its temporary heaps
+        // at init from maxInterpolatedFrames, so the up-shift ceiling is what init asked for and a
+        // down-shift frees nothing until the chain is rebuilt. The note says so instead of
+        // promising megabytes it cannot give.
+        void xess_pick(int frames_n)
+        {
+            // [X5 2026-12-01] ONE CLICK IS THE WHOLE STARTER SET. The user's ask was literal: the
+            // keys are too many to remember and the failure mode of forgetting one is silent (a
+            // missing XeFGUnlock leaves the provider at its shipped ceiling of 1, so the picture is
+            // 2x and nothing says why). So this writes the set that a hand-tuned ini needs:
+            //   XeFG / XeFGHandover / XeFGGen  - the three the 0.6.0 arm reads before it will touch
+            //                                    the chain at all (FrameGen is NOT one of them in this
+            //                                    tree: that key belongs to the DLSS-G and FSR arms, so
+            //                                    it is written 0 to make sure only one backend arms).
+            //   XeFGFrames                     - the count this session asks for
+            //   XeFGMaxInterp                  - the ceiling baked into the provider's immediates at
+            //                                    arm; X6 = 5 is the last value the table accepts
+            //   XeFGUnlock=3                   - the five-site in-memory patch without which the
+            //                                    ceiling stays 1 whatever the two keys above say
+            //   Depth / MVec                   - the two GUIDE INPUTS. Without them the provider is
+            //                                    handed no depth and no vectors, answers "Missing
+            //                                    resource" and passes the real frame through: a
+            //                                    correct-looking 2x-less picture that no key names.
+            //                                    Raised only when they are below what XeSS needs, so a
+            //                                    deliberate higher setting survives.
+            (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);        // 0.6.0: DLSS-G/FSR off, XeFG gates on XeFG=
+            (void)mgpu::gpu1::ui_ini_write("XeFG", 1);
+            (void)mgpu::gpu1::ui_ini_write("XeFGHandover", 1);
+            (void)mgpu::gpu1::ui_ini_write("XeFGGen", 1);
+            (void)mgpu::gpu1::ui_ini_write("XeFGUnlock", 3);
+            // [HOT-XFG 2026-12-01] THE CEILING IS NOT THE RATE. It is handed to InitFromSwapChain and
+            // sizes the provider's temporary heaps; once the chain exists it cannot move, and every
+            // live rate request is clamped to it. Writing the picked rate here is what made "pick a
+            // higher rate" demand a restart. Bake the table's last value (5 = 6x) and let
+            // SetNumInterpolatedFrames move the rate inside it, live.
+            (void)mgpu::gpu1::ui_ini_write("XeFGMaxInterp", 5);
+            (void)mgpu::gpu1::ui_ini_write("XeFGFrames", frames_n);
+            if (mgpu::gpu1::ui_ini_read("Depth", 0) < 1) (void)mgpu::gpu1::ui_ini_write("Depth", 1);
+            if (mgpu::gpu1::ui_ini_read("MVec", 0) < 3) (void)mgpu::gpu1::ui_ini_write("MVec", 3);
+            // [X5-BIND 2026-12-01] XeSS-FG AND THE COMPOSITION CHAIN ARE MUTUALLY EXCLUSIVE, AND THE
+            // FAILURE IS A CRASH, NOT AN ERROR. A composition chain has no HWND, so
+            // InitFromSwapChain returns -18 and 9 ms later the process dies in ntdll writing 0x24
+            // (two dumps, same instruction). The binding is therefore written here as well as
+            // enforced at arm: DcompOverlay=0 whenever XeSS-FG is on.
+            (void)mgpu::gpu1::ui_ini_write("DcompOverlay", 0);
+            mgpu::xess_fg::ui_set_enabled(true);
+            mgpu::xess_fg::ui_set_frames((unsigned)frames_n);
+        }
+
         void row_fg_xess()
         {
-            fg_off_radio("xess_off"); ImGui::SameLine();
-            fg_pick(6, 3, 2, "2x", "xess_x2"); ImGui::SameLine();
-            fg_pick(6, 3, 3, "3x", "xess_x3"); ImGui::SameLine();
-            fg_pick(6, 3, 4, "4x", "xess_x4");
-            fg_row_note(6, 3, "XeSS");
+            // [X5 2026-12-01] selected means "the XeFG gate is on" (XeFG=1), not FrameGen==6: in
+            // this tree FrameGen belongs to the other two arms, and the run that produced
+            // framesPresented=5 had FrameGen=0.
+            const bool sel = (mgpu::gpu1::ui_ini_read("XeFG", 0) == 1);
+            const bool live = mgpu::xess_fg::handover_live();
+            // the marker is the count IN USE while the chain lives, not the ini key
+            const int c_n = live ? (int)mgpu::xess_fg::ui_frames()
+                                 : (mgpu::gpu1::ui_ini_read("XeFGFrames", 1));
+            const bool on = live ? mgpu::xess_fg::ui_enabled()
+                                 : (mgpu::gpu1::ui_ini_read("XeFGGen", 0) != 0);
+            // the ceiling the provider was patched to at arm; a pick above it cannot be honoured
+            // in this session, only in the next one. The EFFECTIVE value is asked for, not the ini's,
+            // because the arm raises a lower ini value to 5 in memory.
+            const int c_max = (int)mgpu::xess_fg::ui_ceiling();
+
+            if (ImGui::RadioButton(L("ui.off", "off", "xess_off").c_str(), sel && !on))
+            {
+                (void)mgpu::gpu1::ui_ini_write("XeFGGen", 0);
+                if (live) mgpu::xess_fg::ui_set_enabled(false);
+            }
+            ImGui::SameLine();
+            if (ImGui::RadioButton(L("ui.fgopt", "2x", "xess_x2").c_str(), sel && on && c_n == 1)) xess_pick(1);
+            ImGui::SameLine();
+            if (ImGui::RadioButton(L("ui.fgopt", "3x", "xess_x3").c_str(), sel && on && c_n == 2)) xess_pick(2);
+            ImGui::SameLine();
+            if (ImGui::RadioButton(L("ui.fgopt", "4x", "xess_x4").c_str(), sel && on && c_n == 3)) xess_pick(3);
+            ImGui::SameLine();
+            if (ImGui::RadioButton(L("ui.fgopt", "5x", "xess_x5").c_str(), sel && on && c_n == 4)) xess_pick(4);
+            ImGui::SameLine();
+            if (ImGui::RadioButton(L("ui.fgopt", "6x", "xess_x6").c_str(), sel && on && c_n == 5)) xess_pick(5);
+            ImGui::SameLine();
+            if (!sel)
+                ImGui::TextDisabled("%s", T("ui.xess_note_off",
+                    "XeSS: not selected - click a rate to turn it on (writes every key it needs)").c_str());
+            else if (!live)
+                ImGui::TextDisabled("%s %d%s | %d%s", T("ui.xess_note_launch",
+                    "XeSS: RESTART to apply - DcompOverlay is 0, ceiling baked").c_str(), c_max + 1,
+                    T("ui.fg_x", "x").c_str(), c_n + 1, T("ui.fg_x", "x").c_str());
+            else if (c_n > c_max)
+                ImGui::TextDisabled("%s %d%s", T("ui.xess_note_restart",
+                    "XeSS: restart required - this session was patched to a ceiling of").c_str(),
+                    c_max + 1, T("ui.fg_x", "x").c_str());
+            else
+                ImGui::TextDisabled("%s %d%s", T("ui.xess_note_live",
+                    "XeSS: live - off/passthrough now, rate at the next present; in use:").c_str(),
+                    on ? c_n + 1 : 1, T("ui.fg_x", "x").c_str());
         }
 
         // [OURS 2026-11-24] The composite's silhouette guard. The 11-21 config ran it OFF

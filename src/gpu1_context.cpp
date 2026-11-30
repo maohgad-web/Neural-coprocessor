@@ -62,7 +62,9 @@
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
+#include "xess_fg.hpp"     // XeSS-FG on the neural card (XeFG=1). Absent = one file that never loads
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
+#include "fg_hud.hpp"     // [HUD 2026-11-29] the same layered readout, now ticked by the XeSS-FG arm too
 #include "mvec_sel.hpp"    // [C1] the vector sieve, layer 1 made real (read-only: it never delivers)
 #include "mvec_desc.hpp"   // [C1] the one probe accessor the sieve needs (see the header)  // [PORT v2] FgOurs=1 -> our own DLSS-G module (fg_ours.cpp); absent -> the line above
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
@@ -102,6 +104,11 @@ namespace mgpu { HMODULE module_handle(); }
 
 namespace mgpu::gpu1
 {
+// [SYNC 2026-11-30] READ-ONLY mailbox: what the neural queue (s.nq/s.nf) had completed at the moment
+// the guides were recorded, plus the value the bridge had signalled. Written by the stream code, read by
+// present_frame, never gating anything. -1 means 'the stream never wrote it' - a value, not a zero.
+static std::atomic<long long> g_sync_nq_done{-1ll}, g_sync_nq_want{-1ll};
+static std::atomic<unsigned long long> g_sync_nq_stamp{0ull};
 namespace
 {
     struct state
@@ -131,7 +138,15 @@ namespace
         IDXGISwapChain3 *swapchain = nullptr;
         ID3D12DescriptorHeap *rtv_heap = nullptr;
         // BB1: PresentBuffers decides how many of these exist (create_present_chain).
-        static const unsigned MAX_BACKBUFFERS = 6;
+        // [DEPTH 2026-12-01] 6 -> 8, and the reason is measured, not felt. With 4x the proxy wants four flips per source
+// frame; `[R440]` puts the proxy's Present at ~5 ms typical but 24-27 ms in the tail, and the C-5 run showed what
+// that does: when Present + poll + post exceed one source interval, the next source frame arrives before the
+// present finishes, `consumed` advances by 2 while only one present happens, and a REAL frame never reaches the
+// screen (`cons>1` in five hole lines). A deeper chain is the only lever left that does not touch the provider:
+// B-5 (PresentBuffers 5 -> 6) already cut the Present mean 31% and the >38 ms tail 38%, and 6 was this cap.
+// DXGI allows up to 16 for FLIP_DISCARD. Every use below goes through this one constant (backbuffer array, RTV
+// heap size, the loops, the resize clamp), so the depth and its bookkeeping cannot drift apart.
+static const unsigned MAX_BACKBUFFERS = 8;
         ID3D12Resource *backbuffer[MAX_BACKBUFFERS] = {};
         unsigned present_buffers = 2;
         // ---- D6: an allocator RING, not a single allocator ----
@@ -1178,6 +1193,37 @@ bool create_present_chain(HWND hwnd)
         // or 2: unchanged. Read when the chain is made: changing it needs a restart.
         bb_count = (UINT)ui_ini_read("PresentBuffers", 2);
         if (bb_count < 2u) bb_count = 2u;
+        // [MFG-QUEUE 2026-11-29] THE PRESENT QUEUE IS LAID FOR THE MULTIPLIER.
+        // sm86's report, section 4.1, says it in one line: the component that ships a
+        // multi-frame plugin "lays its internal present queue for 4X at init; forcing more
+        // frames overflows it and the generation fails or crashes". XeSS-FG's proxy hands
+        // N+1 frames to the chain per application present, so a chain with fewer than N+2
+        // buffers cannot hold one burst - and this chain is built with PresentBuffers=3 by
+        // default (log: [T5] buffers=3). The note above this line already measured the same
+        // thing on davidm71's 4K probe: 2 buffers band even at 2X, 3 or 4 are clean or nearly
+        // clean at 2X and still occasional at 4X, 6 clean at both. So with XeFG on, lay the
+        // buffers for the ceiling the chain may be switched up to: max(ini, ceiling + 2).
+        {
+            const int xfg_on = ui_ini_read("XeFG", 0);
+            if (xfg_on == 1)
+            {
+                unsigned need = (unsigned)ui_ini_read("XeFGFrames", 1);
+                const unsigned maxi = (unsigned)ui_ini_read("XeFGMaxInterp", 2);
+                if (need < 1u) need = 1u;
+                if (maxi > need) need = maxi;          // the ceiling the chain may be switched up to
+                const unsigned want_b = need + 2u;
+                if (bb_count < want_b)
+                {
+                    char q[240];
+                    snprintf(q, sizeof q, "[MGPU][T5] present queue laid for the multiplier: %u -> %u buffer(s) "
+                             "(XeFG ceiling %u interpolated frame(s), one burst = %u frames; PresentBuffers=%u).",
+                             bb_count, want_b, need, need + 1u, (unsigned)ui_ini_read("PresentBuffers", 2));
+                    ui_ini_read("PresentBuffers", 2);   // keep the call count stable (no-op read)
+                    mgpu::diag::info(q);
+                    bb_count = want_b;
+                }
+            }
+        }
         if (bb_count > state::MAX_BACKBUFFERS) bb_count = state::MAX_BACKBUFFERS;
         scd.BufferCount = bb_count;
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
@@ -1754,6 +1800,404 @@ static thread_local ID3D12Resource *t_fg_src = nullptr;
 static thread_local D3D12_RESOURCE_STATES t_fg_rest = D3D12_RESOURCE_STATE_COMMON;
 static thread_local unsigned long long t_present_fv = 0ull;
 void present_override(ID3D12Resource *src, D3D12_RESOURCE_STATES rest) { t_fg_src = src; t_fg_rest = rest; }
+// ---- XeSS-FG guides: recorded where their state is known, read at present ----
+//
+// WHY A RECORD AND NOT A LOOKUP. The tag needs the resource AND the state it will
+// be in when the present list executes. The consume path knows both; present_frame
+// knows neither. The state is s.tex_in_rest, not NON_PIXEL_SHADER_RESOURCE: the
+// T1b / R78 barriers at the end of the consume put depth and vectors back to their
+// resting state, and that is what the present list finds a few microseconds later.
+namespace
+{
+// [CAM 2026-11-29] The two matrices the XeFG guide asks for - "row-major order without applied
+// jitter" and nothing more - built from the title's own statement. The projection is a formula over
+// four scalars; the view is the reference integration's construction from the basis and position.
+// Both are LH / D3D depth 0..1, which is what the reference uses against this same API.
+static void cam_build_proj(const mgpu::calibrator::cam &c, float m[16], bool inverted)
+{
+    float zn = c.near_v;
+    float zf = (c.far_v != c.near_v) ? c.far_v : c.near_v + 1.0f;
+    // [CAM 2026-11-29 12:3x] THE REFERENCE SWAPS NEAR/FAR FOR AN INVERTED-DEPTH TITLE, AND SO MUST WE.
+    // OptiScaler, XeFG_Dx12.cpp (pinned optiscaler/OptiScaler@8054fbd4), in the constants block:
+    //   if (Config::Instance()->FGXeFGDepthInverted...) std::swap(_cameraNear[i], _cameraFar[i]);
+    //   ... XMMatrixPerspectiveFovLH(_cameraVFov[i], _cameraAspectRatio[i], _cameraNear[i], _cameraFar[i]);
+    // This title's depth measures REVERSED ([R244]: 100% of samples at 0.0 with the frame cleared to far),
+    // and XeFGInverted=1 tells the provider so - but the matrix we built until 12:2x was forward-Z, i.e.
+    // it contradicted the depth in the same frame. The provider linearises depth with this matrix.
+    if (inverted) { const float t = zn; zn = zf; zf = t; }
+    const float aspect = (c.aspect > 0.0001f) ? c.aspect : (16.0f / 9.0f);
+    const float h = 1.0f / tanf((c.vfov > 0.0001f) ? (c.vfov * 0.5f) : 0.5f);
+    const float w = h / aspect;
+    m[0] = w;  m[1] = 0.0f; m[2] = 0.0f; m[3] = 0.0f;
+    m[4] = 0.0f; m[5] = h;  m[6] = 0.0f; m[7] = 0.0f;
+    m[8] = 0.0f; m[9] = 0.0f; m[10] = zf / (zf - zn); m[11] = 1.0f;
+    m[12] = 0.0f; m[13] = 0.0f; m[14] = -(zn * zf) / (zf - zn); m[15] = 0.0f;
+}
+static void cam_build_view(const mgpu::calibrator::cam &c, float m[16])
+{
+    auto dot3 = [](const float a[3], const float b[3]) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    const float x = -dot3(c.pos, c.right);
+    const float y = -dot3(c.pos, c.up);
+    const float z = -dot3(c.pos, c.fwd);
+    m[0] = c.right[0]; m[1] = c.up[0]; m[2] = c.fwd[0]; m[3] = 0.0f;
+    m[4] = c.right[1]; m[5] = c.up[1]; m[6] = c.fwd[1]; m[7] = 0.0f;
+    m[8] = c.right[2]; m[9] = c.up[2]; m[10] = c.fwd[2]; m[11] = 0.0f;
+    m[12] = x; m[13] = y; m[14] = z; m[15] = 1.0f;
+}
+
+// [GUIDE 2026-12-01] THE GUIDES ARE PUBLISHED ATOMICALLY NOW. This struct is written on the GAME's render thread
+// (xfg_note_depth/xfg_note_mvec, once per game frame) and read on the BRIDGE thread (the tag site in present_frame).
+// Until today nothing synchronized the two, so the pair the provider receives - a resource pointer together with the
+// extent and state that describe it - could be assembled from two different frames. For the tag that is not a
+// cosmetic race: D:89-103 makes the resource, its size and its incoming state ONE contract, and a torn triple is
+// exactly the kind of input the library answers with a negative result and no explanation.
+// The scalars, pointers and flags below are therefore atomics: the reader gets one consistent value per field and
+// the writer pays one store per field (no lock, nothing on the game thread that can block).
+// WHAT IS DELIBERATELY LEFT PLAIN, and why: the float ARRAYS (jit/mvs/proj/view/jit_decl/proj_jit_res). Copying a
+// 16-float matrix atomically needs a lock or a double buffer, and the only reader of those arrays would tear at
+// most one frame's matrix. On this title that tear cannot even be observed: every arm today logged
+// `view=identity(no-camera) proj=identity(no-camera)` - the arrays are never written with anything but identity,
+// because the title resolves Streamline dynamically ([R379] TAP INSTALLED: 0 slots). If a title ever states real
+// matrices, this struct needs a seqlock around the arrays and the note here is where that starts.
+struct xfg_guides_t
+{
+    std::atomic<ID3D12Resource *> depth{nullptr}, mvec{nullptr};
+    std::atomic<unsigned> depth_state{(unsigned)D3D12_RESOURCE_STATE_COMMON};
+    std::atomic<unsigned> mvec_state {(unsigned)D3D12_RESOURCE_STATE_COMMON};
+    std::atomic<unsigned> dw{0}, dh{0}, mw{0}, mh{0}, reset{0};
+    // [FEED 2026-11-29] the game's own statement for THIS frame, looked up by the same frame
+    // number the seal and fg::record use. Filled only when XeFGFeed asks for a bit; a miss leaves
+    // the pointers null and the tag feeds the previous constant (see xess_fg.hpp).
+    float jit[2] = { 0.0f, 0.0f }, mvs[2] = { 0.0f, 0.0f };
+    std::atomic<bool> jit_ok{false}, mvs_ok{false};
+    std::atomic<unsigned> mv_low_res{0};
+    // [CONTRACT 2026-11-29] what the title DECLARED this frame, so the provider constant can be
+    // derived by rule instead of typed (xess_fg.hpp, bit 2). Cleared whenever the read fails.
+    std::atomic<bool> have_table{false}, mv_jittered{false}, depth_inverted{false}, is_hdr{false};
+    // [CAM 2026-11-29] the two matrices, built from the game's statement when XeFGFeed asks for them.
+    // Rebuilt or cleared EVERY frame: a matrix left over from a previous frame is worse than none.
+    float view[16] = {}, proj[16] = {};
+    std::atomic<bool> proj_stated{false};   // 1 = proj holds the title's own view->clip, 0 = our derivation
+    std::atomic<int> proj_layout{0};        // 1 = used as stored, 2 = transposed, 0 = no usable stated matrix
+    std::atomic<bool> proj_jit_match{false};// the matrix carried the jitter and it was moved out of it
+    std::atomic<bool> jit_from_matrix{false};// the jitter fed this frame came from the projection, not the declaration
+    float jit_decl[2] = { 0.0f, 0.0f };   // the DECLARED jitter (pixels), kept for the side-by-side log
+    float proj_jit_res[2] = { 0.0f, 0.0f };   // residual of that equality (NDC), for the log
+    std::atomic<bool> view_ok{false}, proj_ok{false};
+    // [SRC 2026-11-30] the reason the matrices are identity when they are: the title's block is no longer
+    // advancing (stale) or was never readable (absent). Carried to the feed line so `proj=identity` is never
+    // printed without saying WHICH identity - the 05:07 arm showed a frozen matrix reported as `stated-t`,
+    // and a label that does not come from the site that chose the value is worse than no label.
+    std::atomic<bool> cam_stale{false}, cam_absent{true};   // absent until a fill proves otherwise: the first frame has no camera and must not claim "mask"
+};
+xfg_guides_t g_xfg_guides;
+// [FEED] self-certifying counters: how many looks, how many found a published calibrator table,
+// and how many of those actually carried the jitter key. A zero in the last one is the number that
+// says "this is not a test of jitter", and it is printed on its own line.
+unsigned long long g_xfg_feed_look = 0ull, g_xfg_feed_src = 0ull, g_xfg_feed_jit = 0ull;
+// TWO SETTERS, not one: depth and vectors are unpacked in different blocks (R331's
+// depth gate and the R78 vector gate), and each block only has its own handle in
+// scope. Recording at the unpack is what makes the handles non-null regardless of
+// which generator is armed - the FG record site below only runs when DLSS-G is.
+void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long long f)
+{
+    g_xfg_guides.depth = d; g_xfg_guides.depth_state = ds;
+    if (d != nullptr) { const D3D12_RESOURCE_DESC q = d->GetDesc(); g_xfg_guides.dw = (unsigned)q.Width; g_xfg_guides.dh = q.Height; }
+    mgpu::xess_fg::note_guide_depth();   // [S4] the turnstile: this frame's depth is in hand
+    // [SRCUP2 2026-11-30] the slot-reuse guard's witness. Depth and vectors come off the SAME ring slot
+    // (tex_depth[ii] / tex_mvec_r[ii]), so the distance measured here is the distance for both.
+    mgpu::xess_fg::note_guide_texture(d, f);
+    // [FEED] one lookup per unpacked frame, and only when a bit asks for one. THE SOURCE IS THE
+    // CALIBRATOR, not the Streamline constant tap: measured 2026-11-29 09:48, this title resolves
+    // Streamline dynamically and the import-slot tap installs 0 slots ([R379] TAP INSTALLED: 0),
+    // so slcam never had a record. The calibrator's inline hook on _nvngx.dll IS live here
+    // ([R377] mode=2 resolved=1), and it already reads Jitter_Offset_X/Y and MV_Scale_X/Y off the
+    // game's own parameter block - the same numbers sl::Constants would have carried.
+    if (mgpu::xess_fg::feed_mask() != 0u)
+    {
+        ++g_xfg_feed_look;
+        mgpu::calibrator::table ct{};
+        if (mgpu::calibrator::read(ct))
+        {
+            ++g_xfg_feed_src;
+            g_xfg_guides.jit_ok = (ct.have & mgpu::calibrator::KEY_JITTER) != 0u;
+            g_xfg_guides.mvs_ok = (ct.have & mgpu::calibrator::KEY_MV_SCALE) != 0u;
+            g_xfg_guides.jit[0] = g_xfg_guides.jit_ok ? ct.jitter_x : 0.0f;
+            g_xfg_guides.jit[1] = g_xfg_guides.jit_ok ? ct.jitter_y : 0.0f;
+            g_xfg_guides.jit_decl[0] = g_xfg_guides.jit[0]; g_xfg_guides.jit_decl[1] = g_xfg_guides.jit[1];
+            g_xfg_guides.jit_from_matrix = false;
+            g_xfg_guides.mvs[0] = g_xfg_guides.mvs_ok ? ct.mv_scale_x : 0.0f;
+            g_xfg_guides.mvs[1] = g_xfg_guides.mvs_ok ? ct.mv_scale_y : 0.0f;
+            g_xfg_guides.mv_low_res = ct.mv_low_res;
+            if (g_xfg_guides.jit_ok) ++g_xfg_feed_jit;
+            // [CONTRACT] the declared contract, for the selection rules in the tag.
+            g_xfg_guides.have_table = true;
+            g_xfg_guides.mv_jittered = ct.mv_jittered != 0u;
+            g_xfg_guides.depth_inverted = ct.depth_inverted != 0u;
+            g_xfg_guides.is_hdr = ct.is_hdr != 0u;
+        }
+        else
+        {
+            g_xfg_guides.jit_ok = false; g_xfg_guides.mvs_ok = false;
+            g_xfg_guides.have_table = false; g_xfg_guides.mv_jittered = false;
+            g_xfg_guides.depth_inverted = false; g_xfg_guides.is_hdr = false;
+        }
+
+        // [CAM] the two matrices, each under its own bit so a failure in one cannot be read as the other.
+        const unsigned fm = mgpu::xess_fg::feed_mask();
+        g_xfg_guides.proj_ok = false;
+        g_xfg_guides.view_ok = false;
+        // [SRC 2026-11-30] per-frame: absent unless this frame proves otherwise.
+        g_xfg_guides.cam_stale = false; g_xfg_guides.cam_absent = true;
+        if ((fm & (4u | 16u)) != 0u)
+        {
+            mgpu::calibrator::cam cc{};
+            if (mgpu::calibrator::read_camera(cc))
+            {
+                // [GUIDE 2026-12-01] the HUD-less publish that stood here is DELETED with the tag it fed: the
+                // guide pairs that optional input with UI composition ENABLED (S:490-512) and we never enable it.
+                // [STALE 2026-11-30] THE CAMERA BLOCK CAN GO STALE, AND IT GOES STALE SILENTLY.
+                //
+                // Measured 05:07-05:10 (game's own FG off): the DLSS-G constants block stops being written, but it
+                // stays readable, so this code kept handing the provider the LAST matrix it saw. Six samples across
+                // 106 s were byte-identical, and ETW showed 3,752 of 4,045 frames carrying ONE jitter value (92.7%)
+                // - while the library answered SUCCESS on 99.7% of them. Nothing complains, so nothing catches it.
+                //
+                // THE DETECTOR: the same view->clip plus camera position for STALE_RUN consecutive camera frames
+                // means the block is no longer advancing. 8 frames is 0.2-0.3 s here; a player cannot hold a camera
+                // bit-identical for that long, and if a menu does, falling back to identity costs nothing (no
+                // motion to get wrong). Threshold is a frame count, not a wall clock, so it does not depend on rate.
+                //
+                // THE FALLBACK, and why identity rather than the derived matrix: the declared jitter keeps flowing
+                // from the live lane, so we simply STOP overwriting it; the frozen matrix is not handed over at all,
+                // and the derived path is skipped too because on this title it is known-suspect (near 0.01 vs 10,
+                // FOV used as vertical - A16). Identity is the configuration Magpie ships for exactly this case,
+                // and the guide requires the matrices to be PRESENT, not to be meaningful.
+                bool cam_stale = false;
+                {
+                    static unsigned long long sig_last = 0ull;
+                    static unsigned cam_same = 0u;
+                    static bool said_stale = false;
+                    bool ok16 = cc.v2c_ok;
+                    for (int i = 0; ok16 && i < 16; ++i)
+                        if (!(cc.view_to_clip[i] == cc.view_to_clip[i]) ||
+                            cc.view_to_clip[i] > 1.0e30f || cc.view_to_clip[i] < -1.0e30f) ok16 = false;
+                    g_xfg_guides.cam_absent = !ok16;
+                    if (ok16)
+                    {
+                        unsigned long long h = 1469598103934665603ull;
+                        for (int i = 0; i < 16; ++i)
+                        {
+                            unsigned u = 0u;
+                            memcpy(&u, &cc.view_to_clip[i], 4);
+                            h = (h ^ (unsigned long long)u) * 1099511628211ull;
+                        }
+                        for (int i = 0; i < 3; ++i)
+                        {
+                            unsigned u = 0u;
+                            memcpy(&u, &cc.pos[i], 4);
+                            h = (h ^ (unsigned long long)u) * 1099511628211ull;
+                        }
+                        if (h == sig_last)
+                        {
+                            if (cam_same < 1000000u) ++cam_same;
+                        }
+                        else
+                        {
+                            sig_last = h;
+                            cam_same = 0u;
+                        }
+                        cam_stale = (cam_same >= 8u);
+                        g_xfg_guides.cam_stale = cam_stale;
+                        if (cam_stale != said_stale)
+                        {
+                            said_stale = cam_stale;
+                            char lc4[280];
+                            if (cam_stale)
+                                snprintf(lc4, sizeof lc4, "[MGPU][XFG][HO] CAMERA STALE after %u identical camera "
+                                         "frames: the title's constants block stopped advancing (its own frame "
+                                         "generation is off). view/proj fall back to IDENTITY and the jitter that "
+                                         "is fed is the DECLARED one, which still flows from the live lane.",
+                                         cam_same);
+                            else
+                                snprintf(lc4, sizeof lc4, "[MGPU][XFG][HO] CAMERA LIVE again: the block advanced "
+                                         "after %u identical frame(s); the stated view/proj are fed once more.",
+                                         cam_same);
+                            mgpu::diag::info(lc4);
+                        }
+                    }
+                }
+                const bool fin = [](const float *v, int n)
+                {
+                    for (int i = 0; i < n; ++i)
+                        if (!(v[i] == v[i]) || v[i] > 1.0e30f || v[i] < -1.0e30f) return false;
+                    return true;
+                }(cc.pos, 12);
+                g_xfg_guides.proj_stated = false;
+                g_xfg_guides.jit_from_matrix = false;
+                if (fm & 4u)
+                {
+                    // [CONTRACT 2026-11-29 13:3x] CONTRACT FIRST, REFERENCE SECOND.
+                    // Guide: the projection must be "in a row-major order WITHOUT APPLIED JITTER", jitter is a
+                    // separate field. OptiScaler satisfies that with a derivation because its constants carry no
+                    // matrix - that is the fallback for a title stating none. THIS title states one, in a foreign
+                    // layout, with the jitter baked in (A15: the two offset terms equal the declared jitter in
+                    // 3/3 gameplay samples, x same sign, y negated). So the contract-faithful move is: normalise
+                    // the title's own projection (transpose by invariant, strip the baked jitter) and feed THAT;
+                    // derive only when no usable matrix is stated. A16 fed the derived one and was visibly worse
+                    // (near 0.01 vs the title's 10, and a 1.778x scale error) - that is why the reference path is
+                    // the fallback, not the rule.
+                    if (cc.v2c_ok)
+                    {
+                        const float *raw = cc.view_to_clip;
+                        float tra[16] = {};
+                        for (int rr = 0; rr < 4; ++rr)
+                            for (int cq = 0; cq < 4; ++cq) tra[rr * 4 + cq] = raw[cq * 4 + rr];
+                        const float *cand[2] = { raw, tra };
+                        int layout = 0;
+                        for (int k = 0; k < 2; ++k)
+                        {
+                            const float *m = cand[k];
+                            const bool zrow = fabsf(m[8]) < 1e-3f && fabsf(m[9]) < 1e-3f;
+                            const bool wrow = fabsf(m[12]) < 1e-4f && fabsf(m[13]) < 1e-4f && fabsf(m[15]) < 1e-4f &&
+                                              fabsf(fabsf(m[14]) - 1.0f) < 0.05f;
+                            if (zrow && wrow) { layout = k + 1; break; }
+                        }
+                        g_xfg_guides.proj_layout = layout;
+                        if (layout != 0 && !cam_stale)
+                        {
+                            memcpy(g_xfg_guides.proj, cand[layout - 1], sizeof g_xfg_guides.proj);
+                            const float jx = g_xfg_guides.proj[2], jy = g_xfg_guides.proj[6];
+                            const float jx_px = (g_xfg_guides.dw != 0u) ? jx * (float)g_xfg_guides.dw * 0.5f : 0.0f;
+                            const float jy_px = (g_xfg_guides.dh != 0u) ? jy * (float)g_xfg_guides.dh * 0.5f : 0.0f;
+                            // The contract bounds jitterOffset to [-0.5, 0.5]; a term inside that range IS the
+                            // jitter and is moved out. Outside it the term is not jitter (an off-centre
+                            // projection lives there) and the matrix stays untouched.
+                            //
+                            // [JITSIGN 2026-11-30] THE y SIGN, SETTLED BY INVARIANT RATHER THAN BY EYE.
+                            // 17 samples across four runs, every one in which both sources were fresh, agree:
+                            //     matrix_x == declared_x   and   matrix_y == -declared_y
+                            // (e.g. A19 @600: matrix -0.375/+0.0555555 vs declared -0.375/-0.0555555;
+                            //  0446 @600: +0.375/-0.0555556 vs +0.375/+0.0555556). The matrix carries the
+                            // offset in CLIP space, where y points up; the declared jitterOffset is in image
+                            // pixels, where y points down. So the two agree only after negating y, and this
+                            // code used to hand the provider the matrix's raw y - a flipped sign for every frame
+                            // in which the camera block was live. It is also the wrong priority: the title's own
+                            // declaration is the thing we transport (婢圭増妲戦崡鍐插礋娴?, the matrix is a fallback for a
+                            // title that declares none.
+                            if (g_xfg_guides.dw != 0u && g_xfg_guides.dh != 0u &&
+                                fabsf(jx_px) <= 0.5f && fabsf(jy_px) <= 0.5f && (jx != 0.0f || jy != 0.0f))
+                            {
+                                const float conv[2] = { jx_px, -jy_px };   // clip space -> image pixels
+                                if (g_xfg_guides.jit_ok)
+                                {
+                                    // Both sources fresh: check the invariant instead of trusting it. A miss
+                                    // means this title's convention differs from the one measured, and the
+                                    // declared value is then the one kept - never silently overwritten.
+                                    static bool said_mismatch = false;
+                                    const float ex = fabsf(g_xfg_guides.jit_decl[0] - conv[0]);
+                                    const float ey = fabsf(g_xfg_guides.jit_decl[1] - conv[1]);
+                                    if (!said_mismatch && (ex > 0.01f || ey > 0.01f))
+                                    {
+                                        said_mismatch = true;
+                                        char lj[300];
+                                        snprintf(lj, sizeof lj, "[MGPU][XFG][HO] JITTER CONVENTION MISS: matrix says "
+                                                 "(%.5f, %.5f) after the clip->image y flip, the title declared "
+                                                 "(%.5f, %.5f). The DECLARED pair is kept; the matrix fallback's "
+                                                 "conversion is what this line falsifies.", (double)conv[0],
+                                                 (double)conv[1], (double)g_xfg_guides.jit_decl[0],
+                                                 (double)g_xfg_guides.jit_decl[1]);
+                                        mgpu::diag::warn(lj);
+                                    }
+                                }
+                                else
+                                {
+                                    // No declaration: use the converted matrix value, and SAY it was converted.
+                                    g_xfg_guides.jit[0] = conv[0];
+                                    g_xfg_guides.jit[1] = conv[1];
+                                    g_xfg_guides.jit_ok = true;
+                                    g_xfg_guides.jit_from_matrix = true;
+                                }
+                                g_xfg_guides.proj[2] = 0.0f;
+                                g_xfg_guides.proj[6] = 0.0f;
+                            }
+                            g_xfg_guides.proj_ok = fin && 1;
+                            g_xfg_guides.proj_stated = true;
+                            g_xfg_guides.proj_jit_res[0] = jx_px;
+                            g_xfg_guides.proj_jit_res[1] = jy_px;
+                        }
+                    }
+                    if (!g_xfg_guides.proj_stated && cc.lens_ok && !cam_stale)
+                    {
+                        cam_build_proj(cc, g_xfg_guides.proj, mgpu::xess_fg::inverted_depth());
+                        g_xfg_guides.proj_ok = fin && 1;
+                    }
+                    // [CAM] THE CHECK, NOW IN GAMEPLAY. The first version fired on the first camera frame,
+                    // which is exactly the sample this project forbids (load/menu/cutscene). It now prints
+                    // the raw matrix once, then a delta every 600 CAMERA frames, so the numbers that decide
+                    // anything are from gameplay - and it prints the jitter terms so the layout claim is
+                    // falsifiable on every sample rather than asserted once.
+                    static unsigned cam_samp = 0u;
+                    static bool full_said = false;
+                    if (cc.v2c_ok)
+                    {
+                        ++cam_samp;
+                        if (cam_samp >= 600u && (cam_samp % 600u) == 0u)
+                        {
+                            if (!full_said)
+                            {
+                                full_said = true;
+                                char lc3[470];
+                                snprintf(lc3, sizeof lc3, "[MGPU][CAM] stated view->clip as stored (gameplay sample @%u): "
+                                         "%g %g %g %g | %g %g %g %g | %g %g %g %g | %g %g %g %g.",
+                                         cam_samp,
+                                         (double)cc.view_to_clip[0], (double)cc.view_to_clip[1], (double)cc.view_to_clip[2], (double)cc.view_to_clip[3],
+                                         (double)cc.view_to_clip[4], (double)cc.view_to_clip[5], (double)cc.view_to_clip[6], (double)cc.view_to_clip[7],
+                                         (double)cc.view_to_clip[8], (double)cc.view_to_clip[9], (double)cc.view_to_clip[10], (double)cc.view_to_clip[11],
+                                         (double)cc.view_to_clip[12], (double)cc.view_to_clip[13], (double)cc.view_to_clip[14], (double)cc.view_to_clip[15]);
+                                mgpu::diag::info(lc3);
+                            }
+                            float dproj[16] = {};
+                            cam_build_proj(cc, dproj, mgpu::xess_fg::inverted_depth());
+                            float mx = 0.0f; int worst = 0;
+                            for (int q = 0; q < 16; ++q)
+                            {
+                                const float d = fabsf(dproj[q] - g_xfg_guides.proj[q]);
+                                if (d > mx) { mx = d; worst = q; }
+                            }
+                            char lc2[560];
+                            snprintf(lc2, sizeof lc2, "[MGPU][CAM] matrix check @%u camera frames: fed=%s observed-layout=%d "
+                                     "(1 as-stored, 2 transposed, 0 none) title-jit-px %g/%g declared-jit-px %g/%g | "
+                                     "derived-vs-title max|delta|=%g at [%d][%d] | fed z row %g %g %g %g, w row %g %g %g %g.",
+                                     cam_samp, g_xfg_guides.proj_stated ? "stated" : "derived",
+                                     g_xfg_guides.proj_layout.load(),
+                                     (double)g_xfg_guides.proj_jit_res[0], (double)g_xfg_guides.proj_jit_res[1],
+                                     (double)g_xfg_guides.jit_decl[0], (double)g_xfg_guides.jit_decl[1],
+                                     (double)mx, worst / 4, worst % 4,
+                                     (double)g_xfg_guides.proj[8], (double)g_xfg_guides.proj[9],
+                                     (double)g_xfg_guides.proj[10], (double)g_xfg_guides.proj[11],
+                                     (double)g_xfg_guides.proj[12], (double)g_xfg_guides.proj[13],
+                                     (double)g_xfg_guides.proj[14], (double)g_xfg_guides.proj[15]);
+                            mgpu::diag::info(lc2);
+                        }
+                    }
+                }
+                if ((fm & 16u) && cc.basis_ok && fin && !cam_stale)
+                {
+                    cam_build_view(cc, g_xfg_guides.view);
+                    g_xfg_guides.view_ok = true;
+                }
+            }
+        }
+    }
+}
+void xfg_note_mvec(ID3D12Resource *m, D3D12_RESOURCE_STATES ms, unsigned reset)
+{
+    g_xfg_guides.mvec = m; g_xfg_guides.mvec_state = ms; g_xfg_guides.reset = reset;
+    if (m != nullptr) { const D3D12_RESOURCE_DESC q = m->GetDesc(); g_xfg_guides.mw = (unsigned)q.Width; g_xfg_guides.mh = q.Height; }
+    mgpu::xess_fg::note_guide_mvec();    // [S4] the turnstile: this frame's vectors are in hand
+}
+}   // namespace
 // R387 (FGPresentFree=1). The override source is a texture of the frame-generation module, alive until its release(),
 // which joins the pacing thread first. Its size and format are the stream's, fixed for the arm; they are read ONCE
 // under the stream lock (the first paced present) and kept here. Key absent: g_r387_on stays false.
@@ -1785,10 +2229,269 @@ ID3D12CommandQueue *present_queue_addref()
     return S.queue;
 }
 
+// ---------------------------------------------------------------------------
+// R440 (PaceInstr=1): the marks present_frame publishes for the present it is running.
+// Declared here because present_frame is above the block that reads them; the counters,
+// the windows and the two log lines live next to stream_present_gate (search "R440").
+// One writer and one reader, both the presenting thread, one call apart - they are atomics
+// only so that a stale read can cost a wrong microsecond in a log line and nothing else.
+// ---------------------------------------------------------------------------
+static std::atomic<long long> g_r440_enter{ 0 }, g_r440_fence0{ 0 }, g_r440_fence1{ 0 },
+                              g_r440_tag0{ 0 }, g_r440_tag1{ 0 },
+                              g_r440_pres0{ 0 }, g_r440_pres1{ 0 },
+                              g_r440_hud0{ 0 }, g_r440_hud1{ 0 }, g_r440_exit{ 0 };
+static std::atomic<unsigned>  g_r440_stat_ok{ 0 }, g_r440_dp{ 0 }, g_r440_skip{ 0 };
+// R440: the loop's own tail, published by worker.cpp through pace_mark_post().
+static std::atomic<long long> g_r440_p1{ 0 }, g_r440_p2{ 0 }, g_r440_p3{ 0 }, g_r440_p4{ 0 };
+static inline long long r440_qpc()
+{
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return t.QuadPart;
+}
+static inline void r440_mark(std::atomic<long long> &a) { a.store(r440_qpc(), std::memory_order_relaxed); }
+
+// [C5 2026-12-01] WHAT THE PROVIDER LAST SAID IT PRESENTED, PUBLISHED FOR THE HOLE LINE.
+//
+// The operator's report was "源帧 26 / 神经 40" during a load spike, and the HUD's own arithmetic (out = src x
+// framesPresented, 500 ms window) says that pair implies framesPresented ~= 1.5 for a moment. Nothing in the log
+// could confirm it: present_status() ran once per 600 presents (~23 s), so a one-second dip was averaged away.
+// The HUD already probes it every 30 presents (~0.2 s) - this publishes that same value instead of adding a
+// second provider call, and carries the age of the report so a stale number can never read as a fresh one.
+static std::atomic<unsigned> g_s3_fp_last{0u};            // framesPresented as last reported
+static std::atomic<unsigned> g_s3_fp_ena{0u};             // 1 = the probe ran; 0 = XeFGStatusProbe=0, value stale
+static std::atomic<unsigned long long> g_s3_fp_age{0ull}; // presents since that report
+
+// ================= [R3-P1a 2026-12-01] THE FLIP THREAD -- DISABLED =====================
+// [P1A-OFF 2026-12-01 05:2x] THIS ARM FAILED AND IS COMPILED OUT, NOT DELETED.
+//
+// What it did: moved the proxy Present onto its own thread so the 13.6 ms GPU wait and the 11.3 ms
+// Present could overlap. What happened (verdict_P1a.txt): on this library the proxy Present, called
+// from a foreign thread, did not return for >=250 ms on the FIRST frame after the hand-over - and
+// this file's guard then stopped the present loop, so the picture went away. Two runs, same place.
+//
+// The code stays behind #if 0 for the same reason the project keeps every tombstone: the numbers in
+// it are the ones a future attempt has to beat, and deleting it would make the next reader try the
+// same thing. It is NOT a switch and there is no key: the dead branch cannot be enabled by a user.
+#if 0
+// ================= [R3-P1a 2026-12-01] THE FLIP THREAD =====================
+//
+// WHY. Measured three runs running: stream_poll waits 13.6 ms for GPU 1, and the proxy Present
+// blocks 11.3 ms inside the library's pacer. One after the other on the same thread that is
+// 24.9 ms of a 25.25 ms source interval - 100%. Nothing absorbs a bad frame, so when the source
+// slows down the next source frame arrives while this one is still being presented: the consume
+// counter advances by two, one real frame never reaches the screen (measured: 17 windows in the
+// C-5 arm), and the frames that do reach it arrive late.
+//
+// The two costs are independent - one waits for the neural card, the other for the display side -
+// and the only thing that serialises them is that they share a thread. So this moves the SECOND
+// one off. It is NOT a display thread: it has no schedule, no queue depth above one, no clock and
+// no say in when anything is shown. Every frame is handed over the instant it is tagged, and the
+// one call it makes is the proxy Present that would otherwise have been made here.
+//
+// THE ORDERING RULE, AND WHY THE WAIT IS AT THE TOP OF THE NEXT FRAME. The guide's id contract
+// (L1020-1022) is that the tags recorded under an id are what the NEXT Present carries, and this
+// project's earlier arms established the hard edge: two proxy presents in flight at once break the
+// sequence. So presenting frame N and tagging frame N+1 must not overlap. The wait therefore sits
+// before the tagging of N+1 - and it costs nothing, because the poll that runs before it takes
+// longer than the flip it is waiting for. If that ever stops being true the wait is measured and
+// printed, not hidden.
+//
+// WHAT IS *NOT* MOVED: the tags, the copy, SetPresentId, the guides, the HUD, the counters. They
+// stay on the bridge thread, reading the live stream state at the moment they always did. Only
+// Present() and the two reads that must follow it in the same breath (GetFrameStatistics, the
+// XeLL PRESENT_END marker) cross over.
+namespace
+{
+struct flip_result
+{
+    HRESULT hr = S_OK;
+    unsigned pc = 0u;      // PresentCount right after the flip (includes generated frames, L1174-1179)
+    bool pc_ok = false;
+    double ms = 0.0;       // how long the flip itself took, on the flip thread
+    bool valid = false;
+};
+
+HANDLE          g_fl_go = nullptr;
+HANDLE          g_fl_done = nullptr;
+std::thread    *g_fl_thread = nullptr;
+IDXGISwapChain3 *g_fl_sc = nullptr;
+UINT            g_fl_interval = 0u;
+bool            g_fl_stats = false;
+flip_result     g_fl_res;                       // written before g_fl_seq is bumped, read after it
+// [R3-P1a REVIEW 2026-12-01] A RESULT MUST NOT BE LOST WHEN THE FLIP FINISHES BEFORE THE NEXT FRAME
+// ASKS FOR IT. The first draft gated the drain on `pending`, and `pending` is cleared by the flip
+// thread the moment it finishes - so on the perfectly normal timeline (flip 11.3 ms, then 13.6 ms of
+// poll before the next drain) the drain would find `pending == false` and silently discard the return
+// code and the frame statistics of every single frame. The sequence number below is what makes
+// "finished" and "already read" two different facts.
+std::atomic<unsigned long long> g_fl_seq{ 0ull };
+unsigned long long g_fl_seen = 0ull;            // bridge thread only
+std::atomic<bool> g_fl_pending{ false };
+std::atomic<bool> g_fl_stop{ false };
+std::atomic<unsigned long long> g_fl_n{ 0ull }, g_fl_fail{ 0ull };
+std::atomic<unsigned long long> g_fl_wait_n{ 0ull }, g_fl_wait_sum_us{ 0ull }, g_fl_wait_max_us{ 0ull };
+
+void flip_main()
+{
+    for (;;)
+    {
+        const DWORD w = WaitForSingleObject(g_fl_go, INFINITE);
+        if (w != WAIT_OBJECT_0) return;
+        if (g_fl_stop.load(std::memory_order_acquire)) return;
+        LARGE_INTEGER a{}, b{}, fq{};
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&a);
+        flip_result r{};
+        r.hr = g_fl_sc->Present(g_fl_interval, 0u);
+        // The marker describes a moment, not a result, and it belongs where the present happened -
+        // this thread's moment, not the bridge thread's.
+        mgpu::xess_fg::xell_present_end();
+        if (g_fl_stats)
+        {
+            DXGI_FRAME_STATISTICS fs{};
+            if (SUCCEEDED(g_fl_sc->GetFrameStatistics(&fs))) { r.pc = fs.PresentCount; r.pc_ok = true; }
+        }
+        QueryPerformanceCounter(&b);
+        if (fq.QuadPart > 0) r.ms = (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart;
+        r.valid = true;
+        g_fl_res = r;
+        g_fl_seq.fetch_add(1ull, std::memory_order_release);
+        g_fl_pending.store(false, std::memory_order_release);
+        SetEvent(g_fl_done);
+    }
+}
+
+bool flip_thread_ready() { return g_fl_thread != nullptr; }
+
+bool flip_start()
+{
+    if (g_fl_thread != nullptr) return true;    g_fl_go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    g_fl_done = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (g_fl_go == nullptr || g_fl_done == nullptr) return false;
+    g_fl_stop.store(false, std::memory_order_release);
+    g_fl_thread = new std::thread(flip_main);
+    return true;
+}
+
+// Drains the previous flip. Called once per frame before anything else is touched, so that the
+// tags that follow cannot be recorded while the previous Present is still in flight.
+flip_result flip_drain()
+{
+    flip_result r{};
+    const unsigned long long seq = g_fl_seq.load(std::memory_order_acquire);
+    if (seq == g_fl_seen) return r;   // nothing new since the last drain
+    if (g_fl_pending.load(std::memory_order_acquire))
+    {
+        LARGE_INTEGER a{}, b{}, fq{};
+        QueryPerformanceFrequency(&fq);
+        QueryPerformanceCounter(&a);
+        const DWORD w = WaitForSingleObject(g_fl_done, 250);
+        QueryPerformanceCounter(&b);
+        const double ms = (fq.QuadPart > 0) ? (double)(b.QuadPart - a.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0;
+        const unsigned long long us = (unsigned long long)(ms * 1000.0);
+        g_fl_wait_n.fetch_add(1ull, std::memory_order_relaxed);
+        g_fl_wait_sum_us.fetch_add(us, std::memory_order_relaxed);
+        unsigned long long mx = g_fl_wait_max_us.load(std::memory_order_relaxed);
+        while (us > mx && !g_fl_wait_max_us.compare_exchange_weak(mx, us)) {}
+        if (w != WAIT_OBJECT_0 || g_fl_seq.load(std::memory_order_acquire) == seq)
+        {
+            // A flip that never completed is a present that never returned. Counted, named, and the
+            // caller sees an invalid result - it must not be mistaken for "the frame was shown".
+            g_fl_fail.fetch_add(1ull, std::memory_order_relaxed);
+            return r;
+        }
+    }
+    r = g_fl_res;
+    g_fl_seen = seq;
+    return r;
+}
+
+bool flip_publish(IDXGISwapChain3 *sc, UINT interval, bool want_stats)
+{
+    if (sc == nullptr) return false;
+    if (g_fl_pending.load(std::memory_order_acquire)) return false;   // never two in flight
+    if (!flip_start()) return false;
+    g_fl_sc = sc;
+    g_fl_interval = interval;
+    g_fl_stats = want_stats;
+    g_fl_pending.store(true, std::memory_order_release);
+    SetEvent(g_fl_go);
+    const unsigned long long n = g_fl_n.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if ((n % 600ull) == 0ull)
+    {
+        const unsigned long long wn = g_fl_wait_n.load(std::memory_order_relaxed);
+        char l[300];
+        snprintf(l, sizeof l, "[MGPU][R3P1A] flip thread: %llu flip(s), %llu drain(s), drain mean %.2f ms "
+                 "max %.2f ms, failures %llu. A drain near a source interval means the flip no longer "
+                 "fits under the poll and this arm has stopped buying anything.",
+                 n, wn,
+                 (wn > 0ull) ? (double)g_fl_wait_sum_us.load(std::memory_order_relaxed) / 1000.0 / (double)wn : 0.0,
+                 (double)g_fl_wait_max_us.load(std::memory_order_relaxed) / 1000.0,
+                 g_fl_fail.load(std::memory_order_relaxed));
+        mgpu::diag::info(l);
+    }
+    return true;
+}
+
+void flip_stop()
+{
+    if (g_fl_thread == nullptr) return;
+    g_fl_stop.store(true, std::memory_order_release);
+    (void)flip_drain();          // the chain must not be in a Present while it is released
+    SetEvent(g_fl_go);           // wake it so it can see the stop flag and leave
+    if (g_fl_thread->joinable()) g_fl_thread->join();
+    delete g_fl_thread;
+    g_fl_thread = nullptr;
+    if (g_fl_go != nullptr) { CloseHandle(g_fl_go); g_fl_go = nullptr; }
+    if (g_fl_done != nullptr) { CloseHandle(g_fl_done); g_fl_done = nullptr; }
+}
+}   // namespace
+#endif   // [P1A-OFF] the flip thread: belongs to the failed P1-a arm, see the tombstone above
+
 bool present_frame(float r, float g, float b)
 {
     auto &S = st();
     t_present_fv = 0ull;   // R341: set after the Signal below
+
+    // R440: PaceInstr=1 only. Absent: one relaxed load per present and no QPC on this thread.
+    const bool r440_on = pace_instr_on();
+    if (r440_on) r440_mark(g_r440_enter);
+
+    // ---- [C 2026-11-29] REAL-ONLY: SKIP THE GAME'S OWN INTERPOLATED FRAMES ----
+    //
+    // With the game's native frame generation on, half of what reaches us is the GAME's
+    // interpolated frame: depth is refreshed every frame but the vectors are not (measured
+    // 2026-11-29: [R78] copies 1162 / missing 1241 = 48.4%). Presenting those to XeSS-FG makes
+    // it interpolate a 20 ms pair with the previous REAL frame's vector, which describes a
+    // 40 ms step - the generated frame lands on the next real frame instead of halfway.
+    //
+    // XeFGRealOnly=1 skips the present entirely for such a frame, so the provider's next pair
+    // is real -> real and its vectors match the spacing. That is the first half of the "X2 on
+    // top of the game's X2, evaluate the provider at X4" arm; the second half is XeFGFrames=3
+    // plus XeFGUnlock. Off by default: with the key absent nothing here runs.
+    if (mgpu::xess_fg::handover_live() && mgpu::xess_fg::real_only() && !mgpu::xess_fg::guides_fresh())
+    {
+        static unsigned long long c_skipped = 0ull;
+        if ((++c_skipped % 600ull) == 1ull)
+        {
+            char ro[240];
+            snprintf(ro, sizeof ro, "[MGPU][XFG][HO] real-only: %llu present(s) skipped - no fresh depth+vector "
+                     "since the last one (the game's own interpolated frame). The provider's next pair stays "
+                     "real -> real.", c_skipped);
+            mgpu::diag::info(ro);
+        }
+        // R440: nothing was presented. The next present's interval has to span from the last
+        // REAL present, so the loop is told this iteration was not a present.
+        g_r440_skip.store(1u, std::memory_order_relaxed);
+        return true;   // nothing was presented, and nothing failed
+    }
+
+    // [XELL 2026-11-30] the frame is real, so it gets the six required latency markers. Placed AFTER the
+    // real-only gate on purpose: a skipped frame is never presented, and a marker for a frame nobody shows
+    // is a worse lie than no marker. The sequence continues in two more places down this function, around
+    // ExecuteCommandLists and around Present - see [XELL] below.
+    mgpu::xess_fg::xell_frame_begin();
 
     // ---- [OURS] 2026-10-12: THE DISPLAYED FRAME RATE ---------------------------
     // This function is where a frame is actually handed to the compositor, so the gap
@@ -1923,6 +2626,7 @@ bool present_frame(float r, float g, float b)
     // existing failure path already handles a false return.
     if (slot_prev != 0 && fence->GetCompletedValue() < slot_prev)
     {
+        if (r440_on) r440_mark(g_r440_fence0);   // R440: the only wait on this thread, bracketed
         const HRESULT ehr = fence->SetEventOnCompletion(slot_prev, event);
         if (FAILED(ehr))
             return fail("SetEventOnCompletion (slot reuse)", static_cast<unsigned>(ehr));
@@ -2052,6 +2756,9 @@ bool present_frame(float r, float g, float b)
             return fail("slot reuse wait (stalled, not recoverable)", (unsigned)wr);
         }
     }
+    if (r440_on) r440_mark(g_r440_fence1);   // R440: fence1 is taken on every path; fence0 only
+                                             // when the wait was entered, and zero_marks clears it,
+                                             // so a present with no wait reads (0, x) -> 0.0 ms.
 
     // The allocator must be reset explicitly - resetting the command list
     // does not reclaim the allocator's memory, so omitting this grows it
@@ -2388,8 +3095,13 @@ bool present_frame(float r, float g, float b)
     if (FAILED(hr))
         return fail("Close", static_cast<unsigned>(hr));
 
+    // [XELL 2026-11-30] the CPU half of the frame is done: SIMULATION_END + RENDERSUBMIT_START, then the
+    // submit closes it and PRESENT_START opens - the same split Magpie uses (XeSSFGPresenter.cpp:954-1068).
+    mgpu::xess_fg::xell_simulation_end_submit_begin();
+
     ID3D12CommandList *const lists[1] = { cl };
     queue->ExecuteCommandLists(1, lists);
+    mgpu::xess_fg::xell_submit_end_present_begin();
 
     // Signal the fence for this frame, present with vsync - Present(1, 0),
     // never Present(0, 0): an uncapped loop would spin GPU 1 at full rate
@@ -2420,10 +3132,254 @@ bool present_frame(float r, float g, float b)
     // followed by a Present (the object is signalled once per freed slot; a wait with no Present after it would
     // cost the next one its 100 ms). It runs on THIS thread - the bridge thread or the FG pacing thread - with
     // no lock held, and never on a game thread.
+    // XeSS-FG: tag the guides and set the present id BEFORE the Present that hands
+    // this frame to the proxy. The colour is the back buffer the copy above filled
+    // (it is in PRESENT state by now - see the barrier at the end of the copy).
+    if (mgpu::xess_fg::handover_live() && mgpu::xess_fg::want_generation())
+    {
+        if (r440_on) r440_mark(g_r440_tag0);   // R440: the tag block, including the provider's five calls
+        static const float s3_view[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        static const float s3_proj[16] = { 1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1 };
+        const UINT s3_i = sc->GetCurrentBackBufferIndex();
+        ID3D12Resource *s3_col = (s3_i < state::MAX_BACKBUFFERS) ? S.backbuffer[s3_i] : nullptr;
+        static unsigned long long s3_f = 0ull;
+        ++s3_f;
+        static bool s3_said = false;
+        if (!s3_said)
+        {
+            s3_said = true;
+            mgpu::diag::info("[MGPU][XFG][HO] S3 tagging ON (shape = the 0.5.1 display slice's, B0->B1): "
+                             "constants -> depth -> vectors -> the back buffer REGION. "
+                             "The HUD-less tag that used to be listed here is deleted (it needs UI composition, "
+                             "which this build does not enable). depth/vectors come from the consume record; "
+                             "view/proj identity in this arm.");
+            // [GUIDE 2026-12-01] THE PRESENT PATH, STATED INSTEAD OF ASSUMED. The guide's own example is
+            // `swapChain->Present(0, DXGI_PRESENT_ALLOW_TEARING)` (L754, L1027) - SyncInterval 0 AND the flag,
+            // and the flag has to be on the chain from creation. Ours is created without it, so what we do here
+            // is "no explicit vblank wait", not tearing, and this line is the only place that says so. Changing
+            // the chain's flags to match the guide would be a topology change on Intel's proxy for a benefit
+            // this rig's VRR panel does not need; the honest action is to stop implying the flag is there.
+            {
+                char lp[420];
+                const unsigned si = (g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
+                snprintf(lp, sizeof lp, "[MGPU][XFG][HO] present path: Present(SyncInterval=%u, Flags=0), chain "
+                         "Flags=0x00000000 (ALLOW_TEARING is NOT set - measured on the proxy's own desc, [R441]). "
+                         "So PresentVsync=0 means 'do not wait for vblank here', it does NOT enable tearing; the "
+                         "guide pairs the two (L754, L1027) and this chain cannot. Nothing in the picture or the "
+                         "framerate claim depends on the difference on a VRR display - stated so it is not rented "
+                         "as a conclusion later.", si);
+                mgpu::diag::info(lp);
+            }
+        }
+        // The region's extent is the back buffer's, never the depth's: this is the
+        // number the provider reads to know where the real frame sits in the chain.
+        unsigned s3_cw = 0u, s3_ch = 0u;
+        if (s3_col != nullptr)
+        {
+            const D3D12_RESOURCE_DESC cd = s3_col->GetDesc();
+            s3_cw = (unsigned)cd.Width; s3_ch = (unsigned)cd.Height;
+        }
+        // [FEED 2026-11-29] the game's own per-frame statement, when XeFGFeed asks for one.
+        // frame_ms is the interval between two tags - the source's frame interval as this chain
+        // sees it, EMA-smoothed so one hitch does not become the number handed over.
+        static double s3_ms = 0.0;
+        static double s3_inst = 0.0;   // [GAP] the instantaneous interval, not the EMA
+        {
+            static LARGE_INTEGER fq{ 0 }, prev{ 0 };
+            if (fq.QuadPart == 0) QueryPerformanceFrequency(&fq);
+            LARGE_INTEGER now{}; QueryPerformanceCounter(&now);
+            if (prev.QuadPart != 0 && fq.QuadPart > 0)
+            {
+                const double ms = (double)(now.QuadPart - prev.QuadPart) * 1000.0 / (double)fq.QuadPart;
+                s3_inst = ms;
+                if (ms > 0.1 && ms < 500.0) s3_ms = (s3_ms > 0.0) ? (s3_ms * 0.9 + ms * 0.1) : ms;
+            }
+            prev = now;
+        }
+        // [GUIDE 2026-12-01] THE GAP-RESET HEURISTIC IS DELETED. It forced `resetHistory` whenever the interval
+        // between two tags exceeded 3x the measured period (floor 100 ms). Measured across every arm today: it
+        // never fired - the bar sat at 75-100 ms while the worst steady-state interval was 56 ms, and the one
+        // 5-second game hitch that would have crossed it did so inside a single present where no tag was made.
+        // The guide puts resetHistory in the application's hands for cuts and teleports (L890-891) and gives the
+        // library its own sensor with a documented threshold (S:434-446); we call that instead of inferring.
+        // What still reaches tag_frame is the provider's own reset flag, which is the observable we actually have.
+        mgpu::xess_fg::feed fd{};
+        fd.mask = mgpu::xess_fg::feed_mask();
+        fd.frame_ms = (float)s3_ms;
+        if (g_xfg_guides.jit_ok) { fd.jitter = g_xfg_guides.jit; fd.jit_from_matrix = g_xfg_guides.jit_from_matrix; }
+        if (g_xfg_guides.mvs_ok) fd.mvscale = g_xfg_guides.mvs;
+        fd.have_table = g_xfg_guides.have_table;
+        fd.mv_low_res = g_xfg_guides.mv_low_res != 0u;
+        fd.mv_jittered = g_xfg_guides.mv_jittered;
+        fd.depth_inverted = g_xfg_guides.depth_inverted;
+        fd.is_hdr = g_xfg_guides.is_hdr;
+        if (g_xfg_guides.proj_ok) { fd.proj = g_xfg_guides.proj; fd.proj_stated = g_xfg_guides.proj_stated; }
+        fd.cam_stale = g_xfg_guides.cam_stale; fd.cam_absent = g_xfg_guides.cam_absent;
+        if (g_xfg_guides.view_ok) fd.view = g_xfg_guides.view;
+        if ((s3_f % 600ull) == 1ull && fd.mask != 0u)
+        {
+            char lf[300];
+            snprintf(lf, sizeof lf, "[MGPU][XFG][HO] feed source: %llu lookup(s), %llu published table(s), %llu carrying "
+                     "the jitter key (mv_low_res=%u). A ZERO in the last number means nothing was fed and this run does "
+                     "not test jitter - look at [R101]/[R377] for whether the NGX hook is live.",
+                     g_xfg_feed_look, g_xfg_feed_src, g_xfg_feed_jit, g_xfg_guides.mv_low_res.load());
+            mgpu::diag::info(lf);
+        }
+        // [RESET 2026-11-30] name the reason at the site that knows it, so the tag never has to infer one.
+        // gap wins over the provider's own request: a gap is an event this frame observed, the provider flag
+        // is a property of the frame's inputs, and the log needs to say which one caused the skip.
+        // [GUIDE 2026-12-01] the forced-gap reset reason is gone with the heuristic; the provider's own flag is
+        // the only reset source this site reports.
+        if (g_xfg_guides.reset != 0u) mgpu::xess_fg::note_reset_reason(mgpu::xess_fg::RESET_PROVIDER);
+        // [SYNC 2026-11-30] READ-ONLY PROBE, NO BEHAVIOUR CHANGE: HAS THE NEURAL QUEUE ALREADY RETIRED THE
+        // FRAME WHOSE GUIDES WE ARE ABOUT TO TAG?
+        //
+        // Why it exists: the tag carries RV_ONLY_NOW, so XeSS-FG records its copy into THIS list (the display
+        // chain's, on S.queue). The guides were produced on s.nq - a DIFFERENT DIRECT queue on the same card,
+        // and D3D12 has no implicit ordering between queues. The only per-frame wait inside present_frame is this
+        // chain's own slot fence. So the guides are safe either because the bridge waits on the CPU before
+        // handing the frame over, or not at all. This line measures which.
+        //
+        // No threshold is applied and nothing is gated on it: the value reported is the raw difference between
+        // the neural queue's completed value and the value the bridge last signalled. A number here is a
+        // distribution to be read, not a bar to pass - a "must be >= 0" rule would be a constant invented before
+        // the first sample, which is exactly what this project keeps being burned by.
+        const long long sync_done0 = g_sync_nq_done.load(std::memory_order_relaxed);
+        if (mgpu::xess_fg::handover_live() && sync_done0 >= 0ll)
+        {
+            static std::atomic<unsigned long long> n_seen{0ull}, n_neg{0ull};
+            static std::atomic<long long> n_worst{0ll};
+            const long long done = sync_done0;
+            const long long want = g_sync_nq_want.load(std::memory_order_relaxed);
+            const long long d = done - want;
+            if (d < 0) n_neg.fetch_add(1ull, std::memory_order_relaxed);
+            long long w = n_worst.load(std::memory_order_relaxed);
+            while (d < w && !n_worst.compare_exchange_weak(w, d)) {}
+            const unsigned long long k = n_seen.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+            if ((k % 600ull) == 1ull)
+            {
+                char lsy[300];
+                snprintf(lsy, sizeof lsy, "[MGPU][XFG][HO] sync probe n=%llu: neural queue completed=%lld "
+                         "signalled=%lld delta=%lld | frames with delta<0: %llu | worst delta seen: %lld "
+                         "(sampled, read-only; no threshold - read it as a distribution).",
+                         k, done, want, d, n_neg.load(std::memory_order_relaxed),
+                         n_worst.load(std::memory_order_relaxed));
+                mgpu::diag::info(lsy);
+            }
+        }
+        (void)mgpu::xess_fg::tag_frame(cl, s3_f,
+                                       s3_col, D3D12_RESOURCE_STATE_PRESENT,
+                                       s3_cw, s3_ch,
+                                       g_xfg_guides.depth.load(), (D3D12_RESOURCE_STATES)g_xfg_guides.depth_state.load(),
+                                       g_xfg_guides.dw.load(), g_xfg_guides.dh.load(),
+                                       g_xfg_guides.mvec.load(), (D3D12_RESOURCE_STATES)g_xfg_guides.mvec_state.load(),
+                                       g_xfg_guides.mw.load(), g_xfg_guides.mh.load(),
+                                       s3_view, s3_proj, fd, (g_xfg_guides.reset != 0u));
+    }
+    if (r440_on) r440_mark(g_r440_tag1);   // R440: end of the tag block
     if (mgpu::pwait::on()) mgpu::pwait::before_present();
     const UINT pi_interval = (g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
     const double r313_p0 = mgpu::strace::now_ms();   // R313: 0.0 when off
+    if (r440_on) r440_mark(g_r440_pres0);   // R440: the ONE call whose duration is the provider's work
     hr = sc->Present(pi_interval, 0);
+    if (r440_on) r440_mark(g_r440_pres1);   // R440
+    // R440: what the chain says it displayed since the previous reading. Read HERE, where `sc` is
+    // already in hand, so the instrument adds no lock and no new pointer to the loop. dp/dr are two
+    // contract-free deltas: frames displayed, and vblanks they were displayed in. Under VRR the two
+    // move together and dr-dp is not an idle-vblank count - that is stated so nobody reads it as one.
+    if (r440_on)
+    {
+        DXGI_FRAME_STATISTICS fs{};
+        if (SUCCEEDED(sc->GetFrameStatistics(&fs)))
+        {
+            // R440: dp ONLY. dr (PresentRefreshCount delta) was carried in the first version and had
+            // to be withdrawn: one sample read 1643 vblanks across a 972 ms interval, i.e. 1690 Hz on
+            // a 165 Hz panel, so on Intel's proxy that field is not a vblank count and any ratio built
+            // on it would be invention. dps is a plain "how many frames the chain reported displayed
+            // between two of our presents" and is reported as a distribution, never as a rate.
+            static unsigned s_pc = 0u;
+            static bool s_have = false;
+            if (s_have)
+            {
+                g_r440_dp.store(fs.PresentCount - s_pc, std::memory_order_relaxed);
+                g_r440_stat_ok.store(1u, std::memory_order_relaxed);
+            }
+            s_pc = fs.PresentCount; s_have = true;
+        }
+    }
+    // [XELL 2026-11-30] PRESENT_END closes the six-marker set. Called whether Present succeeded or not: the
+    // marker describes a moment, not a result, and a missing END would leave the id's timeline open.
+    mgpu::xess_fg::xell_present_end();
+    // S3 instrument. framesPresented is the ONE success criterion for this arm:
+    // 2 means the provider put one interpolated frame between the application's,
+    // 1 means it did not (and its own log callback says why - we registered it).
+    // Sampled, not per frame: 600 presents is ~4 s at 165 Hz and keeps the log legible.
+    if (mgpu::xess_fg::handover_live())
+    {
+        static unsigned long long s3_presents = 0;
+        // [XELL 2026-11-30] the summary rides the SAME 600 cadence as the presents line. It used to be every
+        // fourth one (2400), and the 05:00 arm ended at 1,800 presents - so the line never appeared and a reader
+        // had to go to ETW to see it. A counter nobody can reach is the same as no counter.
+        if (((s3_presents + 1ull) % 600ull) == 0ull) mgpu::xess_fg::xell_summary();
+        if ((++s3_presents % 600ull) == 0ull)
+        {
+            unsigned fp = 0u, ge = 0u; int gr = 0;
+            if (mgpu::xess_fg::present_status(&fp, &gr, &ge))
+            {
+                char s3[300];
+                snprintf(s3, sizeof s3, "[MGPU][XFG][HO] presents=%llu framesPresented=%u gen_enabled=%u "
+                         "genResult=%d (2 = one interpolated frame between the application's; 1 = "
+                         "passthrough - the library's own log line says why)",
+                         s3_presents, fp, ge, gr);
+                mgpu::diag::info(s3);
+            }
+            else
+            {
+                char s3[200];
+                snprintf(s3, sizeof s3, "[MGPU][XFG][HO] presents=%llu status unavailable "
+                         "(GetLastPresentStatus refused)", s3_presents);
+                mgpu::diag::info(s3);
+            }
+        }
+    }
+    // [HUD 2026-11-29] THE READOUT REACHES THE XeSS-FG ARM. Until now the layered GDI
+    // window (fg_hud.hpp) was ticked only by the DLSS-G pacing thread, so a run with
+    // FrameGen=0 / XeFG=1 had frame generation visible in this log and nowhere on screen.
+    // Counters are the ones this path already owns: presents on the proxy = the source
+    // rate, and presents x framesPresented = what the display receives (the proxy
+    // presents the interpolated frames itself, so framesPresented is the only witness).
+    // Skipped when the DLSS-G generator is armed: that pacing thread already ticks it,
+    // and one window must not have two owners.
+    if (r440_on) r440_mark(g_r440_hud0);   // R440: the HUD/status block, 2 Hz paint + ~1 Hz provider call
+    if (mgpu::xess_fg::handover_live() && !mgpu::fg::on())
+    {
+        static unsigned long long hud_src = 0ull, hud_out = 0ull;
+        static unsigned s3_fp_hud = 1u;
+        static int s3_gr_hud = 0;
+        ++hud_src;
+        g_s3_fp_age.fetch_add(1ull, std::memory_order_relaxed);   // [C5] age of the provider's last report
+        if ((hud_src % 30ull) == 1ull)   // ~0.2 s at 165 Hz; the HUD itself paints at 2 Hz
+        {
+            unsigned fp = 0u, ge = 0u; int gr = 0;
+            // R440 arm: XeFGStatusProbe=0 removes the ONLY provider call this path makes at ~1 Hz.
+            // One key, because "does calling into libxess_fg from the present thread once a second
+            // cost a frame" is a question an arm has to be able to ask without editing code.
+            const bool probe_on = mgpu::xess_fg::status_probe_on();
+            g_s3_fp_ena.store(probe_on ? 1u : 0u, std::memory_order_relaxed);   // [C5]
+            if (probe_on && mgpu::xess_fg::present_status(&fp, &gr, &ge))
+            {
+                if (fp != 0u) s3_fp_hud = fp;
+                s3_gr_hud = gr;
+                g_s3_fp_last.store(s3_fp_hud, std::memory_order_relaxed);        // [C5]
+                g_s3_fp_age.store(0ull, std::memory_order_relaxed);
+            }
+        }
+        hud_out += (unsigned long long)s3_fp_hud;
+        wchar_t hx[96];
+        _snwprintf_s(hx, 96, _TRUNCATE, L"| XeFG %ux gen=%d", s3_fp_hud, s3_gr_hud);
+        mgpu::fghud::tick(mgpu::fg::ui_hud(), hud_src, hud_out, hx);
+    }
+    if (r440_on) r440_mark(g_r440_hud1);   // R440
     if (mgpu::strace::on()) mgpu::strace::note_bridge_present((unsigned)hr, mgpu::strace::now_ms() - r313_p0);   // R313
     if (FAILED(hr))
         return fail("Present", static_cast<unsigned>(hr));
@@ -2486,6 +3442,7 @@ bool present_frame(float r, float g, float b)
         // the occlusion reading is checked against.
         S.present_stall_run = 0;
     }
+    if (r440_on) r440_mark(g_r440_exit);   // R440: this present is over
     return true;
 }
 
@@ -2575,14 +3532,46 @@ void shutdown()
                      (unsigned)shr);
             mgpu::diag::info(line);
         }
-        fence->SetEventOnCompletion(fence_value, event);
-        const DWORD wr = WaitForSingleObject(event, INFINITE);
+        // [GUIDE 2026-12-01] THE DRAIN IS CHECKED AND BOUNDED NOW. Two defects in three lines:
+        //   1. SetEventOnCompletion's HRESULT was dropped. A failed registration means the WaitForSingleObject has
+        //      nothing behind it, and the old code would then sit on an event that can never be signalled.
+        //   2. The wait was INFINITE. A chain that never retires its last frame therefore turned the shutdown into
+        //      a hang with a live game behind it - the one failure this project ranks worse than a leak (1325-N11 is
+        //      the same class: wait, ignore the result, touch the object anyway).
+        // The bound is 5 s, the same budget the slot-reuse wait uses. If it expires the chain is released anyway and
+        // the line says why: at this point the alternatives are a leak (an object nobody frees) or a hang (a process
+        // nobody can close), and a hang is worse. What is NOT negotiable is that the reason is written down.
+        const HRESULT ser = fence->SetEventOnCompletion(fence_value, event);
+        DWORD wr = WAIT_FAILED;
+        if (FAILED(ser))
+        {
+            snprintf(line, sizeof line,
+                     "[MGPU][T5] shutdown: SetEventOnCompletion hr=0x%08X - the final drain cannot be waited for; "
+                     "releasing the chain anyway and saying so here rather than hanging on an event that can never "
+                     "be signalled", (unsigned)ser);
+            mgpu::diag::warn(line);
+        }
+        else
+        {
+            wr = WaitForSingleObject(event, 5000);
+            if (wr == WAIT_TIMEOUT)
+            {
+                snprintf(line, sizeof line,
+                         "[MGPU][T5] shutdown: the final drain did NOT complete within 5000 ms (completed fence=%llu, "
+                         "signalled=%llu, DeviceRemovedReason=0x%08X). Releasing the chain anyway: a leak is "
+                         "recoverable, a process that cannot close is not. This line is the reason the release "
+                         "below is not the ordered one.",
+                         (unsigned long long)fence->GetCompletedValue(), (unsigned long long)fence_value,
+                         (unsigned)(S.device ? S.device->GetDeviceRemovedReason() : 0));
+                mgpu::diag::error(line);
+            }
+        }
         if (wr != WAIT_OBJECT_0)
         {
             snprintf(line, sizeof line,
-                     "[MGPU][T5] shutdown: final fence wait failed (GetLastError=%lu) - releasing "
+                     "[MGPU][T5] shutdown: final fence wait failed (wait=0x%08X, GetLastError=%lu) - releasing "
                      "the chain anyway",
-                     (unsigned long)GetLastError());
+                     (unsigned)wr, (unsigned long)GetLastError());
             mgpu::diag::error(line);
         }
 
@@ -2600,6 +3589,8 @@ void shutdown()
                 backbuffer[i]->Release();
         heap->Release();
         sc->Release();
+        mgpu::xess_fg::handover_disarm();   // XeSS-FG: Intel's own reference to the chain goes after ours,
+                                            // and the context destroy after that (-19 POINTER_STILL_IN_USE otherwise)
         mgpu::pwait::release();   // R375: the chain is gone; closes the waitable object if there was one (PresentLatency1 absent: two stores)
         queue->Release();
         mgpu::diag::info("[MGPU][T5] present chain released (GPU drained, reverse creation order)");
@@ -9743,6 +10734,12 @@ namespace
         // summary matters more than any single line.
         unsigned long long dropped = 0, reordered = 0;
         unsigned long long bad_magic = 0, contract = 0, alias = 0, overrun = 0;
+        // R413 (2026-11-30): seals whose frame_index cannot belong to this stream. Measured that
+        // evening: last_seen and consumed both read as 2^64-3 / 2^64-2, the log stopped there and the
+        // picture froze while both chains kept presenting. One garbage seal used to poison the
+        // session's sequence arithmetic through last_seen; it is now refused and counted here.
+        unsigned long long implausible = 0;
+        unsigned long long logged_implausible = 0;
 
         // P4.0a. THE REUSE COUNTER IS GONE AND THIS REPLACES IT.
         //
@@ -12276,6 +13273,20 @@ namespace {
         if (s.sr_expose != nullptr) { s.sr_expose->Release(); s.sr_expose = nullptr; }
         s.nr_final = nullptr;   // borrowed; released with tex_out / tex_pong
         mgpu::fg::release();   // R341: stops the pacing thread and drains its presents before the textures go
+        // [GUIDE 2026-12-01] L656-659: the stream has ended, so generation is turned OFF before the context is
+        // released. Without this the proxy kept interpolating from guides nobody refreshes (the carried-guide
+        // case), and the guide's disable path - which marks the input history for cleanup - was never taken.
+        mgpu::xess_fg::stop_generation("stream_release");
+        // [GUIDE 2026-12-01] THE GUIDES ARE FORGOTTEN HERE, BEFORE THE TEXTURES GO. These two pointers are what the
+        // tag site hands the provider, and until now nothing cleared them: the record kept pointing at textures this
+        // function is about to release. stop_generation() above already makes want_generation() false, so no tag can
+        // happen after this point - this is the second lock on the same door, because the first one depends on a
+        // flag that a future edit could move. Ordered teardown (L1070-1074) is about not touching things you no
+        // longer own; "no longer own" has to start with forgetting the handle.
+        g_xfg_guides.depth = nullptr;
+        g_xfg_guides.mvec  = nullptr;
+        g_xfg_guides.reset = 0u;
+        mgpu::xess_fg::release();   // XeSS-FG: defers the context destroy while a handover still owns the chain
         if (s.nr_read != nullptr) { s.nr_read->Release(); s.nr_read = nullptr; }
         if (s.sc_read != nullptr) { s.sc_read->Release(); s.sc_read = nullptr; }   // R338
         free(s.sc_prev); s.sc_prev = nullptr;
@@ -15477,6 +16488,13 @@ namespace
             fgi.depth_inverted = s.depth_inverted != 0; fgi.mvec_scale_x = s.mvec_scale_x; fgi.mvec_scale_y = s.mvec_scale_y;
             (void)mgpu::fg::arm(fgi);
         }
+        // XeSS-FG (Intel) on the neural card: the swapchain-HANDOVER path ported from the
+        // 0.5.1 reference tree. Reads XeFG itself; absent = nothing happens and the build
+        // behaves exactly as it did before this call existed. The gate runs HERE, at arm,
+        // because the handover must be able to answer before the present chain is offered -
+        // and because the gate is one-shot per launch (the pipeline build is expensive).
+        if (SUCCEEDED(h) && ndev != nullptr)
+            (void)mgpu::xess_fg::arm(ndev, s.width, s.height);
 
         // P8.0. Always created, like tex_pong and for the same reason: the mode
         // is live, so "will it be used" is not knowable at arm time and a lazy
@@ -16108,17 +17126,73 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     // GPU idle first. ResizeBuffers requires every backbuffer reference
     // released, and releasing a resource the GPU is still reading is the P1.0
     // teardown crash in a different costume.
+    // [RESIZE 2026-11-30] THE WAIT IS NOW CHECKED, AND THAT IS THE ACTUAL DEFECT ON THIS PATH.
+    //
+    // Guide L1058-1062: "the application must wait for the execution of command lists used for resource
+    // tagging, because the command lists may reference resources owned by the proxy swap chain." This
+    // function does wait - and until today it threw the answer away: WaitForSingleObject's result was
+    // discarded and SetEventOnCompletion's was never looked at. So a GPU that did not go idle inside 2 s
+    // produced exactly the sequence the comment above calls a crash in a different costume: release the
+    // backbuffers, then resize, with work still in flight. A wait nobody checks is not a wait.
+    bool gpu_idle = true;
+    const char *idle_why = "no fence/queue/event on this chain";
     if (fence != nullptr && queue != nullptr && ev != nullptr)
     {
+        gpu_idle = false;
+        idle_why = "queue Signal failed";
         ++fv;
         if (SUCCEEDED(queue->Signal(fence, fv)))
         {
-            fence->SetEventOnCompletion(fv, ev);
-            WaitForSingleObject(ev, 2000);
+            { std::lock_guard<std::mutex> lk(S.cs); S.fence_value = fv; }
+            if (SUCCEEDED(fence->SetEventOnCompletion(fv, ev)))
+            {
+                const DWORD wr = WaitForSingleObject(ev, 2000);
+                if (wr == WAIT_OBJECT_0) { gpu_idle = true; idle_why = "fence value reached"; }
+                else if (wr == WAIT_TIMEOUT) idle_why = "fence did NOT reach value inside 2000 ms";
+                else idle_why = "WaitForSingleObject failed";
+            }
+            else idle_why = "SetEventOnCompletion failed";
         }
-        std::lock_guard<std::mutex> lk(S.cs);
-        S.fence_value = fv;
     }
+    if (!gpu_idle)
+    {
+        snprintf(l, sizeof l, "[MGPU][P7.1] RESIZE REFUSED: the GPU could not be brought idle before "
+                 "ResizeBuffers (%s). Resizing now would release backbuffers the GPU may still be reading, "
+                 "which is the P1.0 teardown crash in a different costume. Nothing has been touched yet: the "
+                 "chain keeps its size and the stream carries on, frame generation unaffected. This is a fence "
+                 "wait, not a provider call - neither XeFGPeriod nor the tag validity nor XeFGSched is involved.",
+                 idle_why);
+        mgpu::diag::error(l);
+        return false;
+    }
+
+    // [RESIZE 2026-11-30] THE GUIDE'S TAG-LIST RULE CANNOT BE VIOLATED HERE, AND THAT IS NOW ASSERTED RATHER
+    // THAN ASSUMED. Two structural facts make it unreachable, and both must keep holding:
+    //   1. present_resize runs at most ONCE per process - `S.sized_to_source` is set at entry and never reset
+    //      (declared gpu1_context.cpp:218, set 16675, checked 16670);
+    //   2. the XeSS-FG handover is armed LATER, in this same function, after a SUCCESSFUL resize (see the
+    //      "the handover, HERE and nowhere else" block below) - so at this point no proxy exists and no
+    //      command list has ever been tagged.
+    // If either fact changes, this resize becomes exactly the hazard L1058-1062 names. The check below turns
+    // that into a named refusal before a single backbuffer is released, instead of a silent violation of
+    // somebody else's contract.
+    if (mgpu::xess_fg::handover_live())
+    {
+        snprintf(l, sizeof l, "[MGPU][P7.1] RESIZE REFUSED: the XeSS-FG proxy is live, so this chain is "
+                 "Intel's and a ResizeBuffers here would be ours against THEIR swap chain - and the guide's "
+                 "tag-list ordering (L1058-1062) would no longer be guaranteed either, because tagged command "
+                 "lists may reference resources the proxy owns. This path is meant to be reachable only once, "
+                 "before the handover; reaching it now means that ordering broke. Nothing touched, stream "
+                 "carries on at the current size.");
+        mgpu::diag::error(l);
+        return false;
+    }
+    // One line per process, stating WHERE the ordering is enforced, so the next reader does not have to
+    // rediscover it from two comments in different halves of this function.
+    mgpu::diag::info("[MGPU][P7.XG] resize ordering: the GPU is idle at this fence value, no XeSS-FG proxy "
+                     "exists yet and no command list has been tagged, so the guide's L1058-1062 rule has "
+                     "nothing to wait for on this path. The handover is armed only AFTER this resize returns "
+                     "successfully. One resize per process.");
 
     {
         std::lock_guard<std::mutex> lk(S.cs);
@@ -16147,7 +17221,80 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     UINT rcount = 2u;   // BB1: the count the chain was made with
     { std::lock_guard<std::mutex> lk(S.cs); rcount = S.present_buffers; }
     const HRESULT rb = sc->ResizeBuffers(rcount, buf_w, buf_h, want_fmt, mgpu::pwait::resize_flags());   // R375: 0 unless the chain was made waitable (the flags must repeat)
-    if (SUCCEEDED(rb) && mgpu::pwait::on()) mgpu::pwait::after_resize(sc);
+    // ---- XeSS-FG: the handover, HERE and nowhere else ----
+    //
+    // ORDER IS THE WHOLE DESIGN. The chain is resized FIRST (the proxy wraps a
+    // chain at the size it already has - Intel will not resize one for us), and
+    // only a successfully resized, correctly sized chain is handed over. The
+    // backbuffer/RTV re-acquisition a few lines below then runs against Intel's
+    // proxy, which is exactly "take the proxy's pictures and rebuild the RTVs"
+    // without a second copy of that code.
+    //
+    // Two things must never happen after a successful arm: ResizeBuffers on the
+    // proxy (it is Intel's chain now), and our own waitable-latency setup (the
+    // proxy owns presentation; PresentLatency1 is logged as inapplicable).
+    //
+    // 2b-1: enable_generation=false. The proxy takes the chain over and stays in
+    // passthrough - the picture must match the plain chain exactly. Generation
+    // is the next arm, and it needs the guides tagged first.
+    if (SUCCEEDED(rb) && !mgpu::xess_fg::handover_live() && mgpu::xess_fg::handover_enabled() && queue != nullptr)
+    {
+        IDXGISwapChain3 *proxy3 = nullptr;
+        if (mgpu::xess_fg::handover_arm(queue, sc, buf_w, buf_h, want_fmt,
+                                        &proxy3, mgpu::xess_fg::want_generation()))
+        {
+            sc = proxy3;                       // this function's GetBuffer() below must use the proxy
+            { std::lock_guard<std::mutex> lk(S.cs); S.swapchain = proxy3; }
+            DXGI_SWAP_CHAIN_DESC1 pd1 = {};
+            if (SUCCEEDED(proxy3->GetDesc1(&pd1)) && pd1.BufferCount != 0u)
+            {
+                rcount = (pd1.BufferCount > state::MAX_BACKBUFFERS) ? (UINT)state::MAX_BACKBUFFERS
+                                                                    : (UINT)pd1.BufferCount;
+                std::lock_guard<std::mutex> lk(S.cs);
+                S.present_buffers = rcount;
+            }
+            mgpu::diag::info("[MGPU][XFG][HO] present_resize handed the chain over: the present target "
+                             "is Intel's proxy now and the backbuffers rebuilt below are ITS pictures.");
+            // R441: THE PROXY'S OWN BUFFER COUNT, printed rather than only stored. Our Present blocks
+            // 11.3 ms on average and nothing in this tree said how many pictures the proxy keeps in
+            // flight - the one number that decides whether that block is "waiting for a free picture".
+            // The value was already being read two lines up and thrown away; this line is the meter,
+            // not a change.
+            {
+                char b441[320];
+                snprintf(b441, sizeof b441,
+                         "[MGPU][R441] the proxy's chain: BufferCount=%u (we asked PresentBuffers=%u, this "
+                         "tree allocates at most %u) | SwapEffect=%u Format=%u Flags=0x%08X. Read it as: our "
+                         "Present waits ~11.3 ms; if its duration tracks this count (larger = shorter), the "
+                         "wait was a free-picture starvation and not provider work.",
+                         (unsigned)pd1.BufferCount, (unsigned)S.present_buffers,
+                         (unsigned)state::MAX_BACKBUFFERS,
+                         (unsigned)pd1.SwapEffect, (unsigned)pd1.Format, (unsigned)pd1.Flags);
+                mgpu::diag::info(b441);
+            }
+            if (mgpu::pwait::on())
+                mgpu::diag::warn("[MGPU][XFG][HO] PresentLatency1 is INAPPLICABLE once XeFG owns the "
+                                "chain: the proxy presents, so the waitable chain we would have made is "
+                                "gone. Set PresentLatency1=0 for this arm.");
+        }
+        else if (mgpu::xess_fg::handover_lost())
+        {
+            mgpu::diag::error("[MGPU][P7.1] the XeSS-FG proxy consumed the present chain and handed "
+                              "nothing back - the bridge has no chain to present on. Stopping this "
+                              "stream's presents rather than touching a chain Intel owns.");
+            if (r313_reroot) g_r313_root_deferred.store(1, std::memory_order_relaxed);
+            return false;
+        }
+    }
+    if (SUCCEEDED(rb) && mgpu::pwait::on() && !mgpu::xess_fg::handover_live()) mgpu::pwait::after_resize(sc);
+    // One line so the next log answers "why did the handover not happen" from the
+    // log alone: the gate is armed at stream arm and this resize is one-shot per
+    // stream, so an order error between the two would other-ise show up only as a
+    // GATE PASSED followed by a picture that never changed.
+    if (SUCCEEDED(rb) && !mgpu::xess_fg::handover_live() && !mgpu::xess_fg::handover_enabled())
+        mgpu::diag::info("[MGPU][XFG][HO] resize done, handover NOT armed (XeFG off, XeFGHandover off, "
+                         "the gate has not run yet, or no XeLL context) - the chain stays ours this "
+                         "stream and the picture is the plain 1x one.");
     if (mgpu::strace::on()) { char d[96]; snprintf(d, sizeof d, "%ux%u fmt=%d, %.2f ms", buf_w, buf_h, (int)want_fmt, mgpu::strace::now_ms() - r313_rb0); mgpu::strace::ev(mgpu::strace::R_BT, "ResizeBuffers", d, (unsigned)rb); }
 
     // ---- V69: A COMPOSITION SWAPCHAIN NEEDS A COMMIT AFTER A RESIZE ----
@@ -17083,6 +18230,344 @@ bool stream_present_gate(unsigned long timeout_ms)
     return ret;
 }
 
+// =====================================================================
+// R440 (PaceInstr=1) - THE PRESENT'S OWN TIME, PARTITIONED
+// =====================================================================
+//
+// WHY THIS EXISTS. The log already carries [R394] (how old a frame is when the bridge takes it),
+// [R167] (how long the gate waited) and [R371] (present-to-present spacing). Every one of those is
+// a WINDOW MEAN over 17-32 s, and the thing being chased is one present 12 ms late, about a second
+// apart. A mean cannot see it: 40 holes a minute move a 1200-sample mean by 1% and the window is 30
+// times wider than the spacing. So this partitions ONE present and prints the partition for the
+// occurrences that matter.
+//
+// WHAT IS MEASURED. Four disjoint, exhaustive brackets of the loop body, and `post` is split again
+// because the first run showed the long presents living there with the rest of the loop at zero:
+//
+//   post   from the previous present's return to this iteration's start, split into
+//            capture   capture_poll + the frame counter
+//            hit       follow_foreground + the hit-test style read
+//            title     the [title]/[device-removed] pair (frame % 30 and % 60 - the two ~1 Hz
+//                      actions this thread performs, which is why they are separated)
+//            top       the loop's own head + every idle iteration (the gate returning false)
+//   poll   stream_poll: the lock, the fence read, the consumes, the neural submit
+//   gate   stream_present_gate: the wait for the next frame. NOTE the wait only happens on the
+//          iterations that return FALSE, and this bracket measures the call that RETURNED TRUE,
+//          so a small `gate` here is expected, not suspicious; the false iterations land in `top`.
+//   present  present_frame, split by six QPC pairs that file publishes:
+//            fence | tag | Present | hud
+//
+// READ-ONLY AND SWITCHED. Absent PaceInstr: pace_instr_on() is one relaxed load, the loop takes no
+// QPC, nothing else runs. On: eighteen QPC reads per presented frame - ~0.6 us on this machine,
+// stated so nobody later mistakes it for a free instrument.
+//
+// WHAT IT CANNOT SEE. The provider presents three of the four on-screen frames on its own thread.
+// A hole can therefore be produced entirely inside libxess_fg with our presents evenly spaced.
+//
+// KEYS. PaceInstr=1 turns it on. HoleMs (default 38 = 1.5x this title's ~25 ms source period: on
+// THIS timeline a hole is "we lost a source frame", not "12 ms" - our presents are one per source
+// frame, so a 12 ms screen gap is produced between two of them by the provider, never by their
+// spacing). GateMs (default 4) is the gate's timeout.
+//
+// THE FIRST RUN'S THREE DEFECTS, recorded here so they are not repeated:
+//   1. `idle` was reset after every present, so the window line always printed 0 even when the gate
+//      was returning false three times per present. The counter is per WINDOW now.
+//   2. dp/dr came from IDXGISwapChain::GetFrameStatistics on Intel's proxy. dp is usable; dr was
+//      not (one sample read 1643 vblanks in 972 ms = 1690 Hz against a 165 Hz panel). dr is gone:
+//      a number that cannot be right is worse than a missing one.
+//   3. HoleMs=9 flagged EVERY present, because our interval is the source interval (25 ms). The
+//      threshold is now relative to that period by default.
+namespace
+{
+namespace pace440
+{
+    std::atomic<bool>     g_read{ false };
+    std::atomic<bool>     g_on{ false };
+    std::atomic<unsigned> g_gate_ms{ 4u };
+    std::atomic<double>   g_hole_ms{ 38.0 };
+
+    inline void zero_marks()
+    {
+        g_r440_enter.store(0); g_r440_fence0.store(0); g_r440_fence1.store(0);
+        g_r440_tag0.store(0); g_r440_tag1.store(0);
+        g_r440_pres0.store(0); g_r440_pres1.store(0);
+        g_r440_hud0.store(0); g_r440_hud1.store(0); g_r440_exit.store(0);
+        g_r440_stat_ok.store(0); g_r440_dp.store(0);
+        g_r440_p1.store(0); g_r440_p2.store(0); g_r440_p3.store(0); g_r440_p4.store(0);
+    }
+    // ms between two marks, or 0 when either was not taken.
+    inline double span(const std::atomic<long long> &a, const std::atomic<long long> &b)
+    {
+        const long long x = a.load(std::memory_order_relaxed);
+        const long long y = b.load(std::memory_order_relaxed);
+        return (x != 0 && y != 0 && y >= x) ? sfdiag::ms(x, y) : 0.0;
+    }
+    inline double since(long long t0, const std::atomic<long long> &b)
+    {
+        const long long y = b.load(std::memory_order_relaxed);
+        return (t0 != 0 && y != 0 && y >= t0) ? sfdiag::ms(t0, y) : 0.0;
+    }
+
+    struct bucket
+    {
+        double sum = 0.0, mx = 0.0;
+        void add(double v) { sum += v; if (v > mx) mx = v; }
+        void reset() { sum = 0.0; mx = 0.0; }
+    };
+
+    struct window_t
+    {
+        unsigned long long n = 0;         // presents in this window
+        unsigned long long idle = 0;      // iterations whose gate said "nothing new" (whole window)
+        double idle_ms = 0.0;             // and the time they spent in poll+gate
+        unsigned long long skipped = 0;   // present_frame's real-only exits: no frame was shown
+        unsigned long long n_dt = 0, h_hole = 0, h_hole2 = 0, skipped_src = 0;
+        double dt_sum = 0.0, dt_sq = 0.0, dt_max = 0.0, dt_prev = 0.0;
+        unsigned long long hist[80] = {};                       // 0.5 ms bins, 0-40 ms
+        bucket post, capture, hit, title, top, poll, gate, pres, fence, tag, pcall, hud;
+        unsigned long long consumed_hist[8] = {};               // source frames consumed per present
+        unsigned long long stat_read = 0, stat_none = 0;
+        unsigned long long dp_hist[10] = {};
+        void reset() { *this = window_t{}; }
+    };
+    window_t w;
+    long long prev_exit = 0;
+    long long prev_consumed = 0;
+    unsigned long long events = 0;
+
+    inline void hist_add(double dt)
+    {
+        int i = (int)(dt * 2.0);
+        if (i < 0) i = 0;
+        if (i > 79) i = 79;
+        ++w.hist[i];
+    }
+    inline double hist_q(double p)
+    {
+        if (w.n_dt == 0) return 0.0;
+        const double want = p * (double)w.n_dt;
+        unsigned long long acc = 0;
+        for (int i = 0; i < 80; ++i)
+        {
+            acc += w.hist[i];
+            if ((double)acc >= want) return ((double)i + 0.5) * 0.5;
+        }
+        return 40.0;
+    }
+
+    void window_line()
+    {
+        if (w.n_dt == 0) return;
+        const double mean = w.dt_sum / (double)w.n_dt;
+        const double var = (w.dt_sq / (double)w.n_dt) - mean * mean;
+        const double sd = (var > 0.0) ? sqrt(var) : 0.0;
+        char l[1600];
+        snprintf(l, sizeof l,
+                 "[MGPU][R440] PRESENT WINDOW n=%llu presents (+%llu idle iteration(s), %.1f ms in them, "
+                 "%llu real-only skip(s), %llu present(s) that took >1 source frame) | "
+                 "present interval ms: mean=%.2f sd=%.2f p50=%.2f p90=%.2f p99=%.2f max=%.2f | "
+                 ">=HoleMs: %llu, >=2xHoleMs: %llu | "
+                 "phase mean/max ms: post=%.2f/%.2f poll=%.2f/%.2f gate=%.2f/%.2f present=%.2f/%.2f | "
+                 "post split mean/max (ms): capture=%.2f/%.2f hit=%.2f/%.2f title=%.2f/%.2f top=%.2f/%.2f | "
+                 "inside present: fence=%.2f/%.2f tag=%.2f/%.2f Present=%.2f/%.2f hud=%.2f/%.2f | "
+                 "source frames consumed per present: 0=%llu 1=%llu 2=%llu 3+=%llu | "
+                 "frames displayed since the previous reading: 0=%llu 1=%llu 2=%llu 3=%llu 4=%llu 5+=%llu. "
+                 "READ IT AS: the phase that grew owes the time; `top` carries the idle iterations. "
+                 "All brackets small = the provider produced the gap and no line here can own it. READ-ONLY.",
+                 w.n, w.idle, w.idle_ms, w.skipped, w.skipped_src,
+                 mean, sd, hist_q(0.50), hist_q(0.90), hist_q(0.99), w.dt_max,
+                 w.h_hole, w.h_hole2,
+                 w.post.sum / (double)w.n, w.post.mx,
+                 w.poll.sum / (double)w.n, w.poll.mx,
+                 w.gate.sum / (double)w.n, w.gate.mx,
+                 w.pres.sum / (double)w.n, w.pres.mx,
+                 w.capture.sum / (double)w.n, w.capture.mx,
+                 w.hit.sum / (double)w.n, w.hit.mx,
+                 w.title.sum / (double)w.n, w.title.mx,
+                 w.top.sum / (double)w.n, w.top.mx,
+                 w.fence.sum / (double)w.n, w.fence.mx,
+                 w.tag.sum / (double)w.n, w.tag.mx,
+                 w.pcall.sum / (double)w.n, w.pcall.mx,
+                 w.hud.sum / (double)w.n, w.hud.mx,
+                 w.consumed_hist[0], w.consumed_hist[1], w.consumed_hist[2],
+                 w.consumed_hist[3] + w.consumed_hist[4] + w.consumed_hist[5] + w.consumed_hist[6] + w.consumed_hist[7],
+                 w.dp_hist[0], w.dp_hist[1], w.dp_hist[2], w.dp_hist[3], w.dp_hist[4],
+                 w.dp_hist[5] + w.dp_hist[6] + w.dp_hist[7] + w.dp_hist[8] + w.dp_hist[9]);
+        mgpu::diag::info(l);
+    }
+}
+}
+bool pace_instr_on()
+{
+    if (!pace440::g_read.load(std::memory_order_relaxed))
+    {
+        char buf[INI_BYTES];
+        const bool have = ini_slurp(buf, sizeof buf);
+        bool on = false;
+        unsigned gate = 4u;
+        double hole = 38.0;
+        if (have)
+        {
+            const char *k = ini_find(buf, "PaceInstr");
+            on = (k != nullptr) && (*k == '1');
+            if ((k = ini_find(buf, "GateMs")) != nullptr)
+            {
+                const int v = atoi(k);
+                if (v >= 0 && v <= 50) gate = (unsigned)v;
+            }
+            if ((k = ini_find(buf, "HoleMs")) != nullptr)
+            {
+                const double v = atof(k);
+                if (v >= 4.0 && v <= 400.0) hole = v;
+            }
+        }
+        pace440::g_on.store(on, std::memory_order_relaxed);
+        pace440::g_gate_ms.store(gate, std::memory_order_relaxed);
+        pace440::g_hole_ms.store(hole, std::memory_order_relaxed);
+        pace440::g_read.store(true, std::memory_order_release);
+    }
+    return pace440::g_on.load(std::memory_order_relaxed);
+}
+unsigned gate_timeout_ms() { (void)pace_instr_on(); return pace440::g_gate_ms.load(std::memory_order_relaxed); }
+
+// R440: the four marks the loop's own tail publishes, 1 = after capture_poll, 2 = after the hit-test,
+// 3 = after the title / device-removed pair, 4 = at the end of the body (before the next iteration).
+void pace_mark_post(int which)
+{
+    if (!pace440::g_on.load(std::memory_order_relaxed)) return;
+    std::atomic<long long> *dst = nullptr;
+    switch (which)
+    {
+    case 1: dst = &g_r440_p1; break;
+    case 2: dst = &g_r440_p2; break;
+    case 3: dst = &g_r440_p3; break;
+    case 4: dst = &g_r440_p4; break;
+    default: return;
+    }
+    dst->store(r440_qpc(), std::memory_order_relaxed);
+}
+
+void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long t_end,
+                bool gate_ok, bool presented)
+{
+    using namespace pace440;
+    if (!g_on.load(std::memory_order_relaxed)) return;
+
+    // present_frame sets this when it took the real-only exit - the call succeeded but no frame went
+    // to the chain. It is NOT a present: the interval spans from the last real present.
+    if (g_r440_skip.load(std::memory_order_relaxed))
+    {
+        g_r440_skip.store(0u, std::memory_order_relaxed);
+        ++w.skipped;
+        ++w.skipped_src;
+        zero_marks();
+        return;
+    }
+
+    if (!presented)
+    {
+        ++w.idle;
+        w.idle_ms += sfdiag::ms(t_iter, t_poll) + sfdiag::ms(t_poll, t_gate);
+        return;
+    }
+
+    const double post = (prev_exit != 0) ? sfdiag::ms(prev_exit, t_iter) : 0.0;
+    const double poll = sfdiag::ms(t_iter, t_poll);
+    const double gate = sfdiag::ms(t_poll, t_gate);
+    const double pres = sfdiag::ms(t_gate, t_end);
+    const double dt = (prev_exit != 0) ? sfdiag::ms(prev_exit, t_end) : 0.0;
+    const double prev_dt = w.dt_prev;
+
+    // The post tail, from the previous present's return forward. Each is measured against prev_exit,
+    // so a mark that was not taken reads 0 and its bucket stays 0 instead of borrowing a value.
+    const double c_capture = since(prev_exit, g_r440_p1);
+    const double c_hit = since(g_r440_p1, g_r440_p2);
+    const double c_title = since(g_r440_p2, g_r440_p3);
+    // 	op closes the split against t_iter, not against a fourth mark: the loop's head (the stop
+    // event, the message drain, the hotkeys, dcomp/strace) plus every idle iteration lives between
+    // the end of the title pair and the next poll, and that gap is the remainder by construction.
+    const long long p3v = g_r440_p3.load(std::memory_order_relaxed);
+    const double c_top = (p3v != 0 && t_iter >= p3v) ? sfdiag::ms(p3v, t_iter) : 0.0;
+    const unsigned long long consumed_now = (unsigned long long)str().consumed;
+    unsigned long long dc = (prev_consumed != 0 && consumed_now >= (unsigned long long)prev_consumed)
+                                ? consumed_now - (unsigned long long)prev_consumed : 0ull;
+    if (dc > 7ull) dc = 7ull;
+    if (prev_exit != 0) ++w.consumed_hist[dc];
+    if (dc > 1ull) ++w.skipped_src;
+
+    w.post.add(post); w.poll.add(poll); w.gate.add(gate); w.pres.add(pres);
+    w.capture.add(c_capture); w.hit.add(c_hit); w.title.add(c_title); w.top.add(c_top);
+    w.fence.add(span(g_r440_fence0, g_r440_fence1));
+    w.tag.add(span(g_r440_tag0, g_r440_tag1));
+    w.pcall.add(span(g_r440_pres0, g_r440_pres1));
+    w.hud.add(span(g_r440_hud0, g_r440_hud1));
+    if (g_r440_stat_ok.load(std::memory_order_relaxed))
+    {
+        ++w.stat_read;
+        const unsigned dp = g_r440_dp.load(std::memory_order_relaxed);
+        ++w.dp_hist[dp > 9u ? 9u : dp];
+    }
+    else ++w.stat_none;
+
+    if (prev_exit != 0)
+    {
+        ++w.n_dt;
+        w.dt_sum += dt; w.dt_sq += dt * dt;
+        if (dt > w.dt_max) w.dt_max = dt;
+        hist_add(dt);
+        const double hole_ms = g_hole_ms.load(std::memory_order_relaxed);
+        if (dt >= hole_ms) ++w.h_hole;
+        if (dt >= hole_ms * 2.0) ++w.h_hole2;
+    }
+    w.dt_prev = dt;
+    ++w.n;
+
+    const double hole_ms = g_hole_ms.load(std::memory_order_relaxed);
+    if (prev_exit != 0 && dt >= hole_ms)
+    {
+        const unsigned long long e = ++events;
+        if (e <= 30ull || (e % 5ull) == 0ull)
+        {
+            char l[1300];
+            snprintf(l, sizeof l,
+                     "[MGPU][R440] PRESENT HOLE #%llu: interval %.2f ms (previous %.2f) on frame %llu, "
+                     "%llu source frame(s) consumed since the last present | THIS iteration: "
+                     "post=%.2f poll=%.2f gate=%.2f present=%.2f ms (gate %s) | post split: "
+                     "capture=%.2f hit=%.2f title=%.2f top=%.2f ms | inside present: fence=%.2f tag=%.2f "
+                     "Present=%.2f hud=%.2f ms | display since the previous reading: frames=%u%s | "
+                     "PROVIDER SAYS: framesPresented=%u, report age=%llu presents%s. "
+                     "READ IT AS: one source frame consumed and a long interval = the GAME was slow; "
+                     "2+ consumed = WE skipped one, and the phase that grew says why. All brackets "
+                     "small = the provider produced the gap. A hole whose framesPresented is below 4 is "
+                     "the provider interpolating less on that present - that is the number the HUD's "
+                     "out counter folds into 'neural fps'.",
+                     e, dt, prev_dt, (unsigned long long)str().consumed, dc,
+                     post, poll, gate, pres, gate_ok ? "took a frame" : "NO FRAME",
+                     c_capture, c_hit, c_title, c_top,
+                     span(g_r440_fence0, g_r440_fence1), span(g_r440_tag0, g_r440_tag1),
+                     span(g_r440_pres0, g_r440_pres1), span(g_r440_hud0, g_r440_hud1),
+                     g_r440_dp.load(std::memory_order_relaxed),
+                     g_r440_stat_ok.load(std::memory_order_relaxed) ? "" : " (no statistics this present)",
+                     g_s3_fp_last.load(std::memory_order_relaxed),
+                     g_s3_fp_age.load(std::memory_order_relaxed),
+                     g_s3_fp_ena.load(std::memory_order_relaxed) ? "" :
+                         " - PROBE OFF (XeFGStatusProbe=0): the value is stale, not a measurement");
+            mgpu::diag::warn(l);
+        }
+    }
+
+    prev_exit = t_end;
+    prev_consumed = (long long)consumed_now;
+    zero_marks();
+
+    if (w.n >= 120ull)
+    {
+        window_line();
+        w.reset();
+    }
+}
+
+
 bool probes_enabled()
 {
     return ini_read_probes();
@@ -17599,11 +19084,49 @@ static unsigned bridge_attached_outputs()
 // the same screen plus ten seconds of AutoArm hold on every launch for the
 // rest of the product's life is a nag, not advice. A suggestion you cannot
 // decline is a defect.
+// [X5BIND 2026-12-01] the ini writer lives ~1200 lines below this reader; the binding needs it here.
+bool ui_ini_write_word(const char *key, const char *value);
+
 static int ini_read_dcomp_setting()
 {
     char buf[INI_BYTES];
     if (!ini_slurp(buf, sizeof buf)) return -2;   // unreadable is not a decision either
     const char *k = ini_find(buf, "DcompOverlay");
+    // ---- [X5BIND 2026-12-01] XeSS-FG IMPLIES DcompOverlay=0, AND THIS IS WHERE IT IS ENFORCED ----
+    //
+    // WHY IT IS A BINDING AND NOT A WARNING. The two are not merely worse together: a composition
+    // chain has no HWND, so XeSS-FG's InitFromSwapChain returns -18 and the process dies in ntdll
+    // nine milliseconds later, writing 0x24 through a null - two dumps, the same instruction,
+    // deterministic. A setting whose only outcome is that crash is not a choice to leave to a key.
+    //
+    // WHY IT IS READ HERE. This is the first place the ini is consulted for the chain's SHAPE, i.e.
+    // before anything is created. Forcing the value later would leave this session's chain already
+    // composed and only fix the next launch. So the key is rewritten and the bound value returned in
+    // the same breath: the file and the session agree, and the log says which happened.
+    //
+    // ABSENT STILL MEANS ON (R266). That is exactly the case that has to be caught - a fresh ini with
+    // XeFG=1 and no DcompOverlay key resolves to 1 and crashes - so absence is written out as 0 too.
+    {
+        const char *x = ini_find(buf, "XeFG");
+        if (x != nullptr && atoi(x) == 1)
+        {
+            const bool would_be_on = (k == nullptr) || (atoi(k) == 1);
+            if (would_be_on)
+            {
+                const bool wrote = ui_ini_write_word("DcompOverlay", "0");
+                char lb[360];
+                snprintf(lb, sizeof lb,
+                         "[MGPU][X5BIND] XeFG=1 and DcompOverlay was %s - bound to 0 for this run and "
+                         "%s to the file. A composition chain has no HWND: the XeSS-FG handover returns "
+                         "-18 on it and the process dies in ntdll 9 ms later (deterministic, two dumps). "
+                         "The two settings are now one.",
+                         (k == nullptr) ? "absent (= ON by default)" : "1",
+                         wrote ? "written" : "NOT written (read-only ini; this run only)");
+                mgpu::diag::warn(lb);
+                return 0;
+            }
+        }
+    }
     if (k == nullptr) return -2;
     if (*k == 'a' || *k == 'A') return -1;
     const int v = atoi(k);
@@ -23016,6 +24539,18 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     }
     s.produced = fi;
     s.produced_a.store(fi, std::memory_order_release);   // R88: the lock-free mirror
+    // [SRCUP 2026-11-30] THE UPSTREAM TICK, AT THE SEAL AND NOWHERE ELSE.
+    //
+    // Measured 2026-11-30 06:57 (arm B): the tick placed at the TOP of stream_on_finish_effects read 5.10 ms
+    // where the source period was 25.4 ms. The reason is arithmetic, not opinion: ReShade's finish_effects
+    // fires for EVERY presenting chain in the process, and our own GPU-1 chain presents 153.6 times a second
+    // on top of the game's 39.6 - 1/(39.58+153.57) = 5.177 ms, which is the 5.10 ms that was measured. The
+    // "upstream" gauge was being polluted by exactly the thing it was built to escape.
+    //
+    // Here a game frame is SEALED, which happens once per game frame and advances fi by exactly one - that is
+    // what the consumer's frame numbering is built on, so it is 1:1 by construction rather than by hope. The
+    // feed line prints the tick count next to the tag count, so the ratio is a readable integer, not a claim.
+    mgpu::xess_fg::note_source_frame();
 
     // ---- R78: ARM THE NEXT SLOT'S MVec FLAG AT ZERO ----
     //
@@ -25077,7 +26612,48 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     }
                 }
                 if (slot < stream_state::RING) ++s.slot_hits[slot];
-                s.last_seen = got.frame_index;
+                // ---- R413 (2026-11-30): A SEAL'S frame_index IS NOT TAKEN ON TRUST ----
+                //
+                // WHY. 2026-11-30 17:51:45, original binary FC27F4: [SEAL] CONSUMER OVERRUN at
+                // f=2^64-2 and six [SEAL] REORDERED reading "last seen 2^64-3", then the log stopped
+                // for 27.6 s while BOTH chains kept presenting - the picture froze, the process did
+                // not. Full write-up: 40_reports/DEFECT_consumed_lastseen_涓嬫孩_20261130_ZH.md.
+                //
+                // THE DEFECT THIS CLOSES. This line used to be `s.last_seen = got.frame_index;` with
+                // no bound. A ring slot rewritten between the fence and the read returns a
+                // frame_index that is not this stream's; written here, every later seal is compared
+                // "less than" a number near 2^64 and the sequence arithmetic is dead for the rest of
+                // the session (the `<` test in REORDERED, and `f + RING` in the overrun test, both
+                // wrap).
+                //
+                // THE BOUND IS DELIBERATELY ABSURD-RATHER-THAN-TIGHT. A legitimately reordered or
+                // dropped seal stays REORDERED / DROPPED exactly as before: the ring holds 6 frames,
+                // so nothing real is ever thousands of frames from the producer. Only a value that
+                // could not be a frame index in any state of this stream is refused - which is what
+                // 2^64-3 was. A tight bound here would risk rejecting good seals, and a rejected
+                // good seal is a lost frame; this can only reject the impossible one.
+                const unsigned long long r413_margin = 4096ull;
+                const bool r413_absurd = (got.frame_index > s.produced + r413_margin) ||
+                                         (got.frame_index + r413_margin < s.last_seen);
+                if (r413_absurd)
+                {
+                    ++s.implausible;
+                    if (fault_log(s, s.logged_implausible))
+                    {
+                        snprintf(line, sizeof line,
+                                 "[MGPU][SEAL] IMPLAUSIBLE f=%llu: seal says %llu, last seen %llu, produced %llu, "
+                                 "ring %u. This seal is not this stream's (a slot rewritten before it was read "
+                                 "returns garbage). last_seen is NOT advanced from it - one bad seal must not "
+                                 "poison the session's sequence arithmetic. Counted; the summary carries the total.",
+                                 f, (unsigned long long)got.frame_index, s.last_seen,
+                                 (unsigned long long)s.produced, (unsigned)stream_state::RING);
+                        seal_fault_line(line);   // R359
+                    }
+                }
+                else
+                {
+                    s.last_seen = got.frame_index;
+                }
 
                 // 61, not 60: the stride must be COPRIME with the ring depth or
                 // every sampled line lands on the same slot and the log implies
@@ -25086,10 +26662,15 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 {
                     snprintf(line, sizeof line,
                              "[MGPU][SEAL] new f=%llu slot=%u gap=%llu lat=%.2fms pitch=%u "
-                             "fmt=%u bytes=%llu bc=%u(unimplemented) OK",
+                             "fmt=%u bytes=%llu bc=%u(unimplemented) OK implausible=%llu",
                              (unsigned long long)got.frame_index, slot, gap, lat,
                              got.row_pitch, got.dxgi_format,
-                             (unsigned long long)got.payload_bytes, got.barcode);
+                             (unsigned long long)got.payload_bytes, got.barcode,
+                             // R413: this counter's only other home is the end-of-run summary, and
+                             // Frames=0 ships - so that summary never runs and the counter would be
+                             // a gauge nobody can read. It rides this line (every 61st frame, ~1.5 s)
+                             // so "did a seal get refused in THIS session" is answerable from the log.
+                             s.implausible);
                     mgpu::diag::info(line);
                 }
             }
@@ -26040,6 +27621,10 @@ void stream_poll()
                 const bool depth_here =
                     (s.depth_mode != 0 && s.tex_depth[ii] != nullptr &&
                      s.depth_bytes != 0 && r331_depth_bound(s, slot, f, use_cq, ii));   // R331
+                // XeSS-FG: this is the always-running unpack, so the handle is real
+                // whatever generator is armed. State after the unpack is the resting one.
+                if (mgpu::xess_fg::handover_live() && depth_here)
+                    xfg_note_depth(s.tex_depth[ii], s.tex_in_rest, f);
                 if (s.seal_valid_on != 0u) s.r331_bind_depth[ii] = depth_here ? 1u : 0u;   // R331a: what seal_consume compares
                 if (re_b < 8u && !depth_here && s.depth_mode != 0 && s.tex_depth[ii] != nullptr && s.depth_bytes != 0) ++s.re_nodepth[re_b];   // R344
                 // R244. Read last frame's probe (its fence wait has passed), then
@@ -27069,6 +28654,19 @@ void stream_poll()
                 const bool mvec_here =
                     (s.mvec_mode == 3 && s.tex_mvec_r[ii] != nullptr &&
                      s.mvec_bytes2 != 0 && r331_mvec_bound(s, r338_slot, r338_f, use_cq, ii));   // R331; R338 source
+                // XeSS-FG: the vector half of the same record (see the depth twin above).
+                if (mgpu::xess_fg::handover_live() && mvec_here)
+                {
+                    xfg_note_mvec(s.tex_mvec_r[ii], s.tex_in_rest, (f < 3ull) ? 1u : 0u);
+                    // [SYNC 2026-11-30] the guides for THIS frame are now recorded; publish the neural queue's
+                    // state so present_frame can report how far behind it still was when the tag happened.
+                    if (s.nf != nullptr)
+                    {
+                        g_sync_nq_done.store((long long)s.nf->GetCompletedValue(), std::memory_order_relaxed);
+                        g_sync_nq_want.store((long long)s.nf_value, std::memory_order_relaxed);
+                        g_sync_nq_stamp.fetch_add(1ull, std::memory_order_relaxed);
+                    }
+                }
                 // [R141f] read-only route counters: which unpack path this evaluate frame took
                 s.mvec_inline_calls.fetch_add(1ull, std::memory_order_relaxed);
                 if (use_cq) s.mvec_inline_use_cq.fetch_add(1ull, std::memory_order_relaxed);
@@ -28874,6 +30472,10 @@ void stream_poll()
                     //   0.6.0: skipped no vectors/depth 580,  generated 2116/2700 = 78%      (the run that flickers)
                     // This is 0.5.1's line, restored.
                     const bool keep_fresh = (s.tex_mvec_keep != nullptr && s.mvec_keep_f != 0ull && f >= s.mvec_keep_f);
+    // XeSS-FG guides are recorded where they are UNPACKED (xfg_note_depth /
+    // xfg_note_mvec above), not here: this block only runs when DLSS-G is armed,
+    // and with FrameGen=0 the recorder would hand the tag two nulls - measured
+    // 2026-11-29 05:57: every tag skipped, genResult=-14.
                     mgpu::fg::record(s.nl, s.nr_final,
                                                      mvec_here ? s.tex_mvec_r[ii] : (keep_fresh ? s.tex_mvec_keep : nullptr),
                                                      (depth_here && (s.fg_skip_tap == 0u || s.depth_route_kind[slot] == 2u))
@@ -29121,9 +30723,9 @@ void stream_poll()
         snprintf(line, sizeof line,
                  "[MGPU][SEAL] summary: produced=%llu consumed=%llu new=%llu dropped=%llu "
                  "reordered=%llu overrun=%llu bad_magic=%llu contract=%llu alias=%llu "
-                 "resync=%llu fault=\"%s\"%s seal_version=%u",
+                 "resync=%llu implausible=%llu fault=\"%s\"%s seal_version=%u",
                  s.produced, s.consumed, s.lat_n, s.dropped, s.reordered,
-                 s.overrun, s.bad_magic, s.contract, s.alias, s.resync, s.fault,
+                 s.overrun, s.bad_magic, s.contract, s.alias, s.resync, s.implausible, s.fault,
                  s.fault_unimpl ? " (an UNIMPLEMENTED fault was requested - see the error above; "
                                   "this ran clean and proves nothing about the checker)" : "",
                  SEAL_VERSION);

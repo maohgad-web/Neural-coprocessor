@@ -200,6 +200,34 @@ void uninstall();
 // path, and DEFECT E is the standing lesson about waits on that thread.
 bool read(table &out);
 
+// [CAM 2026-11-29] THE GAME'S CAMERA STATEMENT, published for the frame-generation feed.
+//
+// WHY IT IS A SEPARATE STRUCT. The scene table above is published from the game's SUPER-SAMPLING
+// evaluate; the camera lives in its DLSS-G evaluate, which never reaches `capture()` (it is filtered
+// to the scene handle). So the camera has its own channel.
+//
+// WHY THESE FIELDS. The XeFG guide states `viewMatrix` and `projectionMatrix` as "row-major, without
+// applied jitter" and says nothing else - so the only way to fill them is the way the reference
+// integration does: the projection from near/far/vfov/aspect, the view from the title's own basis
+// and position. This struct carries exactly those raw inputs, never a derived matrix, so the maths
+// lives with its consumer and can be inspected.
+struct cam
+{
+    float near_v, far_v, vfov, aspect;   // vfov in radians (Streamline / DLSS-G convention)
+    float pos[3], up[3], right[3], fwd[3];
+    bool lens_ok;                        // all four scalars were stated
+    bool basis_ok;                       // all twelve floats were stated
+    // [CAM 2026-11-29 12:5x] the title's OWN view->clip matrix, kept only so the derived one can be
+    // cross-checked against it once. NOT fed: the feed uses the derivation the reference uses.
+    float view_to_clip[16];
+    bool v2c_ok;
+    // [HUD 2026-11-29 14:5x] the title's HUD-less colour as it states it (DLSSG.HUDLess), with its desc.
+    void *hudless;
+    unsigned hl_w, hl_h, hl_fmt;
+    unsigned long long evals;            // the evaluate count at the moment of publishing
+};
+bool read_camera(cam &out);              // false = never published (the game's frame generator never ran)
+
 // Called once per frame from the same place the probe counts frames, so the
 // tap's frame column lines up with every other counter in the log. It also
 // owns the periodic R101 report and the rescan for late-loading modules, so

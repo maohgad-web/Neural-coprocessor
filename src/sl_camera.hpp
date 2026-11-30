@@ -39,6 +39,24 @@ bool on();                                      // one relaxed load
 void tick();                                    // dllmain, once per game present (D3D12 branch): deferred install after 900 presents
 void on_seal(unsigned long long fi);            // gpu1 stream_on_finish_effects (game's present thread)
 bool pair(unsigned long long f_prev, unsigned long long f_cur, camera &out);   // bridge thread, fg::record
+
+// [FEED 2026-11-29] ONE game frame's own statement, for a consumer that tags a single frame
+// rather than a pair (the XeFG arm). Same records `pair` reads, same numbering: `f` is the frame
+// index the seal was stamped with (produced + 1), which is also what fg::record is handed.
+// `jit` and `mvs` are the fields the provider is currently told nothing about - jitterOffset in
+// XeFG's frame constants is fed 0 today, and motionVectorScale is assumed to be 2/extent.
+struct frame
+{
+    float view_to_clip[16], clip_to_view[16];
+    float jit[2];        // sl::Constants::jitterOffset, [-0.5, 0.5]
+    float mvs[2];        // sl::Constants::mvecScale, in the units the title stated
+    float cam_near, cam_far, fov, aspect;
+    bool ok;             // the record exists, its matrices are finite, and it belongs to `f`
+    bool jit_ok, mvs_ok; // the two scalars passed the same finiteness test
+    bool lens_ok;        // near / far / fov / aspect were stated (not Streamline's "invalid")
+};
+bool at(unsigned long long f, frame &out);      // bridge thread; false = not stated for that frame
+unsigned long long at_misses();                 // looks that found no record (see the log line)
 void uninstall();                               // puts the import slots back
 }   // namespace slcam
 }   // namespace mgpu

@@ -114,6 +114,11 @@ add_library(mgpu_bridge SHARED
     src/feature_diag.cpp          # R300f1: scene-feature silence detector (FeatureDiag)
     src/producer_diag.cpp         # R300g1-R300g6: producer (GPU 0) cost bookkeeping (ProducerDiag)
     src/producer_gpu_timers.cpp   # R300h: GPU 0 timestamps (Gpu0Timers)
+    # XeSS-FG on the second card: the swapchain-handover path ported from the 0.5.1
+    # reference tree. Everything is OFF unless XeFG=1 AND XeFGHandover=1 AND the
+    # five-step gate passed; without a chain to take over this file only logs.
+    # Intel's libxess_fg.dll / libxell.dll are NOT vendored (runtime files under mgpu\).
+    src/xess_fg.cpp
 )
 
 target_include_directories(mgpu_bridge PRIVATE

@@ -659,25 +659,85 @@ void transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE
 }
 
 // ---- the pacing thread ----
+// [R414 2026-11-30] THE WAIT'S OWN GAUGE.
+//
+// WHY. The visible stream (the bridge chain) shows about one hole per second, each hole about
+// one tick (6.37 ms) wide, and they arrive in clusters 26-27 ms apart - and NOT periodically
+// (inter-hole sd/mean = 2.26; hole times uniform modulo 1 s; no log tag runs at ~1 Hz, the
+// closest being [SEAL] at 1.53 s, which is only its 61-frame sampling stride). So the shape to
+// explain is "a tick is missed at random", and THIS function is where a tick can be missed:
+//   * SetWaitableTimer fails  -> Sleep(wait_ms), and nothing in this project calls
+//     timeBeginPeriod, so Sleep's granularity is the system default (~15.6 ms = 2-3 ticks);
+//   * the high-resolution timer is unavailable -> CreateWaitableTimerW, same granularity;
+//   * the wake-up itself is late.
+// This measures the actual wake against the requested target instead of arguing either way.
+// Log-only, one line per 1200 waits; the pacing thread is the only caller.
+static unsigned long long g_w_n = 0ull, g_w_setfail = 0ull, g_w_sleepfb = 0ull,
+                          g_w_late2 = 0ull, g_w_late5 = 0ull;
+static double g_w_late_sum = 0.0, g_w_late_max = 0.0;
+static int g_w_kind = -1;   // 1 high-resolution, 2 plain, 0 none
+
 void wait_until(const LARGE_INTEGER &t0, double ms)
 {
     LARGE_INTEGER now{}, fq{};
     QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
     if (fq.QuadPart == 0) return;
-    double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    const double k = 1000.0 / (double)fq.QuadPart;
+    double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * k;
     if (wait_ms <= 0.2) return;
     if (wait_ms > 30.0) wait_ms = 30.0;
     if (g_timer == nullptr)
     {
         g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (g_timer == nullptr) g_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        g_w_kind = (g_timer != nullptr) ? 1 : 0;
+        if (g_timer == nullptr)
+        {
+            g_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            g_w_kind = (g_timer != nullptr) ? 2 : 0;
+        }
+        char tl[260];
+        snprintf(tl, sizeof tl,
+                 "[MGPU][R414] WAIT timer: %s (high-resolution %s). A plain waitable timer and the Sleep() "
+                 "fallback both run at the system's default granularity, and this project never calls "
+                 "timeBeginPeriod(1) - so that granularity is whatever the rest of the machine set. If this "
+                 "line says PLAIN or NONE, every wait can overshoot by a whole timer tick.",
+                 (g_w_kind == 1) ? "HIGH-RESOLUTION" : ((g_w_kind == 2) ? "PLAIN" : "NONE"),
+                 (g_w_kind == 1) ? "obtained" : "NOT obtained");
+        mgpu::diag::info(tl);
     }
+    bool used_sleep = false;
     if (g_timer != nullptr)
     {
         LARGE_INTEGER due{}; due.QuadPart = -(LONGLONG)(wait_ms * 10000.0);
-        if (SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE)) { (void)WaitForSingleObject(g_timer, 40); return; }
+        if (SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE))
+            (void)WaitForSingleObject(g_timer, 40);
+        else { ++g_w_setfail; used_sleep = true; }
     }
-    Sleep((DWORD)wait_ms);
+    else used_sleep = true;
+    if (used_sleep) { ++g_w_sleepfb; Sleep((DWORD)wait_ms); }
+
+    // How late did this wait actually wake, against the instant it was asked for? The target is
+    // t0 + ms in QPC ticks, which is the same expression for the absolute and the relative caller.
+    LARGE_INTEGER after{}; QueryPerformanceCounter(&after);
+    const double late = (double)after.QuadPart * k - ((double)t0.QuadPart * k + ms);
+    ++g_w_n;
+    if (late > 0.0) g_w_late_sum += late;
+    if (late > g_w_late_max) g_w_late_max = late;
+    if (late >= 2.0) ++g_w_late2;
+    if (late >= 5.0) ++g_w_late5;
+    if ((g_w_n % 1200ull) == 0ull)
+    {
+        char l[520];
+        snprintf(l, sizeof l,
+                 "[MGPU][R414] WAIT gauge: %llu waits | timer=%s setfail=%llu sleep_fallback=%llu | wake LATE "
+                 "against target: mean %.3f max %.3f ms | >=2 ms late %llu (%.1f%%), >=5 ms late %llu (%.1f%%). "
+                 "A tick here is ~6.4 ms, so the >=5 ms column is the one that can lose a whole tick.",
+                 g_w_n, (g_w_kind == 1) ? "high-res" : ((g_w_kind == 2) ? "plain" : "none"),
+                 g_w_setfail, g_w_sleepfb, g_w_late_sum / (double)g_w_n, g_w_late_max,
+                 g_w_late2, 100.0 * (double)g_w_late2 / (double)g_w_n,
+                 g_w_late5, 100.0 * (double)g_w_late5 / (double)g_w_n);
+        mgpu::diag::info(l);
+    }
 }
 
 // R372 / R373 (0.5.1 discovery): present one pair by a rule other than the 0.5.1 one. Called by the pacing
