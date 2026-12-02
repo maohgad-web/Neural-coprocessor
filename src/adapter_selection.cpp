@@ -11,10 +11,44 @@ namespace
     {
         return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
     }
+
+    // ASCII case-insensitive substring, for the name pin. The description is
+    // ASCII in practice ("NVIDIA GeForce RTX 5070 Ti 0"); a non-ASCII byte
+    // simply never matches an ASCII needle, which is the safe direction.
+    bool contains_ci(const char *hay, const char *needle)
+    {
+        if (hay == nullptr || needle == nullptr || needle[0] == '\0')
+            return false;
+        for (std::size_t i = 0; hay[i] != '\0'; ++i)
+        {
+            std::size_t j = 0;
+            for (; needle[j] != '\0' && hay[i + j] != '\0'; ++j)
+            {
+                char a = hay[i + j], b = needle[j];
+                if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+                if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+                if (a != b) break;
+            }
+            if (needle[j] == '\0')
+                return true;
+        }
+        return false;
+    }
+
+    bool pin_matches(const choice_input &e, const pin_spec &p)
+    {
+        if (p.has_luid && !luid_eq(e.luid, p.luid))
+            return false;
+        if (p.has_subsys && e.subsys != p.subsys)
+            return false;
+        if (p.name_contains != nullptr && !contains_ci(e.desc, p.name_contains))
+            return false;
+        return true;
+    }
 }
 
 choice_result choose_adapter(const choice_input *entries, std::size_t count,
-                             LUID game_luid)
+                             LUID game_luid, const pin_spec *pin)
 {
     choice_result out;
     if (entries == nullptr && count != 0)
@@ -54,10 +88,113 @@ choice_result choose_adapter(const choice_input *entries, std::size_t count,
     if (!out.game_luid_found || candidates.empty())
         return out;
 
+    out.candidates = candidates.size();
+    out.pin_present = (pin != nullptr && pin->present);
+
+    // R301. Count the two candidate facts BEFORE any layer decides, so that a
+    // decision taken by the pin (which is evaluated first) still carries an
+    // honest [T2p] evidence line. Counting them inside their own layers left
+    // the pin path reporting "with_pci_address=0" when one was physical - a
+    // field of zeros reads as "no card has a PCI address", which is the
+    // opposite of what was measured.
+    std::size_t physical_pick = static_cast<std::size_t>(-1);
+    std::size_t physical_count = 0;
+    std::size_t owner_pick = static_cast<std::size_t>(-1);
+    std::size_t owner_count = 0;
+    for (const std::size_t i : candidates)
+    {
+        if (entries[i].physical)
+        {
+            physical_pick = i;
+            ++physical_count;
+        }
+        if (entries[i].physical && entries[i].display_owner)
+        {
+            owner_pick = i;
+            ++owner_count;
+        }
+    }
+    out.physical_candidates = physical_count;
+    out.display_owner_candidates = owner_count;
+
+    // ---- R301 layer 0: THE EXPLICIT PIN, BEFORE EVERYTHING ELSE ----
+    //
+    // A pin is a statement about THIS machine by the person who owns it.
+    // It is evaluated first, over candidates only (the game's card is never
+    // a candidate and can never be pinned into service), and it never falls
+    // back: a pin that matches no candidate, or more than one, leaves the
+    // result invalid and the caller refuses. Silently continuing past a pin
+    // that missed would make the key a suggestion rather than an instruction,
+    // and the user would be back to guessing which card was bound.
+    if (out.pin_present)
+    {
+        std::size_t pick = static_cast<std::size_t>(-1);
+        std::size_t matches = 0;
+        for (const std::size_t i : candidates)
+            if (pin_matches(entries[i], *pin))
+            {
+                pick = i;
+                ++matches;
+            }
+        out.pin_matches = matches;
+        if (matches == 1)
+        {
+            out.valid = true;
+            out.selected_index = pick;
+            out.by = choice_result::decision::pin;
+        }
+        return out;
+    }
+
     if (candidates.size() == 1)
     {
         out.valid = true;
         out.selected_index = candidates[0];
+        out.by = choice_result::decision::single;
+        return out;
+    }
+
+    // ---- R301 layer 1: THE PHYSICAL BUS ----
+    //
+    // Everything the selection has ever keyed on - description, vendor,
+    // device id, SubSysId, Revision, VRAM, driver version - is copied
+    // verbatim by the display-only clone drivers (measured 2026-12-02 on the
+    // author's own rig: a "GameViewer Virtual Display Adapter" reported the
+    // same 0x10DE/0x2C05/0x20007377/0xA1/15995 MB and the same description
+    // as the real card, and D3D12CreateDevice SUCCEEDED on it). The one
+    // fact it cannot copy is that Windows placed it on the ROOT\DISPLAY bus:
+    // its kernel adapter address is the all-ones sentinel, where a real GPU
+    // reports the PCI bus it is soldered into.
+    //
+    // "Exactly one" is what makes this safe: with two physical candidates
+    // (or none) this layer declines and the ones below decide, so a machine
+    // whose real cards are two of a kind cannot be made worse here.
+    if (physical_count == 1)
+    {
+        out.valid = true;
+        out.selected_index = physical_pick;
+        out.by = choice_result::decision::physical;
+        return out;
+    }
+
+    // ---- R301 layer 2: THE DISPLAY OWNER ----
+    //
+    // Among PHYSICAL candidates only: the one that drives an active display
+    // is the card the monitor is plugged into, and this product's first
+    // topology puts the monitor there (the neural card drives the screen).
+    // The physical restriction is what keeps a cloned display adapter - which
+    // can own the only active path on a remote-play box - from ever winning
+    // this tiebreak.
+    //
+    // One display owner and one only. On a machine whose monitor is plugged
+    // into the GAME's card there is no owner among the candidates at all,
+    // and this layer declines; that arrangement is ordinary here and must
+    // keep falling through to the layers below rather than refusing.
+    if (owner_count == 1)
+    {
+        out.valid = true;
+        out.selected_index = owner_pick;
+        out.by = choice_result::decision::display_owner;
         return out;
     }
 
@@ -107,6 +244,7 @@ choice_result choose_adapter(const choice_input *entries, std::size_t count,
             out.valid = true;
             out.degenerate = true;
             out.selected_index = pick;
+            out.by = choice_result::decision::outputs;
         }
     }
     return out;

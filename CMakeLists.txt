@@ -63,7 +63,6 @@ add_library(mgpu_bridge SHARED
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
     src/fg_instr.cpp
-    src/present_wait.cpp          # R375: waitable present chain, frame latency 1 (PresentLatency1; off by default)
     src/depth_src.cpp             # R376: the game's own depth as a lane source (DepthSource; off by default)
     src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook as an alternative route (NgxHook; off by default). A stub unless SafetyHook was fetched (below)
     src/alt_ffx_hook.cpp          # R381: N01950's FidelityFX hook as the FSR contract route (FfxHook; off by default). A stub unless SafetyHook was fetched
@@ -114,6 +113,11 @@ add_library(mgpu_bridge SHARED
     src/feature_diag.cpp          # R300f1: scene-feature silence detector (FeatureDiag)
     src/producer_diag.cpp         # R300g1-R300g6: producer (GPU 0) cost bookkeeping (ProducerDiag)
     src/producer_gpu_timers.cpp   # R300h: GPU 0 timestamps (Gpu0Timers)
+    # XeSS-FG on the second card: the swapchain-handover path ported from the 0.5.1
+    # reference tree. Everything is OFF unless XeFG=1 AND XeFGHandover=1 AND the
+    # five-step gate passed; without a chain to take over this file only logs.
+    # Intel's libxess_fg.dll / libxell.dll are NOT vendored (runtime files under mgpu\).
+    src/xess_fg.cpp
 )
 
 target_include_directories(mgpu_bridge PRIVATE

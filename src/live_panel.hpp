@@ -35,6 +35,9 @@ namespace mgpu::live_panel
     // The key, as read at attach, AND an ImGui build. The single answer every
     // dllmain call site uses, so the panel is never half on.
     bool on();
+    // [CT-1 2026-11-27] the panel is drawn right now (R293's GUARD_BLOCK_MS window). Used by the
+    // bridge window's WM_NCHITTEST so the panel stays clickable while click-through is on.
+    bool drawn_recently();
 
     // R158's init_effect_runtime / destroy_effect_runtime. Records the game's
     // runtime and the windowless GPU 1 runtime; drops the host on destroy.

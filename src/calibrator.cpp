@@ -59,6 +59,7 @@
 #include "../ext/ngx/nvsdk_ngx.h"
 #include "../ext/ngx/nvsdk_ngx_defs_dlssg.h"   // D2.0 NR step one: frame generation's public parameter names
 #include "depth_src.hpp"   // R376: the game's own depth at the DLSS evaluate. Off unless DepthSource=1
+#include <vector>
 
 namespace mgpu
 {
@@ -189,11 +190,22 @@ std::atomic<unsigned long long> g_gpa_calls{0};    // GetProcAddress seen
 std::atomic<unsigned long long> g_resolved{0};     // times NGX eval handed out
 std::atomic<unsigned long long> g_evals{0};        // evaluates intercepted
 std::atomic<unsigned long long> g_captures{0};     // evaluates we read
+// [N1-b 2026-11-25] ... of which this many came from the game's FRAME GENERATOR (id 11). Its block is not a
+// scene declaration: on a title that upscales with FSR it is the only NGX evaluate, and counting it as a scene
+// capture made the FSR route stand down for the whole run (measured 22:00: published 524, then 0 for 40 s,
+// yielded fg=1152 scene=1). The one-writer rule reads scene_captures() - fg_captures().
+std::atomic<unsigned long long> g_fg_captures{0}; // evaluates read from the frame generator (not a scene table)
 // R283: the thread of the evaluates capture() reads (own_reflex's thread guard).
 std::atomic<unsigned long> g_eval_tid_first{0}, g_eval_tid_last{0};
 std::atomic<unsigned>      g_eval_tid_changes{0};
 std::atomic<unsigned long long> g_creates{0};      // CreateFeature seen
 std::atomic<unsigned long long> g_releases{0};     // R183: ReleaseFeature seen
+// [R141o 2026-11-25] The game's own frame-generation contract, independent of fgmap/NRFrameFilter:
+// the DLSS-G feature is NGX feature id 11. Declared at CreateFeature, "in use" while that handle
+// evaluates. SignalAt=3 reads game_fg_active().
+std::atomic<unsigned long long> g_game_fg_handle{0};
+std::atomic<unsigned long long> g_game_fg_last_ms{0};
+std::atomic<bool> g_game_fg_declared{false};
 std::atomic<unsigned long long> g_unlatches{0};    // R180: latched handles freed
 std::atomic<unsigned long long> g_relatches{0};    // R180: freed slots reused
 std::atomic<unsigned long long> g_latch_refused{0};// R180: set full, handle dropped
@@ -514,7 +526,340 @@ bool get_f(const NVSDK_NGX_Parameter *p, const char *k, float &out)
     return true;
 }
 
-void capture(const NVSDK_NGX_Parameter *p)
+// ---- [CAM 2026-11-29] READ-ONLY CAMERA PROBE ----
+//
+// WHY. The XeFG feed answers `projectionMatrix` with the identity, while the reference integration
+// derives it from the title's near/far/fov. Before any code computes a matrix, one measurement has to
+// exist: does this title's parameter block STATE those scalars, and do the five 4x4 matrices answer
+// the pointer getter at all?
+//
+// WHAT IT DOES NOT DO - and this is the whole point:
+//   * no write, and no handle is ever cached: every sample re-asks the block it was handed, so no
+//     pointer from a previous frame is ever touched again (a replaced or released object is not a
+//     risk this code can create);
+//   * no lock, no wait, no COM call, no allocation, no GPU work: it runs on the thread that is
+//     already inside the game's evaluate, which is where the parameters are valid;
+//   * every dereference is inside SEH, and a pointer is only read after VirtualQuery says the span
+//     is committed and readable AND its first qword points into a loaded module - the two checks the
+//     upstream capture tool uses (学习报告 §3.5). A pointer that fails either is counted, never read.
+//
+// IT EXPIRES. Sampled every 10th capture, at most 200 samples, then one line and it is done for the
+// process. A probe that cannot linger cannot leak into the frame path.
+static std::atomic<unsigned> g_cam_cap[2];      // [0] = the game's scene (SR) block, [1] = its DLSS-G block
+static std::atomic<unsigned> g_cam_sam[2];
+static std::atomic<bool>     g_cam_done[2];
+
+static bool cam_readable_span(const void *p, size_t n)
+{
+    if (p == nullptr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if ((mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) != 0) return false;
+    const DWORD good = PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+                       PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if ((mbi.Protect & good) == 0) return false;
+    const uintptr_t begin = (uintptr_t)p;
+    const uintptr_t end = begin + n;
+    const uintptr_t region_end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return end >= begin && end <= region_end;
+}
+
+static bool cam_in_loaded_module(const void *p)
+{
+    if (p == nullptr) return false;
+    HMODULE hm = nullptr;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                  GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                              reinterpret_cast<LPCWSTR>(p), &hm) != 0 && hm != nullptr;
+}
+
+static bool cam_copy16(const float *src, float out[16])
+{
+    __try { memcpy(out, src, 16u * sizeof(float)); return true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+
+static bool cam_finite16(const float *m)
+{
+    for (int i = 0; i < 16; ++i)
+        if (!(m[i] == m[i]) || m[i] > 1.0e30f || m[i] < -1.0e30f) return false;
+    return true;
+}
+
+static void cam_probe(const NVSDK_NGX_Parameter *p, bool from_fg)
+{
+    const unsigned sx = from_fg ? 1u : 0u;
+    if (p == nullptr || g_cam_done[sx].load(std::memory_order_relaxed)) return;
+    const unsigned n = g_cam_cap[sx].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if ((n % 10u) != 0u) return;                       // 1 in 10, so the cost is amortised away
+    const unsigned s = g_cam_sam[sx].fetch_add(1u, std::memory_order_relaxed) + 1u;
+    if (s > 200u) { g_cam_done[sx].store(true, std::memory_order_relaxed); return; }
+
+    // ---- the four lens scalars, under the same two prefixes our own writer uses ----
+    static const char *const LENS[4] = { "CameraNear", "CameraFar", "CameraFOV", "CameraAspectRatio" };
+    float lens[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    unsigned lens_hits = 0u;
+    for (int i = 0; i < 4; ++i)
+    {
+        char k[64];
+        float v = 0.0f;
+        snprintf(k, sizeof k, "DLSSG.%s", LENS[i]);
+        if (get_f(p, k, v)) { lens[i] = v; ++lens_hits; continue; }
+        snprintf(k, sizeof k, "%s", LENS[i]);
+        if (get_f(p, k, v)) { lens[i] = v; ++lens_hits; }
+    }
+
+    // ---- the five matrices: pointer getter only, validated, never trusted ----
+    static const char *const MAT[5] = { "CameraViewToClip", "ClipToCameraView", "ClipToLensClip",
+                                        "ClipToPrevClip", "PrevClipToClip" };
+    unsigned ptr_ok = 0u, readable = 0u, module_ok = 0u, copy_fault = 0u, not_finite = 0u, finite = 0u;
+    bool have_row3 = false;
+    float row3[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    for (int i = 0; i < 5; ++i)
+    {
+        char k[64];
+        snprintf(k, sizeof k, "DLSSG.%s", MAT[i]);
+        void *raw = nullptr;
+        if (!ok(p->Get(k, &raw)) || raw == nullptr) continue;
+        ++ptr_ok;
+        if (!cam_readable_span(raw, 16u * sizeof(float))) continue;
+        ++readable;
+        // INFORMATIONAL, NOT A GATE. Measured 10:43: this check was coded as a `continue`, and a float[16]
+        // whose first qword is two floats (not a module address) therefore never got copied - `finite 0/5`
+        // was the probe's own bug, not a missing matrix. The module test is meaningful for OBJECT pointers;
+        // for a matrix it must only be recorded.
+        if (cam_in_loaded_module(raw)) ++module_ok;
+        float m[16];
+        if (!cam_copy16(reinterpret_cast<const float *>(raw), m)) { ++copy_fault; continue; }
+        if (!cam_finite16(m)) { ++not_finite; continue; }
+        ++finite;
+        if (i == 3) { row3[0] = m[12]; row3[1] = m[13]; row3[2] = m[14]; row3[3] = m[15]; have_row3 = true; }
+    }
+
+    // ---- the four camera basis vectors, which is what a VIEW matrix is built from ----
+    // The guide states viewMatrix and projectionMatrix as "row-major, WITHOUT applied jitter" and says
+    // nothing else, so the only way to fill them is the way the reference integration does: the view
+    // comes from the title's own basis + position, the projection from near/far/vfov/aspect. This reads
+    // the twelve floats that branch needs; if they are absent, a view matrix cannot be built at all.
+    static const char *const BASIS[4] = { "CameraPos", "CameraUp", "CameraRight", "CameraFwd" };
+    static const char *const AXIS[3] = { "X", "Y", "Z" };
+    float basis[4][3] = {};
+    unsigned basis_f = 0u;
+    for (int b = 0; b < 4; ++b)
+        for (int a = 0; a < 3; ++a)
+        {
+            char k[64];
+            snprintf(k, sizeof k, "DLSSG.%s%s", BASIS[b], AXIS[a]);
+            float v = 0.0f;
+            if (get_f(p, k, v)) { basis[b][a] = v; ++basis_f; }
+        }
+
+    // Five lines per source per process, not one per frame: sample 1 and every 50th after it.
+    if (!(s == 1u || (s % 50u) == 0u)) return;
+    char r3[120];
+    if (have_row3)
+        snprintf(r3, sizeof r3, "%.5f %.5f %.5f %.5f", (double)row3[0], (double)row3[1], (double)row3[2], (double)row3[3]);
+    else
+        snprintf(r3, sizeof r3, "not read");
+    char l[900];
+    snprintf(l, sizeof l, "[MGPU][CAM] probe src=%s %u/200 (READ-ONLY, no handle kept): lens %u/4 %s[%g %g %g %g] | "
+             "basis %u/12 pos=(%g %g %g) up=(%g %g %g) right=(%g %g %g) fwd=(%g %g %g) | matrices: ptr %u/5, "
+             "readable %u/5, SEH fault %u/5, not finite %u/5, usable %u/5 | clipToPrevClip row 3 = %s. A lens count "
+             "below 4 on src=FG means no projection matrix can be derived; a basis count below 12 means no VIEW "
+             "matrix can be built, because a view is made from those vectors and nothing else states them.",
+             from_fg ? "FG(dlssg)" : "SR(scene)", s, lens_hits, (lens_hits == 4u) ? "OK" : "(partial)",
+             (double)lens[0], (double)lens[1], (double)lens[2], (double)lens[3],
+             basis_f,
+             (double)basis[0][0], (double)basis[0][1], (double)basis[0][2],
+             (double)basis[1][0], (double)basis[1][1], (double)basis[1][2],
+             (double)basis[2][0], (double)basis[2][1], (double)basis[2][2],
+             (double)basis[3][0], (double)basis[3][1], (double)basis[3][2],
+             ptr_ok, readable, copy_fault, not_finite, finite, r3);
+    mgpu::diag::info(l);
+}
+
+// ---- [CAM 2026-11-29] the DLSS-G camera statement, published for the feed ----
+//
+// COST. Sixteen string-keyed gets, once per evaluate of the game's frame generator (20-40 a second),
+// which is a rounding error next to the forty-odd gets this file already does per scene evaluate.
+// No lock, no allocation, no wait: a seqlock publish, the same shape `read(table&)` uses.
+static std::atomic<unsigned> g_cam_seq{0u};
+static cam g_cam_pub{};
+
+static void cam_publish(const NVSDK_NGX_Parameter *p)
+{
+    if (p == nullptr) return;
+    cam c{};
+    c.evals = g_evals.load(std::memory_order_relaxed);
+
+    static const char *const LENS[4] = { "CameraNear", "CameraFar", "CameraFOV", "CameraAspectRatio" };
+    float lv[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    unsigned lh = 0u, lh_bare = 0u;
+    // [CAM 2026-11-29 12:0x] ONE-SHOT KEY-SHAPE DIAGNOSTIC. The A3 run published basis 12/12 but
+    // lens 0/4 while the probe (which falls back to the BARE key names) read 4/4 on the same
+    // evaluates - so the block carried the lens values under names the feed never asks for, and the
+    // projection went out as identity without a word. This counts the bare form too, once, so the
+    // next run cannot leave that question open. Only the first publish pays for it.
+    static bool keys_said = false;
+    for (int i = 0; i < 4; ++i)
+    {
+        char k[64];
+        float v = 0.0f;
+        snprintf(k, sizeof k, "DLSSG.%s", LENS[i]);
+        if (get_f(p, k, v)) { lv[i] = v; ++lh; }
+        else if (!keys_said)
+        {
+            snprintf(k, sizeof k, "%s", LENS[i]);
+            float vb = 0.0f;
+            if (get_f(p, k, vb)) ++lh_bare;
+        }
+    }
+    c.near_v = lv[0]; c.far_v = lv[1]; c.vfov = lv[2]; c.aspect = lv[3];
+    c.lens_ok = (lh == 4u);
+
+    static const char *const BASIS[4] = { "CameraPos", "CameraUp", "CameraRight", "CameraFwd" };
+    static const char *const AXIS[3] = { "X", "Y", "Z" };
+    float *dst[4] = { c.pos, c.up, c.right, c.fwd };
+    unsigned bh = 0u, bh_bare = 0u;
+    for (int v = 0; v < 4; ++v)
+        for (int a = 0; a < 3; ++a)
+        {
+            char k[64];
+            float x = 0.0f;
+            snprintf(k, sizeof k, "DLSSG.%s%s", BASIS[v], AXIS[a]);
+            if (get_f(p, k, x)) { dst[v][a] = x; ++bh; }
+            else if (!keys_said)
+            {
+                snprintf(k, sizeof k, "%s%s", BASIS[v], AXIS[a]);
+                float xb = 0.0f;
+                if (get_f(p, k, xb)) ++bh_bare;
+            }
+        }
+    c.basis_ok = (bh == 12u);
+    // [CAM 2026-11-29 12:5x] THE TITLE'S OWN VIEW->CLIP, for a one-shot cross-check of the derived
+    // projection (it lives in the same block the probe already reads 5/5 of). Log-only, never fed.
+    {
+        void *raw = nullptr;
+        char k2[64];
+        snprintf(k2, sizeof k2, "DLSSG.CameraViewToClip");
+        if (ok(p->Get(k2, &raw)) && raw != nullptr && cam_readable_span(raw, 16u * sizeof(float)))
+            if (cam_copy16(reinterpret_cast<const float *>(raw), c.view_to_clip) && cam_finite16(c.view_to_clip))
+                c.v2c_ok = true;
+    }
+    // [HUD 2026-11-29 14:5x] the HUD-less colour, published per evaluate like the camera. Read every publish
+    // (one Get + one GetDesc) so a title that swaps or drops it is followed, never cached.
+    {
+        void *hl = nullptr;
+        c.hudless = nullptr; c.hl_w = 0u; c.hl_h = 0u; c.hl_fmt = 0u;
+        if (ok(p->Get("DLSSG.HUDLess", &hl)) && hl != nullptr)
+        {
+            c.hudless = hl;
+            __try
+            {
+                const D3D12_RESOURCE_DESC q = reinterpret_cast<ID3D12Resource *>(hl)->GetDesc();
+                c.hl_w = (unsigned)q.Width; c.hl_h = (unsigned)q.Height; c.hl_fmt = (unsigned)q.Format;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { c.hl_w = c.hl_h = c.hl_fmt = 0u; }
+        }
+    }
+    if (!keys_said)
+    {
+        keys_said = true;
+        char lk[360];
+        snprintf(lk, sizeof lk, "[MGPU][CAM] publish keys: lens prefixed %u/4, bare %u/4 -> lens_ok %u | "
+                 "basis prefixed %u/12, bare %u/12 -> basis_ok %u. The feed reads the PREFIXED form only; "
+                 "a bare-only block gives proj/view identity without a warning.",
+                 lh, lh_bare, c.lens_ok ? 1u : 0u, bh, bh_bare, c.basis_ok ? 1u : 0u);
+        mgpu::diag::info(lk);
+    }
+
+    // [HUD 2026-11-29 14:2x] THE HUD-LESS PROBE, REDONE AGAINST THE FOUR PITFALLS THE FIRST VERSION FELL INTO.
+    //   (1) ONE-SHOT AT THE FIRST EVALUATE = a load/menu frame; the answer must come from gameplay, so this
+    //       samples every 300 publishes (~10 s at 20-40/s) and prints each one.
+    //   (2) NO POSITIVE CONTROL = a null pointer cannot be told from a broken call. Two keys that must exist
+    //       on any functioning FG block (Depth, OutputReal) go through the SAME call path as controls.
+    //   (3) THREE STATES, NOT TWO: get=0 (key absent) is a different answer from get=1 ptr=0 (present but
+    //       null). The old line collapsed them.
+    //   (4) SELF-INFLICTED NULL: this bridge's own FG writer (fg_gpu1.cpp) sets DLSSG.HUDLess/UI/UIAlpha to
+    //       nullptr before it evaluates. If this ever reads a block the bridge wrote, it reads our own null,
+    //       so the block pointer is printed and the code path matters.
+    static unsigned hud_n = 0u;
+    if ((++hud_n % 300u) == 1u)
+    {
+        void *hl = nullptr, *ui = nullptr, *cd = nullptr, *co = nullptr;
+        const bool hl_got = ok(p->Get("DLSSG.HUDLess", &hl));
+        const bool ui_got = ok(p->Get("DLSSG.UI", &ui));
+        const bool cd_got = ok(p->Get("DLSSG.Depth", &cd));
+        const bool co_got = ok(p->Get("DLSSG.OutputReal", &co));
+        // [HUD 2026-11-29 14:4x] THE ONE GATE THE GUIDE PUTS ON HUD-LESS: "same texture format and colour
+        // space as the back buffer" (and the same size). A handle that is the wrong size or format is not
+        // usable, so the desc is read here, guarded - a diagnostic must not be able to crash the game, and a
+        // wrong pointer type is exactly what an unguarded vtable call punishes.
+        unsigned hw = 0u, hh = 0u, hf = 0u; bool hd_ok = false;
+        if (hl_got && hl != nullptr)
+        {
+            __try
+            {
+                const D3D12_RESOURCE_DESC q = reinterpret_cast<ID3D12Resource *>(hl)->GetDesc();
+                hw = (unsigned)q.Width; hh = (unsigned)q.Height; hf = (unsigned)q.Format; hd_ok = true;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { hd_ok = false; }
+        }
+        char lh2[520];
+        snprintf(lh2, sizeof lh2, "[MGPU][CAM] hudless probe #%u block=%p: HUDLess get=%d ptr=%p desc=%s%ux%u fmt %u | "
+                 "UI get=%d ptr=%p | control Depth get=%d ptr=%p, OutputReal get=%d ptr=%p. get=0 = key absent, "
+                 "ptr=0 = present-but-null; a null control means THIS CALL is broken, not that the title states nothing.",
+                 hud_n, (const void *)p, hl_got ? 1 : 0, hl, hd_ok ? "" : "(unreadable) ",
+                 hw, hh, hf, ui_got ? 1 : 0, ui,
+                 cd_got ? 1 : 0, cd, co_got ? 1 : 0, co);
+        mgpu::diag::info(lh2);
+    }
+
+    g_cam_seq.fetch_add(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_cam_pub = c;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_cam_seq.fetch_add(1u, std::memory_order_release);
+}
+
+// read_camera is defined OUTSIDE this anonymous namespace (it is public); see the note there.
+
+// ---- [DF-19 2026-11-25] TWO PROVIDERS, ONE FRAME, ONE TABLE: MERGE, DO NOT CLOBBER ----
+//
+// The FFX route already published into this table (alt_ffx_hook.cpp calls publish_external), so the
+// storage was shared all along - but whoever wrote last won. Measured on the FSR lane that same day:
+// the FSR upscale call declared mvec=0x13ea2a4090 every frame ([R381]), and the game's NGX feature -
+// a different one, evaluated later in the same frame - published a table without KEY_MVEC, so
+// [R139b] read declared=0x0 in 14 of 17 samples while the contract had been sitting right there.
+//
+// THE RULE: a provider may ADD to this frame's table, never clear a key another provider measured for
+// the same frame. Clearing would need a provider that knows the key is gone, which neither of them
+// does - both read an optional parameter block. The merged keys are the ones a consumer acts on: the
+// resources, the render extent, and the vector scale.
+static void store_table(table t)
+{
+    const table prev = g_tbl;
+    if ((g_seq.load(std::memory_order_relaxed) & 1u) == 0u && prev.frame == t.frame)
+    {
+        if ((t.have & KEY_COLOR) == 0u && (prev.have & KEY_COLOR) != 0u) { t.color = prev.color; t.have |= KEY_COLOR; }
+        if ((t.have & KEY_DEPTH) == 0u && (prev.have & KEY_DEPTH) != 0u) { t.depth = prev.depth; t.have |= KEY_DEPTH; }
+        if ((t.have & KEY_MVEC) == 0u && (prev.have & KEY_MVEC) != 0u) { t.mvec = prev.mvec; t.have |= KEY_MVEC; }
+        if ((t.have & KEY_OUTPUT) == 0u && (prev.have & KEY_OUTPUT) != 0u) { t.output = prev.output; t.have |= KEY_OUTPUT; }
+        if ((t.have & KEY_MV_SCALE) == 0u && (prev.have & KEY_MV_SCALE) != 0u)
+        { t.mv_scale_x = prev.mv_scale_x; t.mv_scale_y = prev.mv_scale_y; t.have |= KEY_MV_SCALE; }
+        if ((t.have & KEY_RENDER_EXT) == 0u && (prev.have & KEY_RENDER_EXT) != 0u)
+        { t.render_w = prev.render_w; t.render_h = prev.render_h; t.have |= KEY_RENDER_EXT; }
+    }
+    // Publish. Odd sequence while the fields are in flux.
+    g_seq.fetch_add(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_tbl = t;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_seq.fetch_add(1u, std::memory_order_release);
+}
+
+void capture(const NVSDK_NGX_Parameter *p, bool from_fg = false)
 {
     if (p == nullptr) return;
 
@@ -576,12 +921,18 @@ void capture(const NVSDK_NGX_Parameter *p)
         t.have |= KEY_SUBRECTS;
     }
 
-    // Publish. Odd sequence while the fields are in flux.
-    g_seq.fetch_add(1u, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_tbl = t;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_seq.fetch_add(1u, std::memory_order_release);
+    // [DF-19] this table came from the game's NGX evaluate; store_table merges it with anything the
+    // FFX route already published for this same frame instead of clearing those keys.
+    //
+    // [N1-c 2026-11-25] EXCEPT WHEN IT CAME FROM THE FRAME GENERATOR. Measured 22:17 (N1-b): the FSR route
+    // published every frame (3566/3566), yet 5 of 29 [R139b] samples read `declared mvec=0x0 src=ngx` while the
+    // lane's last copy was still the contract's handle. The merge above only fires when the frame stamp is
+    // identical, and the frame generator's evaluate lands on a different stamp often enough to clear the key.
+    // Its block is not a scene table (22:17 [R101] read have=0x100, every resource zero), so it is read and
+    // counted but never published. The counters keep counting it: [R381]'s fg_captures and scene_nonfg depend
+    // on the increment below, not on this store.
+    t.src = 1u;
+    if (!from_fg) store_table(t);
 
     // R283: which thread evaluates the game's scene. One thread-id read and
     // one load per capture; the stores run only when the thread changes.
@@ -600,6 +951,7 @@ void capture(const NVSDK_NGX_Parameter *p)
     }
 
     g_captures.fetch_add(1, std::memory_order_relaxed);
+    if (from_fg) g_fg_captures.fetch_add(1ull, std::memory_order_relaxed);   // [N1-b] after g_captures, so fg <= captures always
     g_cost_ns.fetch_add((unsigned long long)((double)(qpc() - t0) * g_qpc_to_ns),
                         std::memory_order_relaxed);
 }
@@ -677,6 +1029,21 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 {
     g_evals.fetch_add(1, std::memory_order_relaxed);
 
+    // [R141o] the game's DLSS-G feature: one atomic compare, no lock.
+    const bool is_fg = (h != nullptr &&
+                        (unsigned long long)(uintptr_t)h == g_game_fg_handle.load(std::memory_order_relaxed));
+    if (is_fg) g_game_fg_last_ms.store(GetTickCount64(), std::memory_order_relaxed);
+
+    // [CAM 2026-11-29] HERE, NOT IN capture(). Measured 10:38: `capture()` is filtered to the SR handle
+    // once it is known (the r307 test below), so 547 of 2061 evaluates - all of them the game's frame
+    // generator - never reached it, and a probe placed inside it can never see the DLSS-G block. This
+    // runs on every evaluate of either feature, and it is the only place that sees both.
+    cam_probe(p, is_fg);
+
+    // [CAM 2026-11-29] the camera statement itself, from the DLSS-G evaluate only, on every one of
+    // them (the sampled probe above is a diagnostic and expires; this is the data the feed consumes).
+    if (is_fg) cam_publish(p);
+
     // D2.0 NR step one. Off: one load.
     if (mgpu::fgmap::on()) fgmap_tap(h, p);
 
@@ -710,7 +1077,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
 
         if (take)
         {
-            capture(p);
+            capture(p, is_fg);
 
             // ---- R106: THE COPY, TAKEN HERE INSTEAD OF AT A BARRIER ----
             // Before the real evaluate runs, because the game has finished
@@ -721,7 +1088,25 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
             // make auto identical to on and there would be no fallback, just
             // a second name for the same setting.
             const int ec = g_eval_copy_mode.load(std::memory_order_relaxed);
-            if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
+            // ---- [A-arm 2026-11-23] WHICH ROUTE IS THE LANE'S LAST WRITER ----
+            //
+            // Measured: 0.5.1's lane probe read the TRANSPORT SOURCE handle ([R71] == [R486] h),
+            // while this tree reads the CONTRACT handle ([R139b] SAME=yes, [R486] h == declared) -
+            // because this copy runs after the barrier route's copy every frame and overwrites it.
+            // MVecContract=0 turns it off, which restores the order the two-day run delivered.
+            if (ec == 1 && !mgpu::t119::mvec_contract() && cl != nullptr && g_mvec_hook_fn != nullptr)
+            {
+                static bool said_off = false;
+                if (!said_off)
+                {
+                    said_off = true;
+                    mgpu::diag::warn("[MGPU][R106c] MVecContract=0: the contract's evaluate copy is DISABLED, so the "
+                                     "vector lane's last writer is the BARRIER route (the census/transport source) - the "
+                                     "0.5.1 delivery order. [R139b] should now read SAME=no, and [R486] h should equal "
+                                     "[R71] TRANSPORT SOURCE.");
+                }
+            }
+            else if (ec == 1 && cl != nullptr && g_mvec_hook_fn != nullptr)
             {
                 // ---- R106b: ONCE PER FRAME, AND ONLY THE SUPERSAMPLING
                 //      FEATURE. THIS IS WHAT WAS CORRUPTING THE PICTURE ----
@@ -1061,6 +1446,12 @@ NVSDK_NGX_Result NVSDK_CONV hook_create(ID3D12GraphicsCommandList *cl,
     }
     const NVSDK_NGX_Result r = g_real_create(cl, id, p, out);
     after_create(id, p, out, r);   // R232: the post-call block, moved verbatim to after_create above
+    if (id == NVSDK_NGX_Feature_FrameGeneration && r == NVSDK_NGX_Result_Success &&
+        out != nullptr && *out != nullptr)
+    {
+        g_game_fg_handle.store((unsigned long long)(uintptr_t)*out, std::memory_order_relaxed);
+        g_game_fg_declared.store(true, std::memory_order_relaxed);
+    }
     return r;
 }
 
@@ -2106,6 +2497,23 @@ std::atomic<bool> g_r377_external{false};   // R377: armed by the inline hook, n
 
 } // namespace
 
+// [CAM 2026-11-29] read_camera is PUBLIC, so it lives OUTSIDE the anonymous namespace (the state it
+// reads stays inside it). Declared in calibrator.hpp; the definition sits here for that reason alone.
+bool read_camera(cam &out)
+{
+    // Bounded, never blocking - the same four-try seqlock read `read(table&)` uses.
+    for (int i = 0; i < 4; ++i)
+    {
+        const unsigned s1 = g_cam_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u || s1 == 0u) continue;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        out = g_cam_pub;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_cam_seq.load(std::memory_order_acquire) == s1) return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 
 // R245: public, outside the anonymous namespace (the hook and the walker it
@@ -2161,6 +2569,18 @@ bool game_ngx_init_seen()
     return g_game_init_entered.load(std::memory_order_acquire) != 0ull;
 }
 
+bool game_fg_declared()
+{
+    return g_game_fg_declared.load(std::memory_order_relaxed);
+}
+
+bool game_fg_active()
+{
+    if (!g_game_fg_declared.load(std::memory_order_relaxed)) return false;
+    const unsigned long long t = g_game_fg_last_ms.load(std::memory_order_relaxed);
+    return t != 0ull && (GetTickCount64() - t) <= 100ull;   // the game evaluates it every rendered frame
+}
+
 int eval_copy_mode()
 {
     return g_eval_copy_mode.load(std::memory_order_relaxed);
@@ -2174,6 +2594,11 @@ unsigned long long eval_copies()   // R280o
 unsigned long long scene_captures()   // R281
 {
     return g_captures.load(std::memory_order_relaxed);
+}
+
+unsigned long long fg_captures()      // [N1-b] the subset of scene_captures() that came from the frame generator
+{
+    return g_fg_captures.load(std::memory_order_relaxed);
 }
 
 bool installed()   // R281
@@ -2775,11 +3200,11 @@ bool publish_external(table t)
     g_contract_frames.fetch_add(1ull, std::memory_order_relaxed);
     t.frame = g_frames.load(std::memory_order_relaxed);
     t.evals = g_evals.load(std::memory_order_relaxed);
-    g_seq.fetch_add(1u, std::memory_order_release);
-    std::atomic_thread_fence(std::memory_order_release);
-    g_tbl = t;
-    std::atomic_thread_fence(std::memory_order_release);
-    g_seq.fetch_add(1u, std::memory_order_release);
+    // [DF-19 2026-11-25] SAME TABLE, SAME MERGE RULE, AND NOW LABELLED. The FFX upscale call is the
+    // provider that actually drove this frame's guides; labelling it lets [R139b] and any future
+    // consumer tell it apart from a DLSS evaluate's table.
+    t.src = 2u;
+    store_table(t);
     g_captures.fetch_add(1, std::memory_order_relaxed);
     return true;
 }

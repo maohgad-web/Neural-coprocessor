@@ -439,6 +439,8 @@ int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
+// [P4 2026-12-02] route 2 (the game's own depth, copied by depth_src) reports the image size it copied.
+void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h);
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
 bool ngx_probe_scene_hold_decide(char *why, size_t n);   // R282: once; true = hold the probe for the game's scene
@@ -1015,7 +1017,11 @@ struct depth_lane_t
     unsigned width, height, format, row_pitch;
     unsigned slot;
 };
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx);
+// [S1d 2026-11-25] `why` (optional) names WHICH door refused: 1 not armed, 2 lock busy, 3 lane torn
+// down, 4 lane empty, 5 slot already filled this frame, 6 the callback refused. It exists because the
+// lump "stream not live, lane busy or slot already filled" could not be attributed, and 10% of a run's
+// depth attempts land there. Log-only; passing nullptr changes nothing.
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why = nullptr);
 
 // Bridge thread, once per present. Consumes whatever the fence says has
 // arrived, checks each seal, and prints the summary once the producer has
@@ -1038,4 +1044,45 @@ void stream_poll();
 // the cycling clear colour - T5's liveness proof - keeps running as it always
 // has.
 bool stream_present_gate(unsigned long timeout_ms);
+
+// ---------------------------------------------------------------------------
+// R440 (PaceInstr=1) - THE PRESENT'S OWN TIME, PARTITIONED.
+// ---------------------------------------------------------------------------
+//
+// WHY. The log can already say how old a frame is when the bridge takes it ([R394]) and how
+// long the gate waited ([R167]). It cannot say WHERE the 12 ms between two presents went, and
+// a window mean cannot: the effect is ~1 s apart and the windows are 17-32 s wide. So this
+// instrument partitions ONE present, on the thread that has to deliver it every 6.4 ms:
+//
+//   post     the work of the loop AFTER the previous present (capture_poll, hit test, title)
+//   poll     stream_poll (the lock, the fence read, the consumes, the neural submit)
+//   gate     stream_present_gate (the wait for the next frame; its timeout is GateMs)
+//   present  present_frame, itself split into internal slot fence | tag | Present | HUD
+//
+// The four phases are disjoint and exhaustive for the loop body, so a hole is attributable
+// instead of ranked. Read-only: every QPC pair is ~20 ns and nothing is gated on the result.
+//
+// TWO LINES.
+//   [R440] PRESENT HOLE - one line per present whose interval since the previous present is at
+//     least HoleMs (default 9), carrying that present's partition AND the previous one's, because
+//     the gap between two presents can be caused by either of them.
+//   [R440] PRESENT WINDOW - every 120 presents: the distribution of the interval, the phases, and
+//     what the chain's frame statistics say was displayed meanwhile.
+//
+// Keys (all optional; absent = the shipped behaviour):
+//   PaceInstr=1    this instrument. Absent: two relaxed loads per iteration.
+//   GateMs=<n>     stream_present_gate's timeout, default 4. Clamped 0..50.
+//   HoleMs=<n>     the hole threshold, default 9. Clamped 4..100.
+bool pace_instr_on();
+unsigned gate_timeout_ms();
+// Called by the worker loop once per iteration, with QPC marks taken around stream_poll and
+// stream_present_gate. `t_end` is after present_frame (or == t_gate when the gate said no).
+// `consumed` is the stream's consumed counter at this moment (the same thread owns it), so the
+// analyst can tell "the game was slow" (1 source frame per present) from "we skipped one" (2+).
+void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long t_end,
+                bool gate_ok, bool presented);
+// R440: the loop's own tail, 1 = after capture_poll, 2 = after the hit-test, 3 = after the
+// title/device-removed pair, 4 = at the end of the body. `post` was one opaque bucket in the first
+// version, and the first run's long presents were inside it with every other bracket at zero.
+void pace_mark_post(int which);
 }

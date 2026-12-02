@@ -13,7 +13,7 @@
 //   2. mgpu\amd_fidelityfx_framegeneration_dx12.dll or mgpu\amd_fidelityfx_dx12.dll (a copy the user put there).
 // The context runs with FFX_FRAMEGENERATION_FLAG_NO_SWAPCHAIN_CONTEXT_NOTIFY: AMD's swap chain is not used. The
 // generated frames land in fg_gpu1's own textures and are shown by its pacing thread, so FGPace, FGMulti,
-// PresentLatency1, FGInstr and FGCamera apply to both generators. One dispatch makes every in-between frame of
+// FGInstr and FGCamera apply to both generators. One dispatch makes every in-between frame of
 // a pair (up to four in the API, three here).
 //
 // KEY. FrameGen=3 (was: no effect). FrameGen=4 and every other value: nothing in this file runs.

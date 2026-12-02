@@ -9,3 +9,9 @@ build/
 # the workspace rather than /tmp: MSYS path translation on Windows runners
 # makes /tmp unreliable for curl/tar arguments.
 _dl/
+
+# Intel XeSS-FG SDK headers (third_party/xess_fg/*.h). Their own copyright block forbids
+# redistribution: "you may not use, modify, copy, publish, distribute ... without Intel's prior
+# written permission". Drop them in from the SDK yourself - the same rule this tree already applies
+# to libxess_fg.dll / libxell.dll (runtime files under mgpu\, never committed).
+third_party/xess_fg/*.h

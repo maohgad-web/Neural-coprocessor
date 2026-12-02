@@ -38,6 +38,25 @@ namespace
         std::snprintf(message, sizeof message, "%s: unexpected degenerate result", name);
         require(result.degenerate == expect_degenerate, message);
     }
+
+    // R301. The layered path: which layer decided matters as much as which
+    // adapter came out, because the log line and the refusal text are built
+    // from it.
+    void check_layered(const char *name, const mgpu::adapter::choice_input *entries,
+                       std::size_t count, LUID game_luid,
+                       const mgpu::adapter::pin_spec *pin, bool expect_valid,
+                       std::size_t expect_index,
+                       mgpu::adapter::choice_result::decision expect_by)
+    {
+        const auto result = mgpu::adapter::choose_adapter(entries, count, game_luid, pin);
+        char message[256];
+        std::snprintf(message, sizeof message, "%s: unexpected valid result", name);
+        require(result.valid == expect_valid, message);
+        std::snprintf(message, sizeof message, "%s: unexpected selected index", name);
+        require(result.selected_index == expect_index, message);
+        std::snprintf(message, sizeof message, "%s: wrong deciding layer", name);
+        require(result.by == expect_by, message);
+    }
 }
 
 int main()
@@ -193,6 +212,149 @@ int main()
     };
     check_case("enumeration reorder", reordered, 3, luid(0, 70), true, 0,
                true, false);
+
+    // ---- R301. THE MEASURED TOPOLOGY, 2026-12-02, THIS RIG ----
+    //
+    // With a virtual display driver installed, DXGI enumerated FOUR
+    // adapters: the game's card, the real second card, a CLONE of the real
+    // second card reporting the same vendor 0x10DE, device 0x2C05, SubSysId
+    // 0x20007377, Revision 0xA1, 15995 MB and the same description, and
+    // WARP. The clone is on the ROOT\DISPLAY bus, so the kernel reports no
+    // PCI address for it. Before R301 this exact table made T2 print
+    // "REFUSING: 2 non-game hardware adapters remain and the output-count
+    // tiebreak is ambiguous" and the whole neural chain never armed.
+    {
+        using mgpu::adapter::choice_input;
+        using mgpu::adapter::choice_result;
+        const choice_input measured[] = {
+            // luid            sw     out  neural physical owner  subsys      rev   desc
+            {luid(0, 0x14F6F), false, 1, true, true,  false, 0x14007377, 0xA1, "NVIDIA GeForce RTX 5070 Ti 1"},
+            {luid(0, 0x105C1), false, 0, true, true,  false, 0x20007377, 0xA1, "NVIDIA GeForce RTX 5070 Ti 0"},
+            {luid(0, 0x172D9E06), false, 0, true, false, false, 0x20007377, 0xA1, "NVIDIA GeForce RTX 5070 Ti 0"},
+            {luid(0, 0x14EF9), true,  0, false, false, false, 0x00000000, 0x00, "Microsoft Basic Render Driver"},
+        };
+        check_layered("measured virtual-display clone: the physical card wins",
+                      measured, 4, luid(0, 0x14F6F), nullptr, true, 1,
+                      choice_result::decision::physical);
+
+        // The clone owning the only active display must NOT matter: the
+        // physical layer runs first and the owner layer never sees it.
+        choice_input clone_owns_display[4];
+        for (int i = 0; i < 4; ++i) clone_owns_display[i] = measured[i];
+        clone_owns_display[2].display_owner = true;
+        check_layered("a cloned adapter that owns the display still loses",
+                      clone_owns_display, 4, luid(0, 0x14F6F), nullptr, true, 1,
+                      choice_result::decision::physical);
+
+        // Two real cards, no clone, one display: the display owner decides.
+        const choice_input two_real_one_display[] = {
+            {luid(0, 0x20), false, 1, true, true,  false, 0x11111111, 0xA1, "GPU A"},
+            {luid(0, 0x21), false, 0, true, true,  true,  0x22222222, 0xA1, "GPU B"},
+            {luid(0, 0x22), false, 0, true, true,  false, 0x33333333, 0xA1, "GPU C"},
+        };
+        check_layered("two real cards: the display owner is chosen",
+                      two_real_one_display, 3, luid(0, 0x20), nullptr, true, 1,
+                      choice_result::decision::display_owner);
+
+        // Two real cards, the display on the GAME's card (this rig's
+        // arrangement): no candidate owns one, so the owner layer declines
+        // and the legacy path decides - here, both dark, so it refuses.
+        const choice_input two_real_no_candidate_display[] = {
+            {luid(0, 0x30), false, 1, true, true,  true,  0x11111111, 0xA1, "GPU A"},
+            {luid(0, 0x31), false, 0, true, true,  false, 0x22222222, 0xA1, "GPU B"},
+            {luid(0, 0x32), false, 0, true, true,  false, 0x33333333, 0xA1, "GPU C"},
+        };
+        check_layered("display on the game's card: the owner layer declines",
+                      two_real_no_candidate_display, 3, luid(0, 0x30), nullptr,
+                      false, static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+
+        // An explicit pin, honoured and refused. The pin is checked over
+        // candidates only and is never a fallback.
+        mgpu::adapter::pin_spec pin_luid{};
+        pin_luid.present = true;
+        pin_luid.has_luid = true;
+        pin_luid.luid = luid(0, 0x105C1);
+        check_layered("pin by luid selects that card", measured, 4,
+                      luid(0, 0x14F6F), &pin_luid, true, 1,
+                      choice_result::decision::pin);
+
+        pin_luid.luid = luid(0, 0xDEAD);
+        check_layered("pin that matches nothing refuses", measured, 4,
+                      luid(0, 0x14F6F), &pin_luid, false,
+                      static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+
+        // R301 regression. The first build counted the physical candidates
+        // INSIDE the physical layer, so a decision taken by the pin reported
+        // "with_pci_address=0" - a field of zeros that reads as "no card has
+        // a PCI address". The evidence is now counted before any layer runs.
+        {
+            mgpu::adapter::pin_spec pin_real{};
+            pin_real.present = true;
+            pin_real.has_luid = true;
+            pin_real.luid = luid(0, 0x105C1);
+            const auto r = mgpu::adapter::choose_adapter(measured, 4, luid(0, 0x14F6F), &pin_real);
+            require(r.valid && r.by == choice_result::decision::pin,
+                    "pin decision: expected a pin selection");
+            require(r.physical_candidates == 1,
+                    "pin decision: the physical-candidate count must still be reported");
+            require(r.display_owner_candidates == 0,
+                    "pin decision: the display-owner count must still be reported");
+        }
+
+        mgpu::adapter::pin_spec pin_name{};
+        pin_name.present = true;
+        pin_name.name_contains = "5070";
+        check_layered("pin by name matching two candidates refuses", measured, 4,
+                      luid(0, 0x14F6F), &pin_name, false,
+                      static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+
+        // SubSysId is copied by the clone, so it can never be an automatic
+        // rule - only a pin the user typed.
+        mgpu::adapter::pin_spec pin_subsys{};
+        pin_subsys.present = true;
+        pin_subsys.has_subsys = true;
+        pin_subsys.subsys = 0x20007377;
+        check_layered("pin by subsys matching the real and the clone refuses",
+                      measured, 4, luid(0, 0x14F6F), &pin_subsys, false,
+                      static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+
+        // The game's card is never selectable, pin or no pin.
+        mgpu::adapter::pin_spec pin_game{};
+        pin_game.present = true;
+        pin_game.has_luid = true;
+        pin_game.luid = luid(0, 0x14F6F);
+        check_layered("pin on the game's card refuses", measured, 4,
+                      luid(0, 0x14F6F), &pin_game, false,
+                      static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+
+        // A pin applies to a single candidate too. Without a pin this table
+        // takes the unchanged single-candidate path; with one, the pin is the
+        // instruction and a miss refuses rather than falling through.
+        const choice_input single[] = {
+            {luid(0, 0x40), false, 1, true, true, false, 0x11111111, 0xA1, "GPU A"},
+            {luid(0, 0x41), false, 0, true, true, false, 0x22222222, 0xA1, "GPU B"},
+        };
+        check_layered("one candidate, no pin: the old single path",
+                      single, 2, luid(0, 0x40), nullptr, true, 1,
+                      choice_result::decision::single);
+        mgpu::adapter::pin_spec pin_miss{};
+        pin_miss.present = true;
+        pin_miss.has_luid = true;
+        pin_miss.luid = luid(0, 0x99);
+        check_layered("one candidate, pin misses: refuses", single, 2,
+                      luid(0, 0x40), &pin_miss, false,
+                      static_cast<std::size_t>(-1),
+                      choice_result::decision::none);
+        pin_miss.luid = luid(0, 0x41);
+        check_layered("one candidate, pin hits: the pin decides", single, 2,
+                      luid(0, 0x40), &pin_miss, true, 1,
+                      choice_result::decision::pin);
+    }
 
     return 0;
 }

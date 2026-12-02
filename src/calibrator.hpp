@@ -61,6 +61,13 @@ struct table
     unsigned long long depth;
     unsigned long long mvec;
     unsigned long long output;
+    // [DF-19 2026-11-25] WHICH PROVIDER THIS TABLE'S FIELDS CAME FROM: 1 = the game's NGX evaluate
+    // (calibrator::capture), 2 = the game's FFX upscale dispatch (alt_ffx_hook.cpp ->
+    // publish_external). Both already wrote this one table; nothing recorded which, so "whoever wrote
+    // last" silently decided. [R139b] now prints it: src=ngx means the guides came from a DLSS call,
+    // src=ffx means the upscaler that actually drove the frame declared them.
+    unsigned char src;   // 0 unknown
+
 
     // Motion vector units. The question R83 through R100 kept guessing at.
     float mv_scale_x;
@@ -193,6 +200,34 @@ void uninstall();
 // path, and DEFECT E is the standing lesson about waits on that thread.
 bool read(table &out);
 
+// [CAM 2026-11-29] THE GAME'S CAMERA STATEMENT, published for the frame-generation feed.
+//
+// WHY IT IS A SEPARATE STRUCT. The scene table above is published from the game's SUPER-SAMPLING
+// evaluate; the camera lives in its DLSS-G evaluate, which never reaches `capture()` (it is filtered
+// to the scene handle). So the camera has its own channel.
+//
+// WHY THESE FIELDS. The XeFG guide states `viewMatrix` and `projectionMatrix` as "row-major, without
+// applied jitter" and says nothing else - so the only way to fill them is the way the reference
+// integration does: the projection from near/far/vfov/aspect, the view from the title's own basis
+// and position. This struct carries exactly those raw inputs, never a derived matrix, so the maths
+// lives with its consumer and can be inspected.
+struct cam
+{
+    float near_v, far_v, vfov, aspect;   // vfov in radians (Streamline / DLSS-G convention)
+    float pos[3], up[3], right[3], fwd[3];
+    bool lens_ok;                        // all four scalars were stated
+    bool basis_ok;                       // all twelve floats were stated
+    // [CAM 2026-11-29 12:5x] the title's OWN view->clip matrix, kept only so the derived one can be
+    // cross-checked against it once. NOT fed: the feed uses the derivation the reference uses.
+    float view_to_clip[16];
+    bool v2c_ok;
+    // [HUD 2026-11-29 14:5x] the title's HUD-less colour as it states it (DLSSG.HUDLess), with its desc.
+    void *hudless;
+    unsigned hl_w, hl_h, hl_fmt;
+    unsigned long long evals;            // the evaluate count at the moment of publishing
+};
+bool read_camera(cam &out);              // false = never published (the game's frame generator never ran)
+
 // Called once per frame from the same place the probe counts frames, so the
 // tap's frame column lines up with every other counter in the log. It also
 // owns the periodic R101 report and the rescan for late-loading modules, so
@@ -288,7 +323,12 @@ unsigned long long eval_copies();
 // same counter the [R101] line prints as captured). Non-zero = the game's
 // scene has started evaluating. own_reflex's Streamline wait reads it once
 // per present while it waits. Lock-free: one load.
-unsigned long long scene_captures();
+unsigned long long scene_captures();// [N1-b 2026-11-25] The subset of scene_captures() that came from the game's FRAME GENERATION feature (NGX id
+// 11). Its parameter block is not a scene declaration, so a consumer that wants "another upscaler declared this
+// frame" must read scene_captures() - fg_captures(). Non-zero only after CreateFeature(id 11) was seen.
+// Lock-free: one load.
+unsigned long long fg_captures();
+
 // R281. The calibrator's hooks are in (install ran, uninstall has not), so
 // scene_captures() can move. Lock-free: one load.
 bool installed();
@@ -312,7 +352,11 @@ void eval_threads(unsigned long *first, unsigned long *last, unsigned *changes);
 // in_flight = entered and not returned yet; seen = at least one entered.
 // gpu1_context waits (bounded) before its own Init while one is in flight.
 bool game_ngx_init_in_flight();
-bool game_ngx_init_seen();
+bool game_ngx_init_seen();// [R141o] the game's own frame-generation feature (NGX id 11): declared at CreateFeature,
+// active when that handle evaluated within the last 100 ms. Independent of fgmap/NRFrameFilter.
+bool game_fg_declared();
+bool game_fg_active();
+
 
 // R300 (T1.19, Dom). R300f1 (FeatureDiag=1): CreateFeature / ReleaseFeature / Evaluate calls
 // seen so far, any handle. JitterFallback=sync|zero: sets R104's previous-jitter state to the newest
