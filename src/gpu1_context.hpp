@@ -439,6 +439,8 @@ int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
+// [P4 2026-12-02] route 2 (the game's own depth, copied by depth_src) reports the image size it copied.
+void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h);
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
 bool ngx_probe_scene_hold_decide(char *why, size_t n);   // R282: once; true = hold the probe for the game's scene

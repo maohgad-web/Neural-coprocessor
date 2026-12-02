@@ -1,4 +1,4 @@
-﻿// MGPU Bridge - the bridge thread (T3; window + message pump arrive with T4)
+// MGPU Bridge - the bridge thread (T3; window + message pump arrive with T4)
 //
 // Thread creation uses _beginthreadex, not CreateThread: this thread uses
 // CRT facilities (snprintf, std::mutex, std::atomic), and CreateThread
@@ -176,11 +176,11 @@ namespace
     // [MP3 2026-11-27] MAGPIE'S HIT-TEST. COPIED, NOT INVENTED.
     //
     // Source (local checkout tmp_magpie\magpie-dlss5-amd, Magpie Experimental -
-    // "婢堆冨閸犳粓绠?):
+    // "大力喜鹊"):
     //   ScalingWindow.cpp:290-303, 354-367  the output window is created
     //       WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP;
     //   ScalingWindow.cpp:807-810           SetLayeredWindowAttributes(hwnd, 0, 255,
-    //       LWA_ALPHA), with the comment "鐠佸墽鐤嗙粣妤€褰涙稉宥夆偓蹇旀閵嗗倷绗夌€瑰苯鍙忛柅蹇旀閺冭泛褰查崗鎶芥４ DirectFlip"
+    //       LWA_ALPHA), with the comment "设置窗口不透明。不完全透明时可关闭 DirectFlip"
     //       - opaque on purpose, because a partly transparent layered window can lose
     //       DirectFlip;
     //   CursorManager.cpp:685-700, 758-761  WS_EX_TRANSPARENT is toggled on the window
@@ -1124,7 +1124,7 @@ namespace
                         // [MP3] The layered window must be made opaque BEFORE it is shown, or it
                         // is simply never drawn (a layered window without UpdateLayeredWindow /
                         // SetLayeredWindowAttributes has no surface). 255 is deliberate: Magpie's
-                        // own comment on this line is "鐠佸墽鐤嗙粣妤€褰涙稉宥夆偓蹇旀閵嗗倷绗夌€瑰苯鍙忛柅蹇旀閺冭泛褰查崗鎶芥４ DirectFlip"
+                        // own comment on this line is "设置窗口不透明。不完全透明时可关闭 DirectFlip"
                         // - an opaque layered window can keep DirectFlip, a partly transparent one
                         // cannot. The hit-test transparency comes from WS_EX_TRANSPARENT, not from
                         // alpha, so 255 costs nothing.

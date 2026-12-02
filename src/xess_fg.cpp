@@ -5,7 +5,6 @@
 // No tap, no pacing, no unlock, no tag_frame yet. Tags belong to the 2b-2 arm
 // (`enable_generation=true`); the 2b-1 arm that runs first never calls them.
 #include <windows.h>
-#include <intrin.h>   // [PORT R499] _ReturnAddress() - the caller RVA is how the burst loop is identified
 #include <d3d12.h>
 #include <dxgi1_4.h>
 
@@ -41,8 +40,9 @@ xefg_swapchain_handle_t g_ctx  = nullptr;
 xell_context_handle_t   g_xell = nullptr;   // the proxy will not initialize without one
 
 unsigned           g_frames_req  = 1;       // XeFGFrames, 1..7
-// [AUTO-XFG 2026-12-01] NO XeFGFrames KEY = "PICK IT FOR ME". See auto_tune().
-bool               g_frames_auto = false;
+// [P1 2026-12-02] the "absent key = pick it for me" promise is gone, with the flag and the controller
+// it named: neither the flag (written twice, read nowhere) nor the controller function exists here.
+// The count is what the file says, or 1 (see read_keys).
 int                g_unlock_arm  = 0;       // XeFGUnlock: 0 off / 1 verify only / 2 U5 only / 3 all five
 int                g_unlock_n    = 5;       // XeFGMaxInterp: ceiling baked into the immediates (5 = 6x, the table's last)
 // [KEYS 2026-12-01] the only two numbers in this file that were picked against a measurement on this
@@ -50,6 +50,9 @@ int                g_unlock_n    = 5;       // XeFGMaxInterp: ceiling baked into
 // run before them; they exist so the next title can move them without a rebuild.
 float              g_scene_thresh  = 0.7f;   // XeFGSceneThreshold: the guide's 0.7 default (S:434-446)
 unsigned           g_gap_floor_ms  = 100u;   // XeFGGapResetMs: floor of the gap-reset trigger (0 = off)
+// [P1c 2026-12-02] the names of the tracked keys that were ABSENT from the file, filled by read_keys and
+// printed once at the arm. See the block at the end of read_keys for why this exists.
+char               g_absent_keys[256] = {0};
 int                g_unlock_ok   = 0;       // sites verified-and-in-effect this arm
 // [GUIDE 2026-12-01] The one-way `g_unlock_poisoned` latch that stood here is GONE. It was set by the page
 // preflight and read by nobody, so it documented a policy the code did not implement. The policy itself is real
@@ -60,7 +63,6 @@ int                g_unlock_ok   = 0;       // sites verified-and-in-effect this
 // watch a checker speak (a forced slot distance of 0, and DEPTH tagged at half size). They had to be switched off
 // by hand, one of them shipped ON, and neither told us anything the clean arms did not. A checker is trusted
 // because its clean run is clean, not because it was once made to shout.
-int                g_sched_on    = 0;       // [PORT R500] XeFGSched: the provider's own per-frame burst scheduler
 // [SRCUP 2026-11-30] XeFGPeriod: WHICH interval is published as const.frameRenderTime.
 //   0 = the tag interval  - what every arm before this one used. It is measured in OUR present loop, so it
 //       contains whatever that loop did; arm A proved that costs 10 ms of published period when the loop waits.
@@ -87,6 +89,11 @@ int                g_xell_markers = 1;
 // [XELL 2026-11-30] XeLLSleep: 1 makes xell_frame_begin call xellSleep - the ONLY XeLL call here that can
 // BLOCK, and therefore the one that is off by default. The marker fix does not need it.
 int                g_xell_sleep_on = 0;
+// [P5 2026-12-02] `g_guide_crop` (XeFGGuideCrop) is GONE. It shipped for one day as a rollback arm between
+// "refuse the present on a depth/mvec resourceSize mismatch" and "tag both at their common sub-region".
+// The refusal was the wrong behaviour, not a preference: a refused present makes every later one answer -12
+// (picture 1x for the rest of the run), and on PBZ it turned a 3-pixel tagging difference into
+// framesPresented=1 genResult=-14 for 7200 presents. The crop is now unconditional and the key is not read.
 // [SCENE 2026-11-30] the library's own scene-change notice, seen in its logging callback. A COUNTER, not a flag:
 // the 05:00 arm showed the library announcing two cuts 8 ms apart and a boolean collapsing them into one reset,
 // which costs one frame of history for no reason. One is consumed per tag, so two notices are two resets.
@@ -392,17 +399,13 @@ void read_keys(bool &on, unsigned &frames, unsigned &inverted, int &raw, bool &h
     if (raw != 1) return;
     on = true;
     const char *fr = config::find(buf.data(), got, "XeFGFrames");
-    // [AUTO-XFG 2026-12-01] ABSENT OR 0 = LET THE CONTROLLER PICK. This is the difference between
-    // "a settings file" and "it works": the right count is not a constant, it is a function of the
-    // source rate and the display (a 40 fps source on a 165 Hz panel wants 4x; the same source at
-    // 30 fps wants 5x; a 60 fps source wants 2x). Asking a player to work that out is how a
-    // correct feature looks broken - and it is exactly what OptiScaler's dynamic count does for
-    // its users.
-    g_frames_auto = true;
+    // [P1 2026-12-02] THE PROMISE IS GONE. This block used to say "absent or 0 = let the controller
+    // pick" and set a flag with no reader, pointing at a controller function that does not exist.
+    // Saying so is worse than saying nothing: a reader believes the feature ships.
     if (fr != nullptr)
     {
         const int n = atoi(fr);
-        if (n >= 1 && n <= 7) { frames = (unsigned)n; g_frames_auto = false; }
+        if (n >= 1 && n <= 7) frames = (unsigned)n;
     }
     const char *iv = config::find(buf.data(), got, "XeFGInverted");
     g_inverted_src = "ini";
@@ -507,12 +510,6 @@ void read_keys(bool &on, unsigned &frames, unsigned &inverted, int &raw, bool &h
         g_unlock_n = 5;
     }
     // [GUIDE 2026-12-01] XeFGRealOnly is no longer read: the skip block it armed is deleted.
-    // [PORT R500] the provider's own per-frame burst scheduler (XeFGSched=1).
-    // [WLCLOCK 2026-11-30] XeFGSched is a MODE now: 0 off, 1 the provider's own scheduler + deadline rewrite
-    // (the intrusive arm, unchanged), 2 wall-clock pacing (nothing inside the provider is written).
-    const char *sv = config::find(buf.data(), got, "XeFGSched");
-    g_sched_on = 0;
-    if (sv != nullptr) { const int v = atoi(sv); if (v >= 0 && v <= 2) g_sched_on = v; }
     // [GUIDE 2026-12-01] XeFGPeriod is no longer read: the switch that published the upstream interval is deleted.
     // frameRenderTime is always the tag interval, which is what every measured arm used.
     // [GUIDE 2026-12-01] XeFGSlotFault is no longer read: the mechanism it drove is deleted. The key may still sit
@@ -536,6 +533,26 @@ void read_keys(bool &on, unsigned &frames, unsigned &inverted, int &raw, bool &h
     const char *xs = config::find(buf.data(), got, "XeLLSleep");
     g_xell_sleep_on = 0;
     if (xs != nullptr) { const int v = atoi(xs); if (v == 0 || v == 1) g_xell_sleep_on = v; }
+    // [P5 2026-12-02] XeFGGuideCrop is no longer read: the common-region tag is unconditional.
+    // [P1c 2026-12-02] WHICH KEYS WERE ABSENT, said once at the arm. Every key above silently falls back to
+    // a default, so until this list existed "the file says 4" and "the file says nothing, 4 is the default"
+    // read the same in the log - and that difference is exactly what tells a measured arm from an assumed
+    // one. Names only; no value is invented here.
+    {
+        static const char *const tracked[] = { "XeFGFrames", "XeFGHandover", "XeFGGen", "XeFGUnlock",
+                                               "XeFGMaxInterp", "XeFGInverted", "XeFGSceneThreshold",
+                                               "XeFGGapResetMs", "XeLLMarkers", "XeLLSleep" };
+        unsigned o = 0u;
+        for (const char *k : tracked)
+        {
+            if (config::find(buf.data(), got, k) != nullptr) continue;
+            unsigned kl = 0u; while (k[kl] != '\0') ++kl;
+            if (o + kl + 2u >= (unsigned)sizeof g_absent_keys) break;
+            o += (unsigned)snprintf(g_absent_keys + o, sizeof g_absent_keys - o, "%s%s",
+                                    (o != 0u) ? "," : "", k);
+        }
+        if (o == 0u) snprintf(g_absent_keys, sizeof g_absent_keys, "none");
+    }
 }
 
 // The Intel libraries live beside the add-on, in <add-on dir>\mgpu.
@@ -949,405 +966,6 @@ void unlock_revert(const char *why)
     diag::warn(l);
 }
 
-// ============================================================================
-// [PORT 2026-11-29] R499 / R500 / R502 - THE PROVIDER'S OWN PER-FRAME BURST SCHEDULER.
-//
-// COPIED FROM 10_upstream/nc-051/src/xefg_display.inc:507-824 (the 0.5.1 display slice),
-// line for line and comment for comment, because in this project the comments ARE the
-// specification (porting discipline: copy the original, do not rewrite it). The only edits
-// are mechanical: mgpu::diag:: -> diag:: (this file already lives in mgpu::xess_fg), and
-// R503 (the wall-clock arm) is NOT carried - it is the mutually exclusive alternative to
-// this one and needs a QPC clock, which is not what this port is for.
-//
-// WHY IT MATTERS (the 0.5.1 result, 2026-11-11): above count > 2 the provider computes a
-// presentation time for the LAST frame of a burst only, so a 4X burst lands as 0, i, 2i, 2i
-// instead of 0, i, 2i, 3i. With the provider's own scheduler plus the deadline correction,
-// 40 fps x 4 at 157 fps output measured AnimationError p90 1.4-1.7 ms (8-12 ms without).
-// The operator's own words: "after the scheduler change the picture was smooth; before it,
-// no gear felt smooth, it felt like native frames."
-//
-// PROVIDER INTERNALS, libxess_fg.dll 1.3.1.78 (stamp 0x69CB0F4D, sizeofimage 0x015ED000 -
-// the same build the unlock table above verified on this machine):
-//   thunk 0x25C0 -> 0x21F730   present one frame (16-byte slot: E9 rel32 + int3)
-//   call site 0x2202ED         the burst loop's present (1..count-1), arg7 = 1
-//   call site 0x220467         the post-loop present of the burst's last frame, arg7 = 0
-//   scheduler 0x21EE30         the provider's own "when should frame i go"
-//   ring snapshot 0x224CF0     ctx + 0x168, 16 bytes {sample count, median}
-//   deadline 0x224B30, thunk 0x3430
-// ============================================================================
-
-// ------------------------------------------------------------------
-// R499 (slice 5, step 1): LOOK BEFORE TOUCHING.
-//
-// Only 4X is wrong, and the published analysis says why: above count > 2 the
-// provider hands every generated frame of the burst straight to the swapchain
-// and computes a presentation time for the LAST one only, so a 4X burst is
-// delivered as 0, i, 2i, 2i instead of 0, i, 2i, 3i - the fourth frame reuses
-// the third's slot and the picture appears to jump backwards. 3X has count 2
-// and never reaches that block, which is exactly the pattern the operator
-// reported (4X only, DLSS-G at 4X fine).
-//
-// The fix is to schedule every frame of the burst through the provider's own
-// scheduler. Before writing that, this step only INSTALLS A PASSTHROUGH on the
-// present thunk and logs which call sites actually arrive, with which burst
-// pointer and flag. Nothing is dereferenced - a wrong pointer arithmetic inside
-// someone else's present is a crash, and a log line is not worth one.
-typedef long long (*hfg_present_fn)(void *, unsigned, unsigned, unsigned long long, void *, void *, unsigned long long);
-
-unsigned char *g_hfg_base = nullptr;
-hfg_present_fn g_hfg_native_present = nullptr;
-// [GUIDE 2026-12-01] The R499 observation hook (a passthrough on the present thunk that logged which call sites
-// arrived) is DELETED: it had no caller anywhere in the tree, so it was a hook that could never be installed.
-
-// One 16-byte thunk slot -> an absolute jump anywhere. Every entry of the
-// provider's thunk table has this same shape (5-byte E9 rel32 + 11 int3), so a
-// 14-byte `jmp qword ptr [rip+0]` fits with no instruction to relocate and no
-// code cave. Verified before writing and verified again after.
-bool hfg_hook_thunk(unsigned char *base, unsigned rva, unsigned target_rva, const unsigned char *expect,
-                    void *detour, void **native_out)
-{
-    static const unsigned char exp[16] = { 0xE9, 0x6B, 0xD1, 0x21, 0x00, 0xCC, 0xCC, 0xCC,
-                                           0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC };
-    if (expect == nullptr) expect = exp;
-    unsigned char *thunk = base + rva;
-    if (memcmp(thunk, expect, 16) != 0)
-    {
-        char l[200];
-        snprintf(l, sizeof l, "[MGPU][R499] thunk at 0x%X has unexpected bytes - not hooking", rva);
-        diag::warn(l);
-        return false;
-    }
-    unsigned char repl[16] = { 0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0xCC, 0xCC,
-                               0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC };
-    const unsigned long long target = (unsigned long long)detour;
-    memcpy(repl + 6, &target, sizeof target);
-    DWORD oldp = 0;
-    if (!VirtualProtect(thunk, 16, PAGE_EXECUTE_READWRITE, &oldp)) return false;
-    memcpy(thunk, repl, 16);
-    FlushInstructionCache(GetCurrentProcess(), thunk, 16);
-    DWORD ign = 0;
-    VirtualProtect(thunk, 16, oldp, &ign);
-    if (memcmp(thunk, repl, 16) != 0) return false;
-    *native_out = base + target_rva;
-    return true;
-}
-
-// [GUIDE 2026-12-01] hfg_observe() is deleted (no caller in the tree; see the tombstone above its globals).
-
-// ------------------------------------------------------------------
-// R500 (slice 5, step 2): schedule every frame of a 4X burst.
-//
-// R499 confirmed the call pattern in OUR chain, byte for byte against the
-// published analysis: the burst loop's presents arrive from 0x2202ED with
-// arg7=1 and arg6 stepping 8 bytes per frame, and the burst's last frame from
-// 0x220467 with arg7=0. That is the shape the reconstruction needs.
-//
-// Above count > 2 the provider computes a presentation time for the last frame
-// only, so a 4X burst is delivered as 0, i, 2i, 2i - the fourth frame reuses the
-// third's slot, which is exactly the "picture jumps backwards while panning"
-// the operator reported at 4X and nowhere else. The provider has a scheduler of
-// its own (0x21EE30) that computes the right time for a frame given its index;
-// it is simply never called for the frames the loop presents. This calls it.
-//
-// Everything is validated before it is used, and the whole body is inside an SEH
-// guard: a wrong pointer in someone else's present must disable this arm, not
-// kill the game. If any check fails the frame is forwarded untouched, i.e. the
-// provider behaves exactly as it did before this was written.
-typedef bool (*hfg_sched_fn)(void *, void *, unsigned char, void *, unsigned);
-typedef void *(*hfg_ring_fn)(void *, void *);
-
-hfg_sched_fn g_hfg_sched = nullptr;
-hfg_ring_fn g_hfg_ring_snap = nullptr;
-int g_hfg_sched_on = 0;
-int g_hfg_sched_log = 0;
-int g_hfg_sched_calls = 0;
-int g_hfg_sched_refused = 0;
-int g_hfg_sched_bad = 0;
-unsigned char *g_hfg_ring = nullptr;      // ctx + 0x168, captured when we schedule (R502 uses it)
-
-// The provider's own gate, transcribed: the scheduler only runs when the
-// limiter byte is clear and the enable byte is set.
-bool hfg_sched_usable(const void *ctx)
-{
-    const unsigned char *b = (const unsigned char *)ctx;
-    return b[0x340] == 0 && b[0x341] != 0;
-}
-
-// arg5 is present arg5 - 0x38, arg6 is frames + index*8 (R499 measured the
-// 8-byte step), arg7 is 1 for the loop's presents and 0 for the last one.
-// [SRCPERIOD 2026-11-30] THE SOURCE PERIOD WE ALREADY MEASURE, published to whichever pacer is armed.
-// OptiScaler's XeFGPacing.h does exactly this -- `if (source > 0) g_periodNs = source;` -- and only falls back
-// to its own 15-sample ring median when nobody published one. That ring LAGS; a measured period does not. It is
-// declared here because both pacers read it: R502 (deadline rewrite) and R503 (wall-clock). 0 = nothing
-// published, so the ring keeps charge in R502 and R503 declines to pace at all rather than invent a period.
-std::atomic<long long> g_src_period_ns{0ll};
-// [WLCLOCK 2026-11-30] state for XeFGSched=2. One target instant, an interval, and counters; no provider memory
-// is touched. Kept next to hfg_try_pace because that is the only caller.
-int               g_hfg_wallclock = 0;
-long long         g_wc_target = 0, g_wc_qpf = 0, g_wc_last_index = 0;
-unsigned long long g_wc_frames = 0ull, g_wc_waits = 0ull;
-long long         g_wc_wait_ns = 0;
-void hfg_try_pace(void *ctx, void *arg5, void *arg6)
-{
-    if (g_hfg_sched_on == 0 || arg5 == nullptr) return;
-    unsigned char *burst = (unsigned char *)arg5 - 0x38;
-    const unsigned long long count = *(unsigned long long *)(burst + 8);
-    if (count < 1ull || count > 5ull) { ++g_hfg_sched_bad; return; }
-    unsigned char *frames = *(unsigned char **)burst;
-    if (frames == nullptr || (unsigned char *)arg6 < frames) { ++g_hfg_sched_bad; return; }
-    const unsigned long long off = (unsigned long long)((unsigned char *)arg6 - frames);
-    if ((off % 8ull) != 0ull) { ++g_hfg_sched_bad; return; }
-    const unsigned long long index = off / 8ull;
-    if (index < 1ull || index >= count) { ++g_hfg_sched_bad; return; }
-
-    // [WLCLOCK 2026-11-30] THE NON-INTRUSIVE HALF. Same detection, different remedy: instead of calling the
-    // provider's scheduler and rewriting the deadline it computes, wait on the CPU until the instant this frame
-    // should go out and let the provider present when it was going to. NOTHING inside the provider is written on
-    // this path, which is the whole point - R500+R502 are two patches into someone else's hot loop.
-    // The rules are OptiScaler's (XeFGPacing.h), adopted unchanged:
-    //   1. no pacing at or below 2x - a 2x burst needs no internal schedule,
-    //   2. target steps by period/(count+1), reanchored on index 1,
-    //   3. hard clamp to "now + one period": lateness is bounded and never accumulates,
-    //   4. Sleep(0) while more than 200 us remain, YieldProcessor below that.
-    // The period is our own measurement (g_src_period_ns); if none is published we do NOT invent one - we simply
-    // do not pace, because a made-up period is worse than the provider's own timing.
-    if (g_hfg_wallclock != 0)
-    {
-        const long long mult = (long long)count + 1;
-        if (mult <= 2) return;
-        const long long period = g_src_period_ns.load(std::memory_order_relaxed);
-        if (period < 1000000ll) return;
-        if (g_wc_qpf == 0)
-        {
-            LARGE_INTEGER f{};
-            if (!QueryPerformanceFrequency(&f) || f.QuadPart <= 0) return;
-            g_wc_qpf = f.QuadPart;
-        }
-        const long long interval = period / mult;
-        if (interval <= 0) return;
-        const long long step = (interval * g_wc_qpf) / 1000000000ll;
-        const long long latest_off = (period * g_wc_qpf) / 1000000000ll;
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        const long long before = now.QuadPart;
-        if (index <= 1ull || index <= g_wc_last_index) g_wc_target = now.QuadPart + step;
-        else g_wc_target += step;
-        g_wc_last_index = index;
-        const long long latest = now.QuadPart + latest_off;
-        if (g_wc_target > latest) g_wc_target = latest;
-        ++g_wc_frames;
-        if (g_wc_target > before)
-        {
-            const long long yield_below = (200000ll * g_wc_qpf) / 1000000000ll;
-            for (;;)
-            {
-                QueryPerformanceCounter(&now);
-                const long long left = g_wc_target - now.QuadPart;
-                if (left <= 0) break;
-                if (left > yield_below) Sleep(0); else YieldProcessor();
-            }
-            ++g_wc_waits;
-            g_wc_wait_ns += ((now.QuadPart - before) * 1000000000ll) / g_wc_qpf;
-        }
-        if ((g_wc_frames % 600ull) == 1ull)
-        {
-            char l[260];
-            snprintf(l, sizeof l, "[MGPU][R503] wall-clock pacing n=%llu: waited on %llu of them, total wait %lld ns, "
-                     "period=%lld ns (measured), multiplier=%lld, target clamped=%s. Nothing inside the provider "
-                     "is written on this path.", g_wc_frames, g_wc_waits, g_wc_wait_ns, period, mult,
-                     (g_wc_target >= latest) ? "yes" : "no");
-            diag::info(l);
-        }
-        return;
-    }
-
-    if (g_hfg_sched == nullptr) return;
-    if (!hfg_sched_usable(ctx)) return;      // the provider would refuse: not an error
-
-    unsigned char timing[0x20] = {};
-    // The provider snapshots its own ring before scheduling; the block is 16
-    // bytes {sample count, median} and the call writes, never reads it back.
-    g_hfg_ring_snap((unsigned char *)ctx + 0x168, timing);
-    g_hfg_ring = (unsigned char *)ctx + 0x168;   // R502's deadline detour reads +0x1B8
-    const unsigned char gate = burst[0xC0] & 1;
-    const bool ok = g_hfg_sched(ctx, burst, gate, timing, (unsigned)index);
-    ++g_hfg_sched_calls;
-    if (!ok) ++g_hfg_sched_refused;
-    if (g_hfg_sched_log < 6)
-    {
-        ++g_hfg_sched_log;
-        char l[200];
-        snprintf(l, sizeof l, "[MGPU][R500] scheduled frame %llu of %llu -> %s", index, count,
-                 ok ? "ok" : "REFUSED");
-        diag::info(l);
-    }
-}
-
-long long hfg_present_paced(void *ctx, unsigned a2, unsigned a3, unsigned long long a4, void *arg5, void *arg6,
-                            unsigned long long arg7)
-{
-    if (g_hfg_sched_on != 0 && g_hfg_base != nullptr && (unsigned char)arg7 == 1)
-    {
-        const unsigned long long rva = (unsigned long long)((unsigned char *)_ReturnAddress() - g_hfg_base);
-        if (rva == 0x2202EDull)   // the burst loop, and only it
-        {
-            __try { hfg_try_pace(ctx, arg5, arg6); }
-            __except (EXCEPTION_EXECUTE_HANDLER)
-            {
-                g_hfg_sched_on = 0;
-                diag::error("[MGPU][R500] fault while scheduling a burst frame - per-frame pacing OFF for "
-                            "this session, the provider presents as it always did");
-            }
-        }
-    }
-    return g_hfg_native_present(ctx, a2, a3, a4, arg5, arg6, arg7);
-}
-// ------------------------------------------------------------------
-// R502 (slice 5, step 3): give the scheduler a deadline it can believe.
-//
-// R501's A/B settled who loses frames: with the per-frame scheduling OFF the
-// provider delivered 4 frames in 3117 of 3117 presents (3:0 4+:3117); with it ON
-// a third of the bursts delivered 3. So the provider never drops - our calls did,
-// because the deadline it computed for those frames was wrong.
-//
-// Why it is wrong (0x224B30, the single place a prediction time is produced):
-//     deadline = base + min(index * median / (count+1), f * index / (count+1))
-//                - recv
-// `base` is only refreshed when index == 1; for every other index it is whatever
-// that stack slot held. And the min() clamps the step down to `f`, a float smaller
-// than a real frame, so the whole burst is compressed. Both are repaired here at
-// the one choke point, which the provider calls once per scheduled frame.
-//
-// The rule, in one sentence: anchor the burst on its index-1 frame (the only one
-// whose base is real), then step every later frame by the interval the burst
-// actually wants - so the stale base and the clamp stop mattering.
-typedef void *(*hfg_ts_fn)(void *, long long *, void *, void *, unsigned, unsigned);
-
-hfg_ts_fn g_hfg_ts = nullptr;
-long long g_hfg_next_deadline = 0;
-long long g_hfg_step = 0;
-unsigned g_hfg_last_index = 0;
-unsigned g_hfg_last_count = 0;
-long long g_hfg_ts_calls = 0;
-long long g_hfg_ts_rebased = 0;
-int g_hfg_ts_log = 0;
-int g_hfg_ts_on = 0;
-
-void *hfg_ts_detour(void *a1, long long *out, void *lookup, void *timing, unsigned index, unsigned count_plus_1)
-{
-    void *result = g_hfg_ts(a1, out, lookup, timing, index, count_plus_1);
-    if (g_hfg_ts_on == 0 || out == nullptr || timing == nullptr) return result;
-    if (index == 0u || index > 5u || count_plus_1 < 2u) return result;
-
-    // [SRCPERIOD 2026-11-30] measured first, the provider's ring second - the same priority OptiScaler's
-    // XeFGPacing.h uses. A published period under 1 ms is treated as absent: it cannot be a real frame time on
-    // this title, and using it would compress the burst badly.
-    const long long src_period = g_src_period_ns.load(std::memory_order_relaxed);
-    const bool src_used = (src_period >= 1000000ll);
-    const long long median = src_used ? src_period
-                                     : *(const long long *)((const unsigned char *)timing + 8);
-    long long unit = median / (long long)count_plus_1;
-    if (unit <= 0) return result;
-    ++g_hfg_ts_calls;
-
-    // A fresh burst starts at index 1. Anything else that does not look like a
-    // continuation (a jump back, a changed multiplier) re-anchors instead of
-    // stepping from a stale schedule.
-    const bool fresh = (index == 1u) || (index <= g_hfg_last_index) || (count_plus_1 != g_hfg_last_count);
-    if (fresh)
-    {
-        // How much the provider's min() removed, recomputed the way it does it.
-        long long native_unit = unit;
-        if (g_hfg_ring != nullptr)
-        {
-            float f = *(const float *)(g_hfg_ring + 0x1B8);
-            if (!(f >= 0.125f) || f > 500.0f) f = 500.0f;
-            const long long f_ns = (long long)((double)f * 1000000.0);
-            const long long clamped = f_ns / (long long)count_plus_1;
-            if (clamped < native_unit) native_unit = clamped;
-        }
-        g_hfg_next_deadline = *out + (long long)index * (unit - native_unit);
-        g_hfg_step = unit;
-        ++g_hfg_ts_rebased;
-    }
-    else
-    {
-        g_hfg_next_deadline += g_hfg_step;
-    }
-    g_hfg_last_index = index;
-    g_hfg_last_count = count_plus_1;
-    *out = g_hfg_next_deadline;
-    if (g_hfg_ts_log < 4)
-    {
-        ++g_hfg_ts_log;
-        char l[220];
-        snprintf(l, sizeof l, "[MGPU][R502] deadline frame %u/%u -> %lld ns (step %lld ns, %s, period=%s)", index,
-                 count_plus_1, g_hfg_next_deadline, g_hfg_step, fresh ? "anchored" : "stepped",
-                 src_used ? "measured" : "ring");
-        diag::info(l);
-    }
-    return result;
-}
-
-// Installs the scheduling detour. Returns false (and leaves the provider
-// untouched) when the thunk is not the expected shape.
-bool hfg_enable_sched(HMODULE mod, int on)
-{
-    if (on == 0 || mod == nullptr) return false;
-    // [WLCLOCK 2026-11-30] mode 2 = wall-clock: hook the present thunk (we must know when each generated frame
-    // leaves) but do NOT touch the deadline thunk and do NOT call the provider's scheduler. That arm exists
-    // precisely to leave the provider's own timing alone.
-    g_hfg_wallclock = (on == 2) ? 1 : 0;
-    if (g_hfg_sched != nullptr) { g_hfg_sched_on = 1; return true; }
-    unsigned char *base = (unsigned char *)mod;
-    void *native = nullptr;
-    if (!hfg_hook_thunk(base, 0x25C0u, 0x21F730u, nullptr, (void *)&hfg_present_paced, &native))
-        return false;
-    g_hfg_base = base;
-    g_hfg_native_present = (hfg_present_fn)native;
-    g_hfg_sched = (hfg_sched_fn)(base + 0x21EE30u);
-    g_hfg_ring_snap = (hfg_ring_fn)(base + 0x224CF0u);
-    g_hfg_sched_on = 1;
-    g_hfg_sched_log = 0;
-    g_hfg_sched_calls = 0;
-    g_hfg_sched_refused = 0;
-    g_hfg_sched_bad = 0;
-
-    // R502: the deadline half. Same thunk table, same 16-byte shape; its expected
-    // bytes are the provider's own E9 rel32 plus int3 padding.
-    {
-        static const unsigned char ts_exp[16] = { 0xE9, 0xFB, 0x16, 0x22, 0x00, 0xCC, 0xCC, 0xCC,
-                                                  0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC };
-        void *ts_native = nullptr;
-        g_hfg_ts = (hfg_ts_fn)(base + 0x224B30u);
-        if (g_hfg_wallclock == 0 && hfg_hook_thunk(base, 0x3430u, 0x224B30u, ts_exp, (void *)&hfg_ts_detour, &ts_native))
-        {
-            g_hfg_ts = (hfg_ts_fn)ts_native;
-            g_hfg_ts_on = 1;
-            diag::info("[MGPU][R502] deadline detour ON: each burst is anchored on its index-1 frame and "
-                       "stepped by the interval it asks for (thunk 0x3430)");
-        }
-        else if (g_hfg_wallclock == 0)
-        {
-            // Scheduling without a corrected deadline is what threw frames away
-            // in R501, so refuse the whole arm rather than run it half.
-            g_hfg_ts_on = 0;
-            g_hfg_sched_on = 0;
-            diag::warn("[MGPU][R502] deadline thunk not hookable - per-frame scheduling stays OFF rather "
-                       "than running without the deadline correction");
-        }
-    }
-    if (g_hfg_sched_on == 0) return false;
-    if (g_hfg_wallclock != 0)
-        diag::info("[MGPU][R503] WALL-CLOCK PACING ON (XeFGSched=2): each generated frame of a burst is held on "
-                   "the CPU until its target instant; the provider's own scheduler and its deadline are NOT "
-                   "patched. OptiScaler's rules: none at <=2x, step = period/(count+1), clamped to now+one period.");
-    else
-        diag::info("[MGPU][R500] per-frame burst scheduling ON: every generated frame of a burst is handed to "
-                   "the provider's own scheduler (thunk 0x25C0, scheduler 0x21EE30)");
-    return true;
-}
-
 void drop_functions()
 {
     efg_get_version = nullptr; efg_create_ctx = nullptr; efg_props = nullptr;
@@ -1439,6 +1057,9 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height)
     say("[MGPU][XFG] GATE 1/5 keys: XeFG=1, XeFGFrames=%u (=%ux output), XeFGInverted=%u (%s), "
         "chain %ux%u, XeFGHandover=%d, XeFGGen=%d. Loading the Intel libraries from <add-on>\\mgpu.",
         frames, frames + 1u, inverted, g_inverted_src, width, height, ho ? 1 : 0, g_gen_want ? 1 : 0);
+    // [P1c 2026-12-02] the same gate, with the other half of the same fact: which tracked keys were not in
+    // the file at all (their defaults are what the line above is reporting).
+    say("[MGPU][XFG] keys ABSENT from mgpu.ini, defaults in effect: %s.", g_absent_keys);
 
     // ---- 1. the two libraries ----
     g_fg_lib = load_one(L"libxess_fg.dll");
@@ -1525,19 +1146,7 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height)
     // ---- 1b. [C] the multi-frame unlock, before anything asks what the provider can do ----
     // GATE 4 queries properties AFTER this, so the reported maximum is the patched one.
     if (g_unlock_arm > 0) g_unlock_ok = unlock_provider(g_fg_lib, g_unlock_arm, g_unlock_n);
-    // ---- 1c. [PORT R500/R502] the provider's own burst scheduler ----
-    // Same call shape as 0.5.1's display slice (xefg_display.inc:1209): install the present
-    // thunk and the deadline thunk together, or install nothing. XeFGSched absent = 0.
-    if (g_sched_on != 0)
-    {
-        if (!hfg_enable_sched(g_fg_lib, g_sched_on))
-            diag::warn("[MGPU][R502] XeFGSched=1 requested but the scheduler/deadline hook was NOT "
-                       "installed - bursts are delivered the way the provider ships them.");
-    }
-    else
-        diag::info("[MGPU][R499] XeFGSched=0 - no burst pacing this session.");
-    say("[MGPU][XFG] arm keys: XeFGFrames=%u (=%ux), XeFGUnlock=%d (%d site(s)), XeFGMaxInterp=%d, "
-        "XeFGRealOnly=DELETED (the skip block is gone; every present is tagged).",
+    say("[MGPU][XFG] arm keys: XeFGFrames=%u (=%ux), XeFGUnlock=%d (%d site(s)), XeFGMaxInterp=%d.",
         frames, frames + 1u, g_unlock_arm, g_unlock_ok, g_unlock_n);
 
     // ---- 2. the context, on GPU 1's device ----
@@ -1891,7 +1500,6 @@ void apply_live()
 // broken sequence.
 unsigned long long tagged() { return g_ho_tags; }
 unsigned long long skipped_stale() { return g_ho_stale; }
-bool real_only() { return false; }   // [GUIDE 2026-12-01] XeFGRealOnly is deleted; kept as a constant so callers need no edit
 // True when the consume path has recorded a depth AND a vector note since the last tagged
 // present. With native frame generation on, the game's own interpolated frames carry neither
 // (measured: depth 100%, vectors 48.4%), so this is the real-vs-generated discriminator.
@@ -1967,67 +1575,6 @@ void note_source_frame()
     g_src_up_frames.fetch_add(1ull, std::memory_order_relaxed);
 }
 unsigned long long source_frames_seen() { return g_src_up_frames.load(std::memory_order_relaxed); }
-// [PHASE 2026-11-30] WHERE OUR PRESENT PATH ACTUALLY SPENDS ITS TIME.
-//
-// Why this exists. Four arms have now turned every documented knob - pacing (A), published period source (D),
-// tag validity (C), return-value convention (E), resize ordering (F), present depth (G), and the source-period
-// estimator (H). The first two of those produced the big wins; the rest moved nothing. Meanwhile the residual
-// micro-stutter was attributed: measured over three sessions, only ~36% of the long on-screen intervals
-// coincide with a slow game frame, so roughly two thirds happen inside OUR chain - and until now the only
-// number we had for our own present path was PresentMon's aggregate `CPUBusy` (0.2-0.9 ms). An aggregate
-// cannot name a phase, and a phase is what a fix needs.
-//
-// What this measures, and what it costs. QPC around each provider call on the presenting thread
-// (xefgSwapChainTagFrameConstants, xefgSwapChainD3D12TagFrameResource, xefgSwapChainSetPresentId), summed and
-// maxed over the same 600-tag window as the feed line, then reset. Ten QPC pairs per tagged frame is about
-// 0.3 us - two orders of magnitude below the 0.2-1 ms this arm is chasing, and stated here so nobody later
-// mistakes this instrument for a free one.
-//
-// HOW TO READ IT: `max` is the number that can cost a frame; `avg` says whether the cost is systematic or
-// occasional. A phase whose max is milliseconds while its avg is tens of microseconds is an intermittent
-// blocker, and that is a different fix from one that is uniformly slow.
-long long g_ph_qpf = 0;
-struct phase_acc { long long sum = 0, mx = 0; unsigned long long n = 0; };
-phase_acc g_ph_const, g_ph_res, g_ph_pid;
-// [PHASE-SAMPLE 2026-12-01] ONE TAG IN TEN. Ten QPC pairs per tagged frame is ~0.3 us - small, but it sits on the
-// only present path this project has, and a cost that is small per frame is still a cost that was never asked for.
-// Sampling every 10th tag (and saying so on the line) keeps 6 samples per 600-tag window per phase, which is
-// enough for an avg/max read while cutting the measuring cost by 10x. `g_ph_sample` is set once at the top of
-// tag_frame so the three sites below cannot disagree about which frame is being measured.
-bool g_ph_sample = false;
-unsigned long long g_ph_tags = 0ull;
-static long long phase_now()
-{
-    LARGE_INTEGER t{};
-    QueryPerformanceCounter(&t);
-    if (g_ph_qpf == 0) { LARGE_INTEGER q{}; if (QueryPerformanceFrequency(&q)) g_ph_qpf = q.QuadPart; }
-    return t.QuadPart;
-}
-static void ph_add(phase_acc &a, long long dq)
-{
-    if (dq < 0) return;
-    a.sum += dq;
-    if (dq > a.mx) a.mx = dq;
-    ++a.n;
-}
-static void ph_line(unsigned long long frame)
-{
-    const double us = (g_ph_qpf > 0) ? (1000000.0 / (double)g_ph_qpf) : 0.0;
-    const double c_avg = g_ph_const.n ? (double)g_ph_const.sum / (double)g_ph_const.n * us : 0.0;
-    const double r_avg = g_ph_res.n ? (double)g_ph_res.sum / (double)g_ph_res.n * us : 0.0;
-    const double p_avg = g_ph_pid.n ? (double)g_ph_pid.sum / (double)g_ph_pid.n * us : 0.0;
-    char l[460];
-    snprintf(l, sizeof l, "[MGPU][XFG][PHASE] present cost, window ending f=%llu: tag_const avg=%.0f max=%.0f us | "
-             "tag_res avg=%.0f max=%.0f us (n=%llu) | set_present_id avg=%.0f max=%.0f us. "
-             "avg = systematic, max = the one that can cost a frame. Sampled 1 tag in 10; n= is the sample count.",
-             frame, c_avg, (double)g_ph_const.mx * us,
-             r_avg, (double)g_ph_res.mx * us, g_ph_res.n,
-             p_avg, (double)g_ph_pid.mx * us);
-    diag::info(l);
-    g_ph_const = {};
-    g_ph_res = {};
-    g_ph_pid = {};
-}
 
 // [SRCUP2 2026-11-30] THE SLOT-REUSE GUARD FOR RV_UNTIL_NEXT_PRESENT.
 //
@@ -2253,9 +1800,6 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
     // the previous frame's. [GUIDE 2026-12-01] The multiplier that used to scale exactly those frames (XeFGCarryMul)
     // for exactly those presents. XeFGSkip=1 restores the refusing behaviour for an A/B.
     const bool fresh = (g_ho_depth_seq != g_ho_seen_depth) && (g_ho_mvec_seq != g_ho_seen_mvec);
-    // [PHASE-SAMPLE 2026-12-01] one tag in ten is measured; see the note beside g_ph_sample.
-    ++g_ph_tags;
-    g_ph_sample = ((g_ph_tags % 10ull) == 1ull);
     static unsigned long long cfg_tick = 0ull;
     if (!g_ho_skip_init) { g_ho_skip_init = true; read_feed_cfg(true); }
     else if ((++cfg_tick % 600ull) == 0ull) { read_feed_cfg(false); }
@@ -2272,18 +1816,46 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
     // and depth resource resolutions must match"). Until now the two extents were handed over unchecked, and the
     // only thing that ever exercised the mismatch was our own deleted fault injection. A frame that would violate
     // it is now refused by name: the present goes out 1x, the sequence is not spent, and the line says both sizes.
+    // [P2 2026-12-02] THE REQUIREMENT IS ON THE TAG'S resourceSize, NOT ON THE RESOURCES.
+    //
+    // The guide requires depth and motion vectors to carry the same `resourceSize` (L796-799, L847-853), and
+    // `resourceSize` is the VALID REGION inside pResource (L791-794) - the letterboxing section (L967-978) is the
+    // same mechanism on the colour side, and it explicitly tags a region smaller than the resource. So a mismatch
+    // is resolved by tagging BOTH at their common sub-region. Neither resource is resized, neither handle is
+    // replaced, no state is touched: two integers in our own tag struct change.
+    //
+    // [P5 2026-12-02] THE REFUSAL ARM IS DELETED. It shipped as `XeFGGuideCrop=0` for one day as an emergency
+    // rollback and was never the right answer: a refused present is not harmless - one refused present makes
+    // every later one answer -12 and the picture stays 1x for the rest of the run (measured 2026-12-01), and the
+    // refusal turned a tagging difference into a dead feature on PBZ (depth 2228x1256, mvec 2228x1253,
+    // framesPresented=1 genResult=-14 for 7200 presents). The only refusal left is an EMPTY intersection, which
+    // no `resourceSize` can express.
+    unsigned guide_w = depth_w, guide_h = depth_h;
     if (depth_w != mvec_w || depth_h != mvec_h)
     {
-        static unsigned long long bad_extent = 0ull;
-        if ((++bad_extent % 600ull) == 1ull)
+        guide_w = (depth_w < mvec_w) ? depth_w : mvec_w;
+        guide_h = (depth_h < mvec_h) ? depth_h : mvec_h;
+        if (guide_w == 0u || guide_h == 0u)
         {
-            snprintf(l, sizeof l, "[MGPU][XFG][HO] tag REFUSED: depth is %ux%u and motion vectors are %ux%u - the "
-                     "guide requires the same resourceSize for both (L798, L853), and a mismatched pair is what "
-                     "makes the library answer INCORRECT_INPUT_RESOURCES. This present goes out 1x and no present "
-                     "id is spent. x%llu.", depth_w, depth_h, mvec_w, mvec_h, bad_extent);
-            diag::warn(l);
+            // An empty intersection is the one case the tag cannot express: say which side was empty.
+            static unsigned long long empty_n = 0ull;
+            if ((++empty_n % 600ull) == 1ull)
+            {
+                snprintf(l, sizeof l, "[MGPU][XFG][HO] tag REFUSED: depth %ux%u and motion vectors %ux%u have an "
+                         "EMPTY common region - nothing can be tagged. This present goes out 1x. x%llu.",
+                         depth_w, depth_h, mvec_w, mvec_h, empty_n);
+                diag::warn(l);
+            }
+            return false;
         }
-        return false;
+        static unsigned long long crop_n = 0ull;
+        if ((++crop_n % 600ull) == 1ull)
+        {
+            snprintf(l, sizeof l, "[MGPU][XFG][HO] guide crop: depth=%ux%u mvec=%ux%u -> resourceSize=%ux%u "
+                     "(L791-794: resourceSize is the valid region - the resources, handles and states are "
+                     "untouched). x%llu.", depth_w, depth_h, mvec_w, mvec_h, guide_w, guide_h, crop_n);
+            diag::info(l);
+        }
     }
     if (fresh) { g_ho_seen_depth = g_ho_depth_seq; g_ho_seen_mvec = g_ho_mvec_seq; }
     else ++g_ho_carried;   // this present rides on the previous frame's guides
@@ -2308,10 +1880,8 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
         rd.resourceSize = { w, h };
         rd.pResource = res;
         rd.incomingState = st;
-        const long long pq0 = g_ph_sample ? phase_now() : 0;
         const xefg_swapchain_result_t r = efg_tag_res(
             g_ctx, (val == XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT) ? nullptr : cl, id, &rd);
-        if (g_ph_sample) ph_add(g_ph_res, phase_now() - pq0);
         if (!efg_ok(r, "TagFrameResource"))
         {
             ok = false;
@@ -2479,11 +2049,6 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
         const bool      use_up = false;   // [GUIDE 2026-12-01] the upstream-period switch is deleted: always the tag interval
         const long long pub_ns = use_up ? up_ns : (long long)((double)fd.frame_ms * 1000000.0);
         if (f_tim) cd.frameRenderTime = use_up ? (float)((double)up_ns / 1000000.0) : fd.frame_ms;
-        // [SRCPERIOD 2026-11-30] publish the same interval to whichever pacer is armed. One measurement, two
-        // consumers: the provider's constant block AND its own scheduler. Publishing here means the pacer sees
-        // the interval of the frame actually being tagged, not a median of the last fifteen.
-        if (pub_ns > 0)
-            g_src_period_ns.store(pub_ns, std::memory_order_relaxed);
         // [GUIDE 2026-12-01] The library-log scene-change consume that stood here is deleted together with the
         // parser that fed it (it never produced a single notice on this rig). `reset_history` now comes only from
         // the caller (gpu1_context: the provider's own reset flag) - the guide's own arrangement (L890-891).
@@ -2575,7 +2140,6 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
                      g_gap_resets.load(std::memory_order_relaxed),
                      (double)legacy_sx, (double)legacy_sy);
             diag::info(lf);
-            ph_line(frame);
             if (f_proj || f_view)
             {
                 // A matrix that is fed without a digest of its numbers cannot be argued about later, so
@@ -2612,9 +2176,7 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
                      fd.mv_low_res ? 1 : 0, fd.depth_inverted ? 1 : 0);
             diag::info(lc);
         }
-        const long long pc0 = g_ph_sample ? phase_now() : 0;
         const xefg_swapchain_result_t r = efg_tag_const(g_ctx, id, &cd);
-        if (g_ph_sample) ph_add(g_ph_const, phase_now() - pc0);
         if (!efg_ok(r, "TagFrameConstants"))
         {
             ok = false;
@@ -2631,7 +2193,7 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
     // globals). Depth is tagged at its real extent, and what the arm relies on instead is the guide's own
     // requirement that depth and motion vectors carry the same resourceSize (L798, L853).
     g_xfg_last_depth_state.store((unsigned)depth_state, std::memory_order_relaxed);
-    tag(XEFG_SWAPCHAIN_RES_DEPTH,     depth, depth_state, depth_w, depth_h,
+    tag(XEFG_SWAPCHAIN_RES_DEPTH,     depth, depth_state, guide_w, guide_h,
         XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT);
     // [SRCUP2 2026-11-30] UNTIL_NEXT_PRESENT FOR DEPTH AND VECTORS, ONLY_NOW FOR HUD-LESS, AND THE SPLIT IS THE POINT.
     //
@@ -2648,7 +2210,7 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
     // THE GUARD: note_guide_texture() counts how many frames pass before the same texture is handed over again.
     // A distance of 1 is the boundary the promise names; 0 would be a violation, and the guard says so by name.
     g_xfg_last_mvec_state.store((unsigned)mvec_state, std::memory_order_relaxed);
-    tag(XEFG_SWAPCHAIN_RES_MOTION_VECTOR, mvec,  mvec_state,  mvec_w,  mvec_h,
+    tag(XEFG_SWAPCHAIN_RES_MOTION_VECTOR, mvec,  mvec_state,  guide_w, guide_h,
         XEFG_SWAPCHAIN_RV_UNTIL_NEXT_PRESENT);
     // [GUIDE 2026-12-01] THE HUD-LESS TAG IS DELETED. The guide offers a HUD-less colour as an optional input
     // (S:105) but only together with UI composition ENABLED (S:490-512); this build never calls
@@ -2696,9 +2258,7 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
         // the tag returned; doing it here keeps the two inseparable.
         if (efg_set_pid != nullptr)
         {
-            const long long pp0 = g_ph_sample ? phase_now() : 0;
             const xefg_swapchain_result_t pr = efg_set_pid(g_ctx, id);
-            if (g_ph_sample) ph_add(g_ph_pid, phase_now() - pp0);
             if (!efg_ok(pr, "SetPresentId"))
             {
                 ok = false;

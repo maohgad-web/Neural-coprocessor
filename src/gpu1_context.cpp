@@ -72,7 +72,6 @@
 #include "alt_ffx_hook.hpp"
 #include "sl_camera.hpp"   // R379: stamps each seal with the game's newest camera block. Off unless FGCamera=1
 #include "depth_src.hpp"   // R376: the game's own depth as a lane source. Off unless DepthSource=1|2|3
-#include "present_wait.hpp"   // R375: waitable present chain, frame latency 1 (Zhizhen's LP1). Off unless PresentLatency1=1
 #include "fg_map.hpp"     // D2.0 NR step one: read-only frame-gen vector map. Off unless NRFrameFilter=1 (one load per site)
 
 // R111. DXGI_STATUS_OCCLUDED comes from dxgi.h by way of <dxgi1_4.h> above.
@@ -762,6 +761,7 @@ static std::atomic<bool> g_dcomp_rooted{false};
 static std::atomic<int>  g_dcomp_undecided{0};      // 1 while the R273 detection has no definitive input
 static std::atomic<int>  g_dcomp_force_decide{0};   // 1 = the bridge thread waited long enough; decide now
 static HWND              g_dcomp_decided_hwnd = nullptr;
+
 void set_game_hwnd(void *hwnd)
 {
     if (hwnd == nullptr) return;
@@ -1229,7 +1229,7 @@ bool create_present_chain(HWND hwnd)
         scd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
         scd.Scaling = DXGI_SCALING_STRETCH;
         scd.AlphaMode = DXGI_ALPHA_MODE_UNSPECIFIED;
-        scd.Flags = mgpu::pwait::chain_flags();   // R375: PresentLatency1 absent = 0, the value this line always had
+        scd.Flags = 0;   // [P1b 2026-12-02] PresentLatency1 is DELETED; this line always had 0 with the key absent.
 
         // Gotcha 1: the first parameter is the COMMAND QUEUE, not the
         // device. It is named pDevice and typed IUnknown *, so passing
@@ -1568,7 +1568,6 @@ bool create_present_chain(HWND hwnd)
     // ("ChainColorSpace" in mgpu.ini); absent -> no DXGI call at all, the chain keeps its default.
     // It tells the COMPOSITOR how to read the bridge's frame; the neural pass itself is unchanged.
     mgpu::chain::apply_colour_space(sc3);
-    mgpu::pwait::after_create(sc3);   // R375: latency 1 + the waitable object; nothing unless the chain was made waitable
 
     // 3. RTV heap: one descriptor per backbuffer - the frame picks the
     // current backbuffer by index.
@@ -1716,6 +1715,9 @@ bool create_present_chain(HWND hwnd)
 // path must not take the stream lock - the lock order in this file is one of
 // the two things that can reach the game.
 static std::atomic<unsigned> g_present_vsync{1u};
+// [PIPE 2b/c] the Pipe mode, visible from present_frame (which has no stream_state in scope). Written
+// once at arm where the key is parsed; 0 = off, 1 = boxes only, 2 = boxes + deferred wait + snapshot.
+static std::atomic<unsigned> g_pipe_mode{0u};
 
 // R142. The GAME runtime's depth-tap state, pushed in from dllmain. See the
 // header. Relaxed on both ends: it is read once per present to pick an idle
@@ -1797,6 +1799,11 @@ static std::atomic<int> g_pr_on{0};   // R299: the sampler runs only when the NR
 // R341: the pacing thread's source override and fence read-back (thread-local: the bridge thread's
 // own presents never see them set).
 static thread_local ID3D12Resource *t_fg_src = nullptr;
+// [PIPE 2a] True when the source the presenter got back is one of the Pipe boxes rather than
+// `nr_final`. Only the one-shot [P5.0] label uses it: that line used to read "Present=in" off a
+// COPY_DEST resting state, and a box rests there for its own reasons - two different meanings on
+// one number is exactly the label-lying defect this project keeps filing.
+static thread_local bool t_present_src_box = false;
 static thread_local D3D12_RESOURCE_STATES t_fg_rest = D3D12_RESOURCE_STATE_COMMON;
 static thread_local unsigned long long t_present_fv = 0ull;
 void present_override(ID3D12Resource *src, D3D12_RESOURCE_STATES rest) { t_fg_src = src; t_fg_rest = rest; }
@@ -1891,6 +1898,68 @@ struct xfg_guides_t
     std::atomic<bool> cam_stale{false}, cam_absent{true};   // absent until a fill proves otherwise: the first frame has no camera and must not claim "mask"
 };
 xfg_guides_t g_xfg_guides;
+// ---- [PIPE 2c 2026-12-02] A PLAIN-VALUE COPY OF THE GUIDES FOR ONE FRAME ----
+//
+// WHY. Pipe=2 defers the present by one frame, so the tag for frame f-1 is made one iteration
+// after f-1's guides were published - and by then the live g_xfg_guides belong to f. The tag
+// therefore has to read the guides of the frame it is tagging, which means a copy taken at the
+// moment those guides were still the live ones: right after the deferred wait completes, before
+// the next frame is consumed.
+//
+// WHAT IS COPIED, AND WHAT IS NOT. Only the fields the tag itself reads off the guides: the two
+// handles, their states and extents, the reset flag, the jitter / mvecScale / matrices and the
+// flags that decide which formula turns a declaration into a provider constant. `frameRenderTime`
+// stays live in present_frame (it is a pacing sanity hint, not a guide, and a one-frame difference
+// there changes nothing the provider acts on). No allocation, no lock: the same relaxed reads the
+// live path already does, taken earlier.
+struct xfg_guides_snap
+{
+    ID3D12Resource *depth = nullptr, *mvec = nullptr;
+    unsigned depth_state = 0u, mvec_state = 0u;
+    unsigned dw = 0u, dh = 0u, mw = 0u, mh = 0u, reset = 0u;
+    float jit[2] = { 0.0f, 0.0f }, mvs[2] = { 0.0f, 0.0f };
+    bool jit_ok = false, mvs_ok = false;
+    unsigned mv_low_res = 0u;
+    bool have_table = false, mv_jittered = false, depth_inverted = false, is_hdr = false;
+    float view[16] = {}, proj[16] = {};
+    bool proj_stated = false, jit_from_matrix = false, view_ok = false, proj_ok = false;
+    bool cam_stale = false, cam_absent = true;
+    unsigned long long f = 0ull;
+    bool valid = false;
+};
+static xfg_guides_snap g_pipe_snap;
+
+static void xfg_guides_capture(unsigned long long f)
+{
+    xfg_guides_snap &n = g_pipe_snap;
+    n.depth = g_xfg_guides.depth.load(std::memory_order_relaxed);
+    n.mvec  = g_xfg_guides.mvec.load(std::memory_order_relaxed);
+    n.depth_state = g_xfg_guides.depth_state.load(std::memory_order_relaxed);
+    n.mvec_state  = g_xfg_guides.mvec_state.load(std::memory_order_relaxed);
+    n.dw = g_xfg_guides.dw.load(std::memory_order_relaxed);
+    n.dh = g_xfg_guides.dh.load(std::memory_order_relaxed);
+    n.mw = g_xfg_guides.mw.load(std::memory_order_relaxed);
+    n.mh = g_xfg_guides.mh.load(std::memory_order_relaxed);
+    n.reset = g_xfg_guides.reset.load(std::memory_order_relaxed);
+    n.jit_ok = g_xfg_guides.jit_ok.load(std::memory_order_relaxed);
+    n.mvs_ok = g_xfg_guides.mvs_ok.load(std::memory_order_relaxed);
+    n.jit[0] = g_xfg_guides.jit[0]; n.jit[1] = g_xfg_guides.jit[1];
+    n.mvs[0] = g_xfg_guides.mvs[0]; n.mvs[1] = g_xfg_guides.mvs[1];
+    n.mv_low_res = g_xfg_guides.mv_low_res.load(std::memory_order_relaxed);
+    n.have_table = g_xfg_guides.have_table.load(std::memory_order_relaxed);
+    n.mv_jittered = g_xfg_guides.mv_jittered.load(std::memory_order_relaxed);
+    n.depth_inverted = g_xfg_guides.depth_inverted.load(std::memory_order_relaxed);
+    n.is_hdr = g_xfg_guides.is_hdr.load(std::memory_order_relaxed);
+    for (unsigned q = 0; q < 16u; ++q) { n.view[q] = g_xfg_guides.view[q]; n.proj[q] = g_xfg_guides.proj[q]; }
+    n.proj_stated = g_xfg_guides.proj_stated.load(std::memory_order_relaxed);
+    n.jit_from_matrix = g_xfg_guides.jit_from_matrix.load(std::memory_order_relaxed);
+    n.view_ok = g_xfg_guides.view_ok.load(std::memory_order_relaxed);
+    n.proj_ok = g_xfg_guides.proj_ok.load(std::memory_order_relaxed);
+    n.cam_stale = g_xfg_guides.cam_stale.load(std::memory_order_relaxed);
+    n.cam_absent = g_xfg_guides.cam_absent.load(std::memory_order_relaxed);
+    n.f = f;
+    n.valid = true;
+}
 // [FEED] self-certifying counters: how many looks, how many found a published calibrator table,
 // and how many of those actually carried the jitter key. A zero in the last one is the number that
 // says "this is not a test of jitter", and it is printed on its own line.
@@ -1899,10 +1968,18 @@ unsigned long long g_xfg_feed_look = 0ull, g_xfg_feed_src = 0ull, g_xfg_feed_jit
 // depth gate and the R78 vector gate), and each block only has its own handle in
 // scope. Recording at the unpack is what makes the handles non-null regardless of
 // which generator is armed - the FG record site below only runs when DLSS-G is.
-void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long long f)
+void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long long f,
+                    unsigned frame_w = 0u, unsigned frame_h = 0u)
 {
     g_xfg_guides.depth = d; g_xfg_guides.depth_state = ds;
-    if (d != nullptr) { const D3D12_RESOURCE_DESC q = d->GetDesc(); g_xfg_guides.dw = (unsigned)q.Width; g_xfg_guides.dh = q.Height; }
+    if (d != nullptr)
+    {
+        // [P4 2026-12-02] the guide is described by the IMAGE that was copied, not by the lane's
+        // capacity: on a dynamic-resolution frame the two differ, and the tag's crop (and the provider)
+        // must be told the smaller number. Caller passes 0/0 when it has no per-frame size.
+        if (frame_w != 0u && frame_h != 0u) { g_xfg_guides.dw = frame_w; g_xfg_guides.dh = frame_h; }
+        else { const D3D12_RESOURCE_DESC q = d->GetDesc(); g_xfg_guides.dw = (unsigned)q.Width; g_xfg_guides.dh = q.Height; }
+    }
     mgpu::xess_fg::note_guide_depth();   // [S4] the turnstile: this frame's depth is in hand
     // [SRCUP2 2026-11-30] the slot-reuse guard's witness. Depth and vectors come off the SAME ring slot
     // (tex_depth[ii] / tex_mvec_r[ii]), so the distance measured here is the distance for both.
@@ -2083,7 +2160,7 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
                             // pixels, where y points down. So the two agree only after negating y, and this
                             // code used to hand the provider the matrix's raw y - a flipped sign for every frame
                             // in which the camera block was live. It is also the wrong priority: the title's own
-                            // declaration is the thing we transport (婢圭増妲戦崡鍐插礋娴?, the matrix is a fallback for a
+                            // declaration is the thing we transport (濠㈠湱澧楀Σ鎴﹀础閸愭彃绀嬪ù?, the matrix is a fallback for a
                             // title that declares none.
                             if (g_xfg_guides.dw != 0u && g_xfg_guides.dh != 0u &&
                                 fabsf(jx_px) <= 0.5f && fabsf(jy_px) <= 0.5f && (jx != 0.0f || jy != 0.0f))
@@ -2240,7 +2317,7 @@ static std::atomic<long long> g_r440_enter{ 0 }, g_r440_fence0{ 0 }, g_r440_fenc
                               g_r440_tag0{ 0 }, g_r440_tag1{ 0 },
                               g_r440_pres0{ 0 }, g_r440_pres1{ 0 },
                               g_r440_hud0{ 0 }, g_r440_hud1{ 0 }, g_r440_exit{ 0 };
-static std::atomic<unsigned>  g_r440_stat_ok{ 0 }, g_r440_dp{ 0 }, g_r440_skip{ 0 };
+static std::atomic<unsigned>  g_r440_stat_ok{ 0 }, g_r440_dp{ 0 };
 // R440: the loop's own tail, published by worker.cpp through pace_mark_post().
 static std::atomic<long long> g_r440_p1{ 0 }, g_r440_p2{ 0 }, g_r440_p3{ 0 }, g_r440_p4{ 0 };
 static inline long long r440_qpc()
@@ -2253,7 +2330,7 @@ static inline void r440_mark(std::atomic<long long> &a) { a.store(r440_qpc(), st
 
 // [C5 2026-12-01] WHAT THE PROVIDER LAST SAID IT PRESENTED, PUBLISHED FOR THE HOLE LINE.
 //
-// The operator's report was "源帧 26 / 神经 40" during a load spike, and the HUD's own arithmetic (out = src x
+// The operator's report was "婧愬抚 26 / 绁炵粡 40" during a load spike, and the HUD's own arithmetic (out = src x
 // framesPresented, 500 ms window) says that pair implies framesPresented ~= 1.5 for a moment. Nothing in the log
 // could confirm it: present_status() ran once per 600 presents (~23 s), so a one-second dip was averaged away.
 // The HUD already probes it every 30 presents (~0.2 s) - this publishes that same value instead of adding a
@@ -2449,6 +2526,7 @@ void flip_stop()
 }   // namespace
 #endif   // [P1A-OFF] the flip thread: belongs to the failed P1-a arm, see the tombstone above
 
+
 bool present_frame(float r, float g, float b)
 {
     auto &S = st();
@@ -2457,35 +2535,6 @@ bool present_frame(float r, float g, float b)
     // R440: PaceInstr=1 only. Absent: one relaxed load per present and no QPC on this thread.
     const bool r440_on = pace_instr_on();
     if (r440_on) r440_mark(g_r440_enter);
-
-    // ---- [C 2026-11-29] REAL-ONLY: SKIP THE GAME'S OWN INTERPOLATED FRAMES ----
-    //
-    // With the game's native frame generation on, half of what reaches us is the GAME's
-    // interpolated frame: depth is refreshed every frame but the vectors are not (measured
-    // 2026-11-29: [R78] copies 1162 / missing 1241 = 48.4%). Presenting those to XeSS-FG makes
-    // it interpolate a 20 ms pair with the previous REAL frame's vector, which describes a
-    // 40 ms step - the generated frame lands on the next real frame instead of halfway.
-    //
-    // XeFGRealOnly=1 skips the present entirely for such a frame, so the provider's next pair
-    // is real -> real and its vectors match the spacing. That is the first half of the "X2 on
-    // top of the game's X2, evaluate the provider at X4" arm; the second half is XeFGFrames=3
-    // plus XeFGUnlock. Off by default: with the key absent nothing here runs.
-    if (mgpu::xess_fg::handover_live() && mgpu::xess_fg::real_only() && !mgpu::xess_fg::guides_fresh())
-    {
-        static unsigned long long c_skipped = 0ull;
-        if ((++c_skipped % 600ull) == 1ull)
-        {
-            char ro[240];
-            snprintf(ro, sizeof ro, "[MGPU][XFG][HO] real-only: %llu present(s) skipped - no fresh depth+vector "
-                     "since the last one (the game's own interpolated frame). The provider's next pair stays "
-                     "real -> real.", c_skipped);
-            mgpu::diag::info(ro);
-        }
-        // R440: nothing was presented. The next present's interval has to span from the last
-        // REAL present, so the loop is told this iteration was not a present.
-        g_r440_skip.store(1u, std::memory_order_relaxed);
-        return true;   // nothing was presented, and nothing failed
-    }
 
     // [XELL 2026-11-30] the frame is real, so it gets the six required latency markers. Placed AFTER the
     // real-only gate on purpose: a skipped frame is never presented, and a marker for a frame nobody shows
@@ -3001,7 +3050,7 @@ bool present_frame(float r, float g, float b)
                            "RIGHT half is what DLSS-NR produced, and BOTH ARE THE SAME FRAME. "
                            "Same instant, same camera, same lighting, one white seam between "
                            "them. Any difference across that seam is the model and nothing else"
-                     : (nrest == D3D12_RESOURCE_STATE_COPY_DEST)
+                     : (!t_present_src_box && nrest == D3D12_RESOURCE_STATE_COPY_DEST)
                          ? "NEURAL INPUT (mgpu.ini Present=in) - the transited game frame as it "
                            "was handed to DLSS-NR, BEFORE the neural stage. NR still runs and is "
                            "still timed; only what is on screen changed. If THIS looks wrong, the "
@@ -3203,9 +3252,40 @@ bool present_frame(float r, float g, float b)
         // The guide puts resetHistory in the application's hands for cuts and teleports (L890-891) and gives the
         // library its own sensor with a documented threshold (S:434-446); we call that instead of inferring.
         // What still reaches tag_frame is the provider's own reset flag, which is the observable we actually have.
+        // ---- [PIPE 2c 2026-12-02] WHOSE GUIDES THIS TAG CARRIES ----
+        // Pipe=2 presents the frame from the previous poll, so the tag must carry THAT frame's
+        // guides, taken from the snapshot at the moment they were still live. Pipe=0/1 keep the
+        // live reads bit for bit.
+        const bool pipe_snap = (g_pipe_mode.load(std::memory_order_relaxed) == 2u && g_pipe_snap.valid);
+        const xfg_guides_snap &gs = g_pipe_snap;
+        const unsigned long long tag_f = pipe_snap ? gs.f : s3_f;
+        ID3D12Resource *g_depth = pipe_snap ? gs.depth : g_xfg_guides.depth.load(std::memory_order_relaxed);
+        ID3D12Resource *g_mvec  = pipe_snap ? gs.mvec  : g_xfg_guides.mvec.load(std::memory_order_relaxed);
+        const unsigned g_dstate = pipe_snap ? gs.depth_state : g_xfg_guides.depth_state.load(std::memory_order_relaxed);
+        const unsigned g_mstate = pipe_snap ? gs.mvec_state  : g_xfg_guides.mvec_state.load(std::memory_order_relaxed);
+        const unsigned g_dw = pipe_snap ? gs.dw : g_xfg_guides.dw.load(std::memory_order_relaxed);
+        const unsigned g_dh = pipe_snap ? gs.dh : g_xfg_guides.dh.load(std::memory_order_relaxed);
+        const unsigned g_mw = pipe_snap ? gs.mw : g_xfg_guides.mw.load(std::memory_order_relaxed);
+        const unsigned g_mh = pipe_snap ? gs.mh : g_xfg_guides.mh.load(std::memory_order_relaxed);
+        const unsigned g_reset = pipe_snap ? gs.reset : g_xfg_guides.reset.load(std::memory_order_relaxed);
         mgpu::xess_fg::feed fd{};
         fd.mask = mgpu::xess_fg::feed_mask();
         fd.frame_ms = (float)s3_ms;
+        if (pipe_snap)
+        {
+            if (gs.jit_ok) { fd.jitter = gs.jit; fd.jit_from_matrix = gs.jit_from_matrix; }
+            if (gs.mvs_ok) fd.mvscale = gs.mvs;
+            fd.have_table = gs.have_table;
+            fd.mv_low_res = gs.mv_low_res != 0u;
+            fd.mv_jittered = gs.mv_jittered;
+            fd.depth_inverted = gs.depth_inverted;
+            fd.is_hdr = gs.is_hdr;
+            if (gs.proj_ok) { fd.proj = gs.proj; fd.proj_stated = gs.proj_stated; }
+            fd.cam_stale = gs.cam_stale; fd.cam_absent = gs.cam_absent;
+            if (gs.view_ok) fd.view = gs.view;
+        }
+        else
+        {
         if (g_xfg_guides.jit_ok) { fd.jitter = g_xfg_guides.jit; fd.jit_from_matrix = g_xfg_guides.jit_from_matrix; }
         if (g_xfg_guides.mvs_ok) fd.mvscale = g_xfg_guides.mvs;
         fd.have_table = g_xfg_guides.have_table;
@@ -3216,6 +3296,7 @@ bool present_frame(float r, float g, float b)
         if (g_xfg_guides.proj_ok) { fd.proj = g_xfg_guides.proj; fd.proj_stated = g_xfg_guides.proj_stated; }
         fd.cam_stale = g_xfg_guides.cam_stale; fd.cam_absent = g_xfg_guides.cam_absent;
         if (g_xfg_guides.view_ok) fd.view = g_xfg_guides.view;
+        }
         if ((s3_f % 600ull) == 1ull && fd.mask != 0u)
         {
             char lf[300];
@@ -3267,17 +3348,16 @@ bool present_frame(float r, float g, float b)
                 mgpu::diag::info(lsy);
             }
         }
-        (void)mgpu::xess_fg::tag_frame(cl, s3_f,
+        (void)mgpu::xess_fg::tag_frame(cl, tag_f,
                                        s3_col, D3D12_RESOURCE_STATE_PRESENT,
                                        s3_cw, s3_ch,
-                                       g_xfg_guides.depth.load(), (D3D12_RESOURCE_STATES)g_xfg_guides.depth_state.load(),
-                                       g_xfg_guides.dw.load(), g_xfg_guides.dh.load(),
-                                       g_xfg_guides.mvec.load(), (D3D12_RESOURCE_STATES)g_xfg_guides.mvec_state.load(),
-                                       g_xfg_guides.mw.load(), g_xfg_guides.mh.load(),
-                                       s3_view, s3_proj, fd, (g_xfg_guides.reset != 0u));
+                                       g_depth, (D3D12_RESOURCE_STATES)g_dstate,
+                                       g_dw, g_dh,
+                                       g_mvec, (D3D12_RESOURCE_STATES)g_mstate,
+                                       g_mw, g_mh,
+                                       s3_view, s3_proj, fd, (g_reset != 0u));
     }
     if (r440_on) r440_mark(g_r440_tag1);   // R440: end of the tag block
-    if (mgpu::pwait::on()) mgpu::pwait::before_present();
     const UINT pi_interval = (g_present_vsync.load(std::memory_order_relaxed) != 0u) ? 1u : 0u;
     const double r313_p0 = mgpu::strace::now_ms();   // R313: 0.0 when off
     if (r440_on) r440_mark(g_r440_pres0);   // R440: the ONE call whose duration is the provider's work
@@ -3591,7 +3671,6 @@ void shutdown()
         sc->Release();
         mgpu::xess_fg::handover_disarm();   // XeSS-FG: Intel's own reference to the chain goes after ours,
                                             // and the context destroy after that (-19 POINTER_STILL_IN_USE otherwise)
-        mgpu::pwait::release();   // R375: the chain is gone; closes the waitable object if there was one (PresentLatency1 absent: two stores)
         queue->Release();
         mgpu::diag::info("[MGPU][T5] present chain released (GPU drained, reverse creation order)");
     }
@@ -9365,7 +9444,16 @@ void capture_on_finish_effects(void *runtime_v, void *cmd_list_v, void *cmd_queu
                 if (SUCCEEDED(h))
                 {
                     c.nf->SetEventOnCompletion(99, c.nev);
-                    if (WaitForSingleObject(c.nev, 20000) != WAIT_OBJECT_0) h = E_FAIL;
+                    // [P1c 2026-12-02] BOUNDED TO 2 s, NOT 20 s, AND THAT IS A CORRECTION OF A REAL HAZARD.
+                    //
+                    // This runs in capture_on_finish_effects, i.e. on the GAME'S RENDER THREAD, and the
+                    // function has held c.cs since its first line - so a 20 s stall here is 20 s of frozen
+                    // game plus 20 s during which capture_poll cannot take the same lock. The wait is for a
+                    // few-megabyte sentinel copy on GPU 1, which returns in milliseconds when the card is
+                    // healthy; 2 s is still ~50 source frames of margin. Only reachable with CaptureRequest=1
+                    // (one-shot diagnostic, absent from the shipped ini), and a timeout is already reported:
+                    // h = E_FAIL makes the line below say the shot is inconclusive.
+                    if (WaitForSingleObject(c.nev, 2000) != WAIT_OBJECT_0) h = E_FAIL;
                 }
             }
             if (poison != nullptr) poison->Release();
@@ -10696,6 +10784,15 @@ namespace
         unsigned long long rw_over_at = 0;  // overrun count at window start
         unsigned long long rw_idle_at = 0, rw_polls_at = 0;
         unsigned long long rw_skipped = 0;  // frames skipped BY the window
+        // [PACE 2026-12-02] Frames stepped over WITHOUT a seal round trip. One frame behind is not
+        // worth a full GPU round trip: the frame is skipped either way (only the newest is ever
+        // evaluated and shown), and the round trip queues behind the provider's frame generation on
+        // this same queue. Measured at X5 (17:47 run): poll 19-30 ms on the iterations that overran
+        // the 33 ms source period, 8 of 89 [R440] holes with 2 source frames consumed - i.e. the
+        // pair of round trips (one bulk + one drain) is what pushed the iteration past the period.
+        // A skipped frame costs nothing here, exactly as the RING WINDOW's own skip does (see the
+        // note where last_seen is advanced there).
+        unsigned long long seal_step = 0;
         unsigned rw_hist[7] = {};           // how long each depth was held
         unsigned long long produced = 0;   // frames recorded into the game's list
 
@@ -11236,6 +11333,39 @@ namespace
         ID3D12Resource *tex_in_show = nullptr;
         ID3D12Resource *tex_out = nullptr, *tex_pong = nullptr,
                        *nr_final = nullptr, *nr_read = nullptr;
+        // ---- [PIPE 2a 2026-12-02] THE PRESENTED PICTURE GETS ITS OWN TWO TEXTURES ----
+        //
+        // WHY. `nr_final` is a single borrowed pointer: with Passes=1 it is always tex_out, so the
+        // NEXT frame's evaluate overwrites the picture the current frame is about to present. That is
+        // harmless while evaluate and present happen in that order inside one iteration, and it is
+        // the one thing that makes a one-frame pipeline impossible: a present deferred by one frame
+        // would show the newer frame's pixels (or a texture mid-write).
+        //
+        // WHAT THIS IS. Pipe=1 copies the finished output into tex_box[f & 1] at the end of the
+        // evaluate list - a GPU1-local, same-format, same-extent CopyResource that rides in the
+        // list that is already there (fin is in COPY_SOURCE at that moment, so no extra barrier).
+        // Two boxes, alternating by frame parity, so the box a frame wrote survives the next
+        // frame's evaluate. `box_f[par]` is what proves the box belongs to the frame being
+        // presented; a stale box is never presented.
+        //
+        // STEP 2a ONLY: the present still reads the box written by THIS frame, so the picture and
+        // the pacing are unchanged by construction. 2b (deferred wait) and 2c (tag snapshot) are
+        // what will actually use the second box. Cost when on: one 4K CopyResource per frame
+        // (~0.3-0.5 ms of copy-engine time, no PCIe, no quality change); cost when off: two null
+        // pointers and one relaxed load.
+        ID3D12Resource *tex_box[2] = {};
+        unsigned long long box_f[2] = {};   // frame held by each box; 0 = none
+        unsigned pipe_on = 0u;              // Pipe=1: build and fill the boxes
+        // ---- [PIPE 2b 2026-12-02] THE DEFERRED WAIT ----
+        // Pipe=2 only. The newest frame's evaluate is submitted and NOT waited for; the wait (and
+        // the seal check that needs its result) happens at the top of the next poll, after which the
+        // frame is tagged from the snapshot above and presented from its box. That is what lets the
+        // provider's Present overlap the neural work instead of queueing behind it.
+        bool pipe_pending = false;
+        unsigned long long pipe_pend_f = 0ull, pipe_pend_val = 0ull;
+        unsigned pipe_pend_slot = 0u, pipe_pend_ii = 0u;
+        bool pipe_pend_run_nr = false, pipe_pend_use_cq = false;
+        unsigned long long seal_peek_n = 0ull;   // [PIPE 2b DIAG] how many collections have been peeked
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT nr_fp{};   // the 64x4 liveness sample
         unsigned char nr_prev[1024] = {};
         bool nr_have_prev = false;
@@ -11777,6 +11907,12 @@ namespace
         // verifier cross-checks the two, so a disagreement is counted rather
         // than silently resolved in favour of whichever was read first.
         unsigned char depth_slot_valid[RING] = {};
+        // [P4 2026-12-02] THE IMAGE SIZE THAT WAS ACTUALLY COPIED, per slot. The lane is sized once at
+        // arm; a dynamic-resolution title changes its depth image at runtime (PBZ measured 2228x1256 at
+        // arm, 2228x1253 later). A SMALLER source is accepted (unconditional since P5), and these two
+        // numbers describe the frame - the seal and the tag use them instead of the lane's capacity.
+        unsigned depth_slot_w[RING] = {};
+        unsigned depth_slot_h[RING] = {};
         // R376: set by stream_depth_from_game when a copy of the game's own depth landed in the slot (DepthSource
         // only; never set with the key absent). Read at the seal, cleared for the next frame beside mvec_slot_valid.
         std::atomic<unsigned char> depth_eval_valid[RING] = {};
@@ -11975,6 +12111,7 @@ namespace
         return s;
     }
 
+
     // P5.0. Forward-declared above present_frame. Copies out the pointer and
     // geometry under the stream's lock and returns immediately - the caller
     // does GPU work with it, and holding a lock the GAME'S render thread takes
@@ -11997,6 +12134,7 @@ namespace
                                           D3D12_RESOURCE_STATES &rest)
     {
         stream_state &s = str();
+        t_present_src_box = false;
         // R387 (FGPresentFree=1 only; absent: one thread-local test and one relaxed load on a paced present, nothing
         // on any other): the paced frame without the stream lock, from the geometry read under it earlier in this arm.
         if (t_fg_src != nullptr && g_r387_on.load(std::memory_order_relaxed) && g_r387_have.load(std::memory_order_acquire))
@@ -12049,6 +12187,39 @@ namespace
         // P6.0: the LAST pass's output, not tex_out unconditionally. With
         // Passes=1 nr_final is tex_out and this is the P5 behaviour exactly.
         if (s.nr_final == nullptr) return nullptr;
+        // ---- [PIPE 2b FIX 2026-12-02 19:17] NO SNAPSHOT MEANS NOTHING TO PRESENT ----
+        //
+        // The first Pipe=2 run hung the device 2 s after the handover and printed no collect line
+        // at all, because it never got that far: the FIRST present after arm has no snapshot yet,
+        // fell through to `nr_final`, and presented a texture whose evaluate list was still in
+        // flight - with the barrier below naming UAV as its before-state, a state the GPU had not
+        // reached. That is a state lie and it is enough to lose the device.
+        //
+        // Returning null is the correct answer: nothing has completed, so nothing is shown this
+        // iteration (present_frame's existing no-neural-source path draws the idle screen). From
+        // the second present on, a snapshot exists and the box is presented as designed.
+        if (s.pipe_on == 2u && !g_pipe_snap.valid) return nullptr;
+        // [PIPE 2a] The presented pixels come from the box the frame being shown owns. Same
+        // content as nr_final on this frame (the copy is a bit-exact CopyResource), so 2a changes
+        // nothing visible - what it changes is that the picture survives the next evaluate, which
+        // is what 2b needs. The box rests in COPY_DEST; the presenter transitions it out and back.
+        if (s.pipe_on != 0u)
+        {
+            // [PIPE 2b] Pipe=2 presents the frame the snapshot names (one iteration behind
+            // `consumed`, whose evaluate has not been waited for yet); Pipe=1 presents the frame
+            // just consumed. The box identity check makes a non-matching box unpresentable.
+            const unsigned long long want_f = (s.pipe_on == 2u && g_pipe_snap.valid) ? g_pipe_snap.f : s.consumed;
+            if (want_f != 0ull)
+            {
+                const unsigned par = (unsigned)(want_f & 1ull);
+                if (s.tex_box[par] != nullptr && s.box_f[par] == want_f)
+                {
+                    rest = D3D12_RESOURCE_STATE_COPY_DEST;
+                    t_present_src_box = true;
+                    return s.tex_box[par];
+                }
+            }
+        }
         rest = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         return s.nr_final;
     }
@@ -13309,6 +13480,10 @@ namespace {
         s.mvec_dirty = true;
         s.mvec_in_read = false;
         if (s.tex_pong != nullptr) { s.tex_pong->Release(); s.tex_pong = nullptr; }
+        // [PIPE 2a] the present boxes are ours alone; nothing borrows them.
+        for (int bi = 1; bi >= 0; --bi)
+            if (s.tex_box[bi] != nullptr) { s.tex_box[bi]->Release(); s.tex_box[bi] = nullptr; }
+        s.box_f[0] = 0ull; s.box_f[1] = 0ull;
         if (s.tex_out != nullptr) { s.tex_out->Release(); s.tex_out = nullptr; }
         s.tex_in_show = nullptr;   // borrowed; released with the pair below
         for (int ti = 1; ti >= 0; --ti)
@@ -16424,6 +16599,34 @@ namespace
             h = make_tex(ndev, s.width, s.height, nrfmt,
                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                          D3D12_RESOURCE_STATE_UNORDERED_ACCESS, &s.tex_pong);
+        // [PIPE 2a] the two present boxes. COPY_DEST is both their creation state and their resting
+        // state: the evaluate list copies INTO them, the presenter copies OUT of them and puts them
+        // back. No UAV flag is needed - they are never a model output. Created only when Pipe=1, so
+        // every other run allocates exactly what it always did.
+        if (SUCCEEDED(h) && s.pipe_on != 0u)
+        {
+            h = make_tex(ndev, s.width, s.height, nrfmt, D3D12_RESOURCE_FLAG_NONE,
+                         D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_box[0]);
+            if (SUCCEEDED(h))
+                h = make_tex(ndev, s.width, s.height, nrfmt, D3D12_RESOURCE_FLAG_NONE,
+                             D3D12_RESOURCE_STATE_COPY_DEST, &s.tex_box[1]);
+            if (SUCCEEDED(h))
+            {
+                const unsigned long long bpp = (nrfmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 8ull : 4ull;
+                char pl[260];
+                snprintf(pl, sizeof pl, "[MGPU][PIPE] 2a boxes built: 2 x %ux%u (%llu MB each, COPY_DEST rest). "
+                         "The present path now reads the box written by the frame being shown; pacing unchanged.",
+                         s.width, s.height,
+                         ((unsigned long long)s.width * s.height * bpp) / (1024ull * 1024ull));
+                mgpu::diag::info(pl);
+            }
+            else
+            {
+                s.pipe_on = 0u;   // a half-built pair is worse than none: fall back to nr_final
+                mgpu::diag::warn("[MGPU][PIPE] 2a boxes could NOT be built - Pipe falls back to 0 for this arm "
+                                 "(nr_final is presented as before).");
+            }
+        }
         if (SUCCEEDED(h)) h = make_buf(ndev, 1024, D3D12_HEAP_TYPE_READBACK, &s.nr_read);
         // R338 (StrobeCalib=1 only): the two 64x64 boxes, output and input, one readback. A failure turns the
         // calibrator off and never fails the arm.
@@ -17160,7 +17363,7 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
                  "ResizeBuffers (%s). Resizing now would release backbuffers the GPU may still be reading, "
                  "which is the P1.0 teardown crash in a different costume. Nothing has been touched yet: the "
                  "chain keeps its size and the stream carries on, frame generation unaffected. This is a fence "
-                 "wait, not a provider call - neither XeFGPeriod nor the tag validity nor XeFGSched is involved.",
+                 "wait, not a provider call - no provider-side switch is involved.",
                  idle_why);
         mgpu::diag::error(l);
         return false;
@@ -17220,7 +17423,7 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     const double r313_rb0 = mgpu::strace::now_ms();
     UINT rcount = 2u;   // BB1: the count the chain was made with
     { std::lock_guard<std::mutex> lk(S.cs); rcount = S.present_buffers; }
-    const HRESULT rb = sc->ResizeBuffers(rcount, buf_w, buf_h, want_fmt, mgpu::pwait::resize_flags());   // R375: 0 unless the chain was made waitable (the flags must repeat)
+    const HRESULT rb = sc->ResizeBuffers(rcount, buf_w, buf_h, want_fmt, 0u);   // R375: 0 unless the chain was made waitable (the flags must repeat)
     // ---- XeSS-FG: the handover, HERE and nowhere else ----
     //
     // ORDER IS THE WHOLE DESIGN. The chain is resized FIRST (the proxy wraps a
@@ -17272,10 +17475,6 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
                          (unsigned)pd1.SwapEffect, (unsigned)pd1.Format, (unsigned)pd1.Flags);
                 mgpu::diag::info(b441);
             }
-            if (mgpu::pwait::on())
-                mgpu::diag::warn("[MGPU][XFG][HO] PresentLatency1 is INAPPLICABLE once XeFG owns the "
-                                "chain: the proxy presents, so the waitable chain we would have made is "
-                                "gone. Set PresentLatency1=0 for this arm.");
         }
         else if (mgpu::xess_fg::handover_lost())
         {
@@ -17286,7 +17485,6 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
             return false;
         }
     }
-    if (SUCCEEDED(rb) && mgpu::pwait::on() && !mgpu::xess_fg::handover_live()) mgpu::pwait::after_resize(sc);
     // One line so the next log answers "why did the handover not happen" from the
     // log alone: the gate is armed at stream arm and this resize is one-shot per
     // stream, so an order error between the two would other-ise show up only as a
@@ -18320,7 +18518,6 @@ namespace pace440
         unsigned long long n = 0;         // presents in this window
         unsigned long long idle = 0;      // iterations whose gate said "nothing new" (whole window)
         double idle_ms = 0.0;             // and the time they spent in poll+gate
-        unsigned long long skipped = 0;   // present_frame's real-only exits: no frame was shown
         unsigned long long n_dt = 0, h_hole = 0, h_hole2 = 0, skipped_src = 0;
         double dt_sum = 0.0, dt_sq = 0.0, dt_max = 0.0, dt_prev = 0.0;
         unsigned long long hist[80] = {};                       // 0.5 ms bins, 0-40 ms
@@ -18364,7 +18561,7 @@ namespace pace440
         char l[1600];
         snprintf(l, sizeof l,
                  "[MGPU][R440] PRESENT WINDOW n=%llu presents (+%llu idle iteration(s), %.1f ms in them, "
-                 "%llu real-only skip(s), %llu present(s) that took >1 source frame) | "
+                 "%llu present(s) that took >1 source frame) | "
                  "present interval ms: mean=%.2f sd=%.2f p50=%.2f p90=%.2f p99=%.2f max=%.2f | "
                  ">=HoleMs: %llu, >=2xHoleMs: %llu | "
                  "phase mean/max ms: post=%.2f/%.2f poll=%.2f/%.2f gate=%.2f/%.2f present=%.2f/%.2f | "
@@ -18374,7 +18571,7 @@ namespace pace440
                  "frames displayed since the previous reading: 0=%llu 1=%llu 2=%llu 3=%llu 4=%llu 5+=%llu. "
                  "READ IT AS: the phase that grew owes the time; `top` carries the idle iterations. "
                  "All brackets small = the provider produced the gap and no line here can own it. READ-ONLY.",
-                 w.n, w.idle, w.idle_ms, w.skipped, w.skipped_src,
+                 w.n, w.idle, w.idle_ms, w.skipped_src,
                  mean, sd, hist_q(0.50), hist_q(0.90), hist_q(0.99), w.dt_max,
                  w.h_hole, w.h_hole2,
                  w.post.sum / (double)w.n, w.post.mx,
@@ -18453,16 +18650,7 @@ void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long 
     using namespace pace440;
     if (!g_on.load(std::memory_order_relaxed)) return;
 
-    // present_frame sets this when it took the real-only exit - the call succeeded but no frame went
-    // to the chain. It is NOT a present: the interval spans from the last real present.
-    if (g_r440_skip.load(std::memory_order_relaxed))
-    {
-        g_r440_skip.store(0u, std::memory_order_relaxed);
-        ++w.skipped;
-        ++w.skipped_src;
-        zero_marks();
-        return;
-    }
+    // [P1b 2026-12-02] THE REAL-ONLY EXIT IS GONE, so the counter that used to be fed by it is gone too.
 
     if (!presented)
     {
@@ -18536,6 +18724,8 @@ void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long 
                      "capture=%.2f hit=%.2f title=%.2f top=%.2f ms | inside present: fence=%.2f tag=%.2f "
                      "Present=%.2f hud=%.2f ms | display since the previous reading: frames=%u%s | "
                      "PROVIDER SAYS: framesPresented=%u, report age=%llu presents%s. "
+                     "stepped-over seal(s) so far: %llu (a frame skipped WITHOUT a GPU round trip - "
+                     "[PACE 2026-12-02]; it costs neither a poll nor a fence, and it is not a drop). "
                      "READ IT AS: one source frame consumed and a long interval = the GAME was slow; "
                      "2+ consumed = WE skipped one, and the phase that grew says why. All brackets "
                      "small = the provider produced the gap. A hole whose framesPresented is below 4 is "
@@ -18551,7 +18741,8 @@ void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long 
                      g_s3_fp_last.load(std::memory_order_relaxed),
                      g_s3_fp_age.load(std::memory_order_relaxed),
                      g_s3_fp_ena.load(std::memory_order_relaxed) ? "" :
-                         " - PROBE OFF (XeFGStatusProbe=0): the value is stale, not a measurement");
+                         " - PROBE OFF (XeFGStatusProbe=0): the value is stale, not a measurement",
+                     (unsigned long long)str().seal_step);
             mgpu::diag::warn(l);
         }
     }
@@ -21661,6 +21852,28 @@ void stream_request()
                 "failure shape. This run is a full-frame run.");
         }
         s.subrect_pct = (sp < 0) ? 100u : (unsigned)sp;
+        // [PIPE 2a 2026-12-02] Pipe= 0|1, default 0. Step 2a of the present pipeline: the neural
+        // output is kept in two alternating boxes so the presented picture belongs to the frame
+        // being shown instead of to whatever the next evaluate has already written into
+        // `nr_final`. Step 2a does NOT change ordering, so the cadence must be unchanged - if the
+        // numbers move, that is a finding, not the feature.
+        {
+            const int pp = ini_read_sr_int("Pipe", 0, 0, 2);
+            s.pipe_on = (pp >= 1 && pp <= 2) ? (unsigned)pp : 0u;
+            g_pipe_mode.store(s.pipe_on, std::memory_order_relaxed);
+            if (pp < 0)
+                mgpu::diag::error("[MGPU][PIPE] Pipe= is present but names a value this build does not apply "
+                                  "(0, 1 or 2). Pipe stays OFF for this arm.");
+            else if (s.pipe_on == 1u)
+                mgpu::diag::info("[MGPU][PIPE] Pipe=1 step 2a: two present boxes are built at the neural arm and the "
+                                 "presenter reads the box written by the frame being shown. Ordering is UNCHANGED in "
+                                 "2a - the pacing numbers must not move.");
+            else if (s.pipe_on == 2u)
+                mgpu::diag::info("[MGPU][PIPE] Pipe=2 step 2a+2b+2c: boxes + the evaluate wait is DEFERRED to the next "
+                                 "poll, the frame is tagged from a guide snapshot and presented one iteration later. "
+                                 "Expected: [R440] poll loses the wait, dt stays inside the source period, one frame "
+                                 "of extra latency. Set Pipe=1 for the old order with the boxes still on.");
+        }
         if (s.subrect_pct != 100u)
         {
             char sl[700];
@@ -22874,6 +23087,52 @@ unsigned long long game_effects_frames()
 // must not re-pick a different buffer on its own after this - the ring is laid out.
 bool stream_producing() { return str().produced_a.load(std::memory_order_acquire) != 0ull; }
 
+// [P5 2026-12-02] `depth_capacity_on()` (DepthCapacity) is GONE. It shipped for one day as a rollback arm
+// between the exact-equality size guard and "accept a source that fits inside the lane". The guard was wrong:
+// the lane is a capacity sized once at arm, a dynamic-resolution title changes its image underneath it (PBZ
+// measured 2228x1256 at arm, 2228x1253 later), and refusing those frames cost ~9% of the depth on every run.
+// The fit test is now unconditional; the only refusal left is a source that does not fit at all.
+
+// [P4] the size of the image depth_src copied into this slot (route 2). Called on the game's thread from
+// inside the guarded block that will seal this slot, so a plain store is ordered by the same list.
+void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h)
+{
+    if (slot >= stream_state::RING) return;
+    stream_state &s = str();
+    if (w != 0u && h != 0u) { s.depth_slot_w[slot] = w; s.depth_slot_h[slot] = h; }
+}
+
+// [R376c 2026-12-02] THE DECLARED DEPTH'S OWN DESC, so the depth lane can be sized to what will actually be COPIED.
+//
+// The lane used to be sized from the resource the arm was handed, which is the ReShade tap - and the tap's size is
+// whatever the game's depth pass produced at that moment. A title whose own DLSS declares a depth of a different size
+// then gets a lane that cannot hold the declared depth, every contract copy is size-refused, and the depth tag falls
+// back to a resource the provider rejects. MEASURED on RE4 with a DLSS injector (2026-12-02): tap 1920x1080, declared
+// 2560x1440, [R376] refused size=5628 copied=0, [XFG][HO] tag REFUSED "depth is 1920x1080 and motion vectors are
+// 2560x1440" every present, so XeSS-FG never interpolated. PBZ never showed it because its tap and its declaration
+// are both 2562x1441 - the two sizes agreed by luck, not by design.
+//
+// SEH-guarded like every other call that touches a third party's resource: the table's handle comes from the game's
+// own NGX parameter block, so a stale one must not take the present thread down. The SEH lives in its own tiny
+// function because MSVC refuses __try in any function that has objects needing unwinding (C2712) - the caller below
+// holds a calibrator::table and would trip that.
+static bool r376c_desc_of(void *res, D3D12_RESOURCE_DESC *out)
+{
+    if (res == nullptr || out == nullptr) return false;
+    bool ok = false;
+    __try { *out = reinterpret_cast<ID3D12Resource *>(res)->GetDesc(); ok = true; }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    return ok;
+}
+
+static bool r376c_declared_depth_desc(D3D12_RESOURCE_DESC *out)
+{
+    if (out == nullptr) return false;
+    mgpu::calibrator::table t{};
+    if (!mgpu::calibrator::read(t) || t.depth == 0ull) return false;
+    return r376c_desc_of((void *)(uintptr_t)t.depth, out);
+}
+
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                               unsigned long long rtv_handle,
                               unsigned long long depth_handle,
@@ -23461,19 +23720,60 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         // Depth starts on its own 512 boundary because D3D12 placed footprints
         // require it, which is the same reason the colour payload starts at
         // SEAL_STRIDE rather than at sizeof(MgpuSeal).
-        if (s.depth_mode != 0 && depth_handle != 0)
+        if (s.depth_mode != 0)
         {
-            ID3D12Resource *dsrc =
-                reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)depth_handle);
-            const D3D12_RESOURCE_DESC dd = dsrc->GetDesc();
-            s.depth_w = (unsigned)dd.Width;
-            s.depth_h = (unsigned)dd.Height;
-            s.depth_format = (unsigned)dd.Format;
-            UINT drows = 0; UINT64 drowb = 0;
-            gdev->GetCopyableFootprints(&dd, 0, 1, 0, &s.depth_fp,
-                                        &drows, &drowb, &s.depth_bytes);
-            s.depth_off = ((slot_end + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;
-            slot_end = s.depth_off + s.depth_bytes;
+            // [R376c 2026-12-02] SIZE THE LANE TO WHAT WILL BE COPIED, not to what the arm happened to be handed.
+            //
+            // Same defect and same evidence as the helper above: the hand-over is the tap, and a title whose own DLSS
+            // declares a depth of another size gets a lane the declaration cannot fit. The rule is "the lane is sized
+            // to the thing we intend to copy": the game's declaration when the contract carries one, the tap only when
+            // there is no declaration. On a title where both are the same size (PBZ: 2562x1441) this is byte-identical
+            // to the old behaviour; on RE4 it changes 1920x1080 to 2560x1440, which is the whole point.
+            D3D12_RESOURCE_DESC dd{};
+            D3D12_RESOURCE_DESC tap_dd{};
+            const bool have_tap = (depth_handle != 0) && r376c_desc_of((void *)(uintptr_t)depth_handle, &tap_dd);
+            bool have = false;
+            const char *which = "tap";
+            if (r376c_declared_depth_desc(&dd)) { have = true; which = "declared"; }
+            else if (have_tap) { dd = tap_dd; have = true; }
+            if (have)
+            {
+                s.depth_w = (unsigned)dd.Width;
+                s.depth_h = (unsigned)dd.Height;
+                // [P1a 2026-12-02] THE LANE'S FORMAT IS THE TAP'S, NEVER THE DECLARED DEPTH'S RAW FORMAT.
+                //
+                // R376c started sizing the lane from the game's declared depth (right: that is what the contract
+                // copies), but it also took that resource's FORMAT. A title whose declared depth is the 8-byte
+                // depth+stencil family (DXGI 19/20/21) then gets a lane of that format, and same_family() accepts
+                // only the lane's own single-plane float formats - so EVERY source, tap and declaration alike,
+                // becomes uncopyable: measured on PBZ 2026-12-02, [R63] size-rejected=603, valid=0, 0.0% carried,
+                // tag skipped depth=NULL, framesPresented=1 genResult=-14, one run after the depth fix that made
+                // RE4 work. The size may come from the declaration; the format is the lane's, and the lane's
+                // format is the tap's (the ReShade tap is the single-plane R32F the provider is also handed).
+                s.depth_format = have_tap ? (unsigned)tap_dd.Format : (unsigned)dd.Format;
+                UINT drows = 0; UINT64 drowb = 0;
+                gdev->GetCopyableFootprints(&dd, 0, 1, 0, &s.depth_fp,
+                                            &drows, &drowb, &s.depth_bytes);
+                s.depth_off = ((slot_end + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;
+                slot_end = s.depth_off + s.depth_bytes;
+                char ld[340];
+                snprintf(ld, sizeof ld, "[MGPU][R376c] DEPTH LANE sized from the %s depth: %ux%u fmt=%u bytes=%llu. "
+                         "THE RULE: the lane is sized to what will be copied - the game's own declaration when the "
+                         "contract carries one, the tap only when it does not. A tap of another size is then refused "
+                         "by the copy's own size guard, which is correct and says so.", which,
+                         s.depth_w, s.depth_h, s.depth_format, (unsigned long long)s.depth_bytes);
+                mgpu::diag::info(ld);
+                // [P1a 2026-12-02] SCHEMA ONLY-ADD: the formats that decided the lane, on their own line.
+                if (have_tap)
+                {
+                    char lf[260];
+                    snprintf(lf, sizeof lf, "[MGPU][R376c] lane format: tap fmt=%u declared fmt=%u -> lane fmt=%u "
+                             "(the lane keeps the tap's single-plane format; a declared depth may be a depth+stencil "
+                             "family, which no source can be copied into).",
+                             (unsigned)tap_dd.Format, (unsigned)dd.Format, (unsigned)s.depth_format);
+                    mgpu::diag::info(lf);
+                }
+            }
         }
 
         // ---- R78: the MVec region, on its own 512 boundary after depth ----
@@ -24407,11 +24707,21 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             // at the new size, and a copy against the old footprint would write
             // past the depth region - into the next slot. Refused, counted, and
             // the frame ships as depth-invalid rather than as corruption.
-            if ((unsigned)dd.Width == s.depth_w && (unsigned)dd.Height == s.depth_h &&
-                (unsigned)dd.Format == s.depth_format)
+            //
+            // [P4 2026-12-02] A SOURCE SMALLER THAN THE LANE FITS, ALWAYS (the key was deleted 2026-12-02 P5):
+            // the copy below writes it into the lane's own placed footprint (rows at the lane pitch), the slot
+            // records the size that was really copied, and the seal/tag describe that region. This is the
+            // dynamic-resolution case measured on PBZ (2228x1256 at arm, 2228x1253 later); refusing it cost
+            // ~9% of the depth on every run. Only a source that does NOT fit (larger than the lane, or another
+            // format) is refused, because that copy would write past the depth region.
+            const bool fits = (unsigned)dd.Width <= s.depth_w && (unsigned)dd.Height <= s.depth_h &&
+                              (unsigned)dd.Format == s.depth_format;
+            if (fits)
             {
                 depth_ok = true;
                 s.depth_route_kind[slot] = 1u;   // [DF-11] the tap
+                s.depth_slot_w[slot] = (unsigned)dd.Width;
+                s.depth_slot_h[slot] = dd.Height;
             }
             else
             {
@@ -24420,8 +24730,22 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
         }
 
-        if (depth_ok) { seal.depth_valid = 1u; ++s.depth_valid_frames; }
-        else          { ++s.depth_invalid_frames; }
+        if (depth_ok)
+        {
+            seal.depth_valid = 1u; ++s.depth_valid_frames;
+            // [P4 2026-12-02] the seal describes the image that was copied, not the lane's capacity.
+            if (s.depth_slot_w[slot] != 0u)
+            {
+                seal.depth_width  = s.depth_slot_w[slot];
+                seal.depth_height = s.depth_slot_h[slot];
+            }
+        }
+        else
+        {
+            ++s.depth_invalid_frames;
+            s.depth_slot_w[slot] = 0u;
+            s.depth_slot_h[slot] = 0u;
+        }
         if (s.seal_valid_on != 0u)   // R331: the depth tag, from the same decision as seal.depth_valid
             s.depth_slot_frame[(fi - 1) % stream_state::TAG_RING].store(depth_ok ? fi : 0ull, std::memory_order_release);   // R331b: by frame
 
@@ -25900,13 +26224,20 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
             // Checked against OUR arm-time values, not against the seal's own
             // fields, so a producer and a consumer that disagree report a
             // mismatch instead of quietly agreeing with themselves.
+            //
+            // [P4 2026-12-02] THE IMAGE SIZE MAY BE SMALLER THAN THE LANE. The seal describes the image that
+            // was copied (a dynamic-resolution frame can be 2228x1253 inside a 2228x1256 lane), so width and
+            // height are a "fits inside" relation, not an equality. Everything that describes the LANE LAYOUT
+            // (mode, offset, bytes, format, pitch) is still exact - a wrong one of those is the corruption
+            // case this check exists for. The exact-equality arm was deleted with the key (P5 2026-12-02).
             if (s.depth_mode != 0)
             {
+                const bool wh_ok = (got.depth_width != 0u && got.depth_height != 0u &&
+                                    got.depth_width <= s.depth_w && got.depth_height <= s.depth_h);
                 if (got.depth_mode != (unsigned)s.depth_mode ||
                     got.depth_offset != s.depth_off ||
                     got.depth_bytes != s.depth_bytes ||
-                    got.depth_width != s.depth_w ||
-                    got.depth_height != s.depth_h ||
+                    !wh_ok ||
                     got.depth_format != s.depth_format ||
                     got.depth_pitch != (unsigned)s.depth_fp.Footprint.RowPitch)
                 {
@@ -26617,7 +26948,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 // WHY. 2026-11-30 17:51:45, original binary FC27F4: [SEAL] CONSUMER OVERRUN at
                 // f=2^64-2 and six [SEAL] REORDERED reading "last seen 2^64-3", then the log stopped
                 // for 27.6 s while BOTH chains kept presenting - the picture froze, the process did
-                // not. Full write-up: 40_reports/DEFECT_consumed_lastseen_涓嬫孩_20261130_ZH.md.
+                // not. Full write-up: 40_reports/DEFECT_consumed_lastseen_下溢_20261130_ZH.md.
                 //
                 // THE DEFECT THIS CLOSES. This line used to be `s.last_seen = got.frame_index;` with
                 // no bound. A ring slot rewritten between the fence and the read returns a
@@ -27014,6 +27345,124 @@ void stream_poll()
 
     if (s.consumed >= completed) ++s.idle_polls;
 
+    // ---- [PIPE 2b 2026-12-02] COLLECT THE FRAME WHOSE EVALUATE WAS SUBMITTED LAST POLL ----
+    //
+    // This is the wait that used to sit inside the drain loop. It runs here, before anything of the
+    // new frame is consumed, for two reasons: the seal check needs the list to have finished, and
+    // the guides published for that frame are still the live ones - which is the only moment a
+    // correct tag for it can be made (see xfg_guides_capture).
+    //
+    // Rewind: consuming the frame in the previous poll set `consumed` past it, so the drain loop
+    // below will not see it again. Its `nr_skipped` / counter bookkeeping is the same as it would
+    // have been: seal_consume is the same call, one poll later.
+    if (s.pipe_on == 2u && s.pipe_pending)
+    {
+        bool collected = false;
+        if (s.nf != nullptr && s.nev != nullptr)
+        {
+            // ---- [PIPE 2b FIX 2026-12-02 19:20] THE EVENT IS SHARED, SO THE FENCE VALUE IS THE ONLY TRUTH ----
+            //
+            // The 19:20 run printed `waited nf=11, completed=10, collected=YES` on almost every
+            // collection: the wait returned at once while the fence had NOT reached the value it was
+            // asked for. `s.nev` is ONE auto-reset event that every SetEventOnCompletion in this
+            // stream arms, so a signal left over from an earlier value satisfies the next wait. The
+            // consequence is exactly what the log then showed - the seal slot read the frame that
+            // held it six frames ago (`SEAL NOT THIS FRAME`, always RING behind) and the box was
+            // presented while its evaluate list was still in flight, which is what hung the device.
+            //
+            // So: re-read the fence after every wait and loop until it is really there. The event is
+            // only a wake-up hint now, never the evidence.
+            const ULONGLONG t0 = GetTickCount64();
+            for (;;)
+            {
+                if (s.nf->GetCompletedValue() >= (UINT64)s.pipe_pend_val) { collected = true; break; }
+                if (GetTickCount64() - t0 >= 5000ull) break;
+                s.nf->SetEventOnCompletion(s.pipe_pend_val, s.nev);
+                r388_hold.end(1);
+                lk.unlock();
+                const DWORD pwr = WaitForSingleObject(s.nev, 50);
+                lk.lock();
+                r388_hold.begin();
+                if (pwr == WAIT_OBJECT_0 && s.nf->GetCompletedValue() >= (UINT64)s.pipe_pend_val) { collected = true; break; }
+            }
+            if (!collected)
+            {
+                const unsigned long long now_ms = GetTickCount64();
+                if (now_ms - s.r311b_last_ms >= 10000ull)
+                {
+                    s.r311b_last_ms = now_ms;
+                    char tl[300];
+                    snprintf(tl, sizeof tl, "[MGPU][R311b] GPU 1 FENCE TIMEOUT (piped evaluate): waited 5000 ms for fence %llu, "
+                             "completed %llu, f=%llu - the frame is counted consumed and the poll goes on.",
+                             (unsigned long long)s.pipe_pend_val, (unsigned long long)s.nf->GetCompletedValue(),
+                             (unsigned long long)s.pipe_pend_f);
+                    mgpu::diag::warn(tl);
+                }
+            }
+        }
+        // ---- [PIPE 2b DIAG 2026-12-02] WHAT THIS COLLECTION ACTUALLY FINDS ----
+        //
+        // The first Pipe=2 run hung the device two seconds after the handover, and the first
+        // anomaly was `[SEAL] BAD MAGIC f=3` - a seal slot that read as zeros. This line is the
+        // read-only peek that separates the two candidates BEFORE the checker runs, so the next
+        // (deliberately short) run answers it instead of guessing:
+        //   magic == SEAL_MAGIC and frame_index == f  -> the seal WAS there; the hang is elsewhere
+        //                                                (guide resource state, most likely);
+        //   anything else                             -> the deferred read is too early, and the fix
+        //                                                is to stop reading the seal for piped frames
+        //                                                at all, exactly as the ring window already
+        //                                                steps over a frame it will not evaluate.
+        // Also printed: the nf fence value this collection waited for against the value that is
+        // actually complete, and the guide handles the snapshot will hand to the provider.
+        {
+            unsigned peek_magic = 0u, peek_ver = 0u;
+            unsigned long long peek_idx = 0ull;
+            const unsigned pslot = s.pipe_pend_slot;
+            if (s.nseal != nullptr)
+            {
+                D3D12_RANGE prr{ (SIZE_T)(pslot * SEAL_STRIDE), (SIZE_T)(pslot * SEAL_STRIDE + sizeof(MgpuSeal)) };
+                const unsigned char *pm = nullptr;
+                if (SUCCEEDED(s.nseal->Map(0, &prr, (void **)&pm)) && pm != nullptr)
+                {
+                    MgpuSeal pg{};
+                    memcpy(&pg, pm + (size_t)(pslot * SEAL_STRIDE), sizeof pg);
+                    peek_magic = pg.magic; peek_ver = pg.seal_version; peek_idx = pg.frame_index;
+                    D3D12_RANGE pnone{ 0, 0 };
+                    s.nseal->Unmap(0, &pnone);
+                }
+            }
+            const bool peek_bad = (peek_magic != SEAL_MAGIC) || (peek_idx != s.pipe_pend_f);
+            static unsigned long long pk_n = 0ull;
+            const unsigned long long pk_here = ++s.seal_peek_n;
+            (void)pk_n;
+            if (peek_bad || pk_here <= 5ull || ((pk_here % 60ull) == 0ull))
+            {
+                const unsigned long long done_now = (s.nf != nullptr) ? (unsigned long long)s.nf->GetCompletedValue() : 0ull;
+                char pl[700];
+                snprintf(pl, sizeof pl,
+                         "[MGPU][PIPE] collect f=%llu: waited nf=%llu, completed=%llu, collected=%s | "
+                         "seal slot=%u magic=0x%08X ver=%u frame_index=%llu -> %s | snapshot: depth=%p state=0x%X | "
+                         "mvec=%p state=0x%X | live now: depth=%p mvec=%p",
+                         (unsigned long long)s.pipe_pend_f, (unsigned long long)s.pipe_pend_val, done_now,
+                         collected ? "YES" : "NO",
+                         pslot, peek_magic, peek_ver, peek_idx,
+                         peek_bad ? "SEAL NOT THIS FRAME" : "seal ok",
+                         (void *)g_pipe_snap.depth, g_pipe_snap.depth_state,
+                         (void *)g_pipe_snap.mvec, g_pipe_snap.mvec_state,
+                         (void *)g_xfg_guides.depth.load(std::memory_order_relaxed),
+                         (void *)g_xfg_guides.mvec.load(std::memory_order_relaxed));
+                if (peek_bad) mgpu::diag::warn(pl); else mgpu::diag::info(pl);
+            }
+        }
+        // [PIPE 2b] Only a frame whose list has REALLY completed may be checked or presented. On a
+        // timeout the snapshot is invalidated instead of being refreshed: `stream_present_source`
+        // then returns null and this iteration shows nothing, which is the only safe answer - the
+        // alternative is presenting a box the GPU is still writing (the 19:20 hang).
+        if (collected) { seal_consume(s, s.pipe_pend_f, s.pipe_pend_slot, s.pipe_pend_run_nr, s.pipe_pend_use_cq, s.pipe_pend_ii); xfg_guides_capture(s.pipe_pend_f); }
+        else g_pipe_snap.valid = false;
+        s.pipe_pending = false;
+    }
+
     // P4.1: bring the neural stage up on the first frame that is actually
     // consumable. Not at arm time - the geometry is only trustworthy once a
     // seal has carried it across, and CreateFeature costs ~180 ms that would
@@ -27236,7 +27685,18 @@ void stream_poll()
     //
     // WHAT THIS DOES NOT CHANGE: which frame is evaluated, and which frame
     // reaches the screen. Both were already the newest and both still are.
-    if (s.consumed + 1 < sched_to)
+    //
+    // [PACE 2026-12-02] THE ONE-FRAME CASE IS NOT BULKED ANY MORE. The bulk pass made a backlog of
+    // k frames cost ONE round trip; at k = 1 it made it cost one round trip for a single 64-byte
+    // header, and the drain loop then paid a second one for the newest frame. On this rig at X5
+    // those two round trips queue behind the provider's own frame generation on `s.nq`, and the
+    // 17:47 run measured the result directly: on the iterations that overran the 33 ms source
+    // period the poll bracket was 19-30 ms against a 2-4 ms window mean, and every one of the 8
+    // real holes (2 source frames consumed, one presented) sat in exactly that shape. A frame that
+    // is skipped anyway does not need its seal read: stepping over it is what the RING WINDOW
+    // already does, and `last_seen` is advanced with `consumed` for the same reason - so the next
+    // frame's gap check stays quiet and a skip never reads as a transport drop.
+    if (s.consumed + 2 < sched_to)
     {
         const unsigned long long bulk_last = sched_to - 1;
         unsigned long long bfi[stream_state::RING] = {};
@@ -27318,6 +27778,17 @@ void stream_poll()
             // check will say so, which is the correct report.
             s.consumed = bulk_last;
         }
+    }
+    else if (s.consumed + 1 < sched_to)
+    {
+        // [PACE 2026-12-02] EXACTLY ONE FRAME BEHIND: step over it, do not read its seal.
+        // It is not evaluated (the `newest` gate is below) and it is not shown, so the only thing
+        // the round trip would have bought is the gap check on a frame we already decided to skip.
+        // See the note above the bulk pass for the measurement this replaces.
+        ++s.nr_skipped;
+        ++s.seal_step;
+        ++s.consumed;
+        if (s.consumed > s.last_seen) s.last_seen = s.consumed;
     }
 
     while (s.consumed < sched_to)
@@ -27624,7 +28095,8 @@ void stream_poll()
                 // XeSS-FG: this is the always-running unpack, so the handle is real
                 // whatever generator is armed. State after the unpack is the resting one.
                 if (mgpu::xess_fg::handover_live() && depth_here)
-                    xfg_note_depth(s.tex_depth[ii], s.tex_in_rest, f);
+                    xfg_note_depth(s.tex_depth[ii], s.tex_in_rest, f,
+                                   s.depth_slot_w[slot], s.depth_slot_h[slot]);
                 if (s.seal_valid_on != 0u) s.r331_bind_depth[ii] = depth_here ? 1u : 0u;   // R331a: what seal_consume compares
                 if (re_b < 8u && !depth_here && s.depth_mode != 0 && s.tex_depth[ii] != nullptr && s.depth_bytes != 0) ++s.re_nodepth[re_b];   // R344
                 // R244. Read last frame's probe (its fence wait has passed), then
@@ -30503,6 +30975,20 @@ void stream_poll()
                 sd.PlacedFootprint = s.nr_fp;
                 D3D12_BOX box{ 0, 0, 0, 64, 4, 1 };
                 s.nl->CopyTextureRegion(&sd, 0, 0, 0, &ss, &box);
+                // [PIPE 2a] keep THIS frame's picture in its box. `fin` is in COPY_SOURCE right
+                // here and the box rests in COPY_DEST, so the copy needs no barrier of its own and
+                // rides in the list that is already open. box_f is what makes a stale box
+                // unpresentable: the presenter only takes a box whose recorded frame is the frame
+                // it is about to show.
+                if (s.pipe_on != 0u && f != 0ull && s.tex_box[0] != nullptr && s.tex_box[1] != nullptr)
+                {
+                    const unsigned par = (unsigned)(f & 1ull);
+                    if (s.tex_box[par] != nullptr)
+                    {
+                        s.nl->CopyResource(s.tex_box[par], fin);
+                        s.box_f[par] = f;
+                    }
+                }
                 if (s.sc_on != 0u && s.sc_read != nullptr)   // R338: the centre 64x64 of the output, same list, no wait
                 {
                     const D3D12_RESOURCE_DESC fd = fin->GetDesc();
@@ -30620,6 +31106,30 @@ void stream_poll()
             if (SUCCEEDED(h))
             {
                 s.nf->SetEventOnCompletion(s.nf_value, s.nev);
+                // ---- [PIPE 2b 2026-12-02] DO NOT WAIT HERE ----
+                //
+                // The adapter's evaluate is in flight; the frame is sequenced as consumed so the
+                // next poll does not try it again, and the wait + seal check + guide snapshot move
+                // to the top of the next poll (see the collection block). What this buys: the
+                // provider's Present, which is issued later in this same iteration, no longer runs
+                // after this frame's evaluate on the same queue - it runs while the GPU is still
+                // working, so the iteration costs max(E,P) instead of E+P.
+                //
+                // A timeout is handled at the collection point, not here. t119's job accounting is
+                // left unclosed for this frame when Pipe=2 and Profile=1 are both on; that is a
+                // diagnostic-only path and it is named here rather than silently wrong.
+                if (s.pipe_on == 2u && !s.profile)
+                {
+                    s.pipe_pending = true;
+                    s.pipe_pend_f = f;
+                    s.pipe_pend_val = s.nf_value;
+                    s.pipe_pend_slot = slot;
+                    s.pipe_pend_ii = ii;
+                    s.pipe_pend_run_nr = run_nr;
+                    s.pipe_pend_use_cq = use_cq;
+                    s.consumed = f;
+                    break;
+                }
                 // DEFECT E. THE ONLY BLOCKING CALL IN THIS FUNCTION, AND IT
                 // RUNS WITH THE MUTEX RELEASED. What the game thread does while
                 // we are here is exactly what it should be free to do: record

@@ -183,11 +183,15 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         }
         return false;
     }
-    // Size: the same size as the lane, or a larger resource whose depth image the caller knows to be lane-sized.
+    // Size: the same size as the lane, a larger resource whose depth image the caller knows to be lane-sized,
+    // or a SMALLER image that fits inside the lane (P4 2026-12-02, unconditional since P5: dynamic resolution
+    // changes the game's depth image at runtime; PBZ measured 2228x1256 -> 2228x1253).
     const bool exact = ((unsigned)d.Width == ln.width && d.Height == ln.height);
     const bool boxed = !exact && j.box_w == ln.width && j.box_h == ln.height &&
                        (unsigned long long)j.box_x + ln.width <= d.Width && j.box_y + ln.height <= d.Height;
-    if (!exact && !boxed)
+    const bool fits  = !exact && !boxed &&
+                       (unsigned long long)j.box_x + d.Width <= ln.width && j.box_y + d.Height <= ln.height;
+    if (!exact && !boxed && !fits)
     {
         g_ref_size.fetch_add(1, std::memory_order_relaxed);
         g_refuse = 3;
@@ -223,9 +227,14 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     dst.PlacedFootprint.Footprint.Height = ln.height;
     dst.PlacedFootprint.Footprint.Depth = 1;
     dst.PlacedFootprint.Footprint.RowPitch = ln.row_pitch;
+    // [P4 2026-12-02] THE COPY EXTENT IS THE IMAGE'S, NOT THE LANE'S. A smaller source copies its own rows
+    // into the lane's placed footprint (rows still land at the lane pitch, so the consumer's read and the
+    // seal's pitch stay one description). Unconditional since P5.
+    const unsigned copy_w = fits ? (unsigned)d.Width : ln.width;
+    const unsigned copy_h = fits ? d.Height : ln.height;
     D3D12_BOX box{};
     box.left = j.box_x; box.top = j.box_y; box.front = 0;
-    box.right = j.box_x + ln.width; box.bottom = j.box_y + ln.height; box.back = 1;
+    box.right = j.box_x + copy_w; box.bottom = j.box_y + copy_h; box.back = 1;
 
     const bool barrier = (j.state != (unsigned)D3D12_RESOURCE_STATE_COPY_SOURCE);
     D3D12_RESOURCE_BARRIER b{};
@@ -238,7 +247,9 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
         j.cl->ResourceBarrier(1, &b);
     }
-    j.cl->CopyTextureRegion(&dst, 0, 0, 0, &src, boxed ? &box : nullptr);
+    j.cl->CopyTextureRegion(&dst, 0, 0, 0, &src, (boxed || fits) ? &box : nullptr);
+    // [P4 2026-12-02] what this slot really carries, for the seal and the tag (route 2).
+    mgpu::gpu1::stream_note_depth_frame_size(ln.slot, copy_w, copy_h);
     if (barrier)
     {   // back to exactly the state it had
         b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;

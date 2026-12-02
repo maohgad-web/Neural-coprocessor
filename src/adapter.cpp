@@ -70,6 +70,8 @@ namespace
         UINT flags = 0;
         UINT vendor_id = 0;
         UINT device_id = 0;
+        UINT subsys_id = 0;      // R301: evidence and pin matching, never a rule
+        UINT revision = 0;
         UINT64 dedicated_vram = 0;          // bytes, DXGI_ADAPTER_DESC1
         UINT outputs = 0;
         bool has_vmem_info = false;
@@ -135,6 +137,56 @@ namespace
         std::atomic<unsigned> non_d3d12_sc{0};
     };
 
+    // ---- R301: THE ADD-ON'S OWN mgpu.ini, READ ONCE ----
+    //
+    // Both key readers below (Display=, and the BridgeAdapter* pins) come
+    // through here, so the two can never disagree about which file they read.
+    // "Once" is safe because a selection is one-shot: try_select_locked is
+    // guarded by S.decided and never runs twice.
+    const char *ini_text(size_t *out_len)
+    {
+        static char buf[mgpu::config::MAX_BYTES + 2u];
+        static size_t len = 0;
+        static std::once_flag once;
+        std::call_once(once, [] {
+            wchar_t path[MAX_PATH * 2] = {};
+            HMODULE h = nullptr;
+            static const int anchor = 0;
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                    GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                    reinterpret_cast<LPCWSTR>(&anchor), &h) || h == nullptr)
+                return;
+            const DWORD got = GetModuleFileNameW(h, path, MAX_PATH * 2);
+            if (got == 0 || got >= MAX_PATH * 2) return;
+            wchar_t *sl = wcsrchr(path, L'\\');
+            if (sl == nullptr) return;
+            sl[1] = L'\0';
+            wcscat_s(path, L"mgpu.ini");
+            FILE *f = nullptr;
+            if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return;
+            const size_t r = fread(buf, 1, mgpu::config::MAX_BYTES + 1u, f);
+            fclose(f);
+            if (r > mgpu::config::MAX_BYTES) { buf[0] = '\0'; return; }
+            buf[r] = '\0';
+            len = r;
+        });
+        if (len == 0) return nullptr;
+        if (out_len != nullptr) *out_len = len;
+        return buf;
+    }
+
+    // R301. GDI display name -> kernel adapter LUID. Declared once here
+    // because two callers need it: the Display= key below, and the active-
+    // display owner collection (which asks the same question of every path).
+    struct kmt_open_gdi
+    {
+        WCHAR DeviceName[32];
+        UINT hAdapter;
+        LUID AdapterLuid;
+        UINT VidPnSourceId;
+    };
+    typedef LONG (WINAPI *pfn_kmt_open_gdi)(kmt_open_gdi *);
+
     // ---- R269: Display= - THE DISPLAY THE USER CHOSE, AND THE CARD BEHIND IT ----
     //
     // LAUNCHER_LEDGER stage 4. The launcher writes Display=\\.\DISPLAYn (and
@@ -149,27 +201,10 @@ namespace
     // what to change; if it is no candidate (an iGPU), selection refuses too.
     bool read_display_key(LUID &out, char *gdi_utf8, size_t gdi_n, char *why, size_t why_n)
     {
-        wchar_t path[MAX_PATH * 2] = {};
-        {
-            HMODULE h = nullptr;
-            static const int anchor = 0;
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                                    reinterpret_cast<LPCWSTR>(&anchor), &h) || h == nullptr) return false;
-            const DWORD got = GetModuleFileNameW(h, path, MAX_PATH * 2);
-            if (got == 0 || got >= MAX_PATH * 2) return false;
-            wchar_t *sl = wcsrchr(path, L'\\');
-            if (sl == nullptr) return false;
-            sl[1] = L'\0';
-            wcscat_s(path, L"mgpu.ini");
-        }
-        FILE *f = nullptr;
-        if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return false;
-        static char buf[mgpu::config::MAX_BYTES + 2u];
-        const size_t got = fread(buf, 1, mgpu::config::MAX_BYTES + 1u, f);
-        fclose(f);
-        if (got > mgpu::config::MAX_BYTES) return false;
-        buf[got] = '\0';
-        const char *v = mgpu::config::find(buf, got, "Display");
+        size_t text_len = 0;
+        const char *text = ini_text(&text_len);
+        if (text == nullptr) return false;
+        const char *v = mgpu::config::find(text, text_len, "Display");
         if (v == nullptr) return false;
         char gdi[64] = {};
         size_t n = 0;
@@ -178,15 +213,14 @@ namespace
         if (n == 0) return false;   // "Display=" with nothing after it: as absent
         strncpy(gdi_utf8, gdi, gdi_n - 1); gdi_utf8[gdi_n - 1] = '\0';
 
-        struct kmt_open { WCHAR DeviceName[32]; UINT hAdapter; LUID AdapterLuid; UINT VidPnSourceId; };
         struct kmt_close { UINT hAdapter; };
-        typedef LONG (WINAPI *pfn_kmt_open)(kmt_open *);
         typedef LONG (WINAPI *pfn_kmt_close)(const kmt_close *);
         HMODULE g = GetModuleHandleW(L"gdi32.dll");
-        pfn_kmt_open p_open = g ? (pfn_kmt_open)(void *)GetProcAddress(g, "D3DKMTOpenAdapterFromGdiDisplayName") : nullptr;
+        pfn_kmt_open_gdi p_open = g ? reinterpret_cast<pfn_kmt_open_gdi>(
+            reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTOpenAdapterFromGdiDisplayName"))) : nullptr;
         pfn_kmt_close p_close = g ? (pfn_kmt_close)(void *)GetProcAddress(g, "D3DKMTCloseAdapter") : nullptr;
         if (p_open == nullptr) { snprintf(why, why_n, "D3DKMTOpenAdapterFromGdiDisplayName did not resolve"); return false; }
-        kmt_open ko{};
+        kmt_open_gdi ko{};
         MultiByteToWideChar(CP_UTF8, 0, gdi, -1, ko.DeviceName, 32);
         const LONG ks = p_open(&ko);
         if (ks != 0) { snprintf(why, why_n, "the kernel does not know a display named \"%s\" (status 0x%08lX) - is it still connected and active?", gdi, (unsigned long)ks); return false; }
@@ -194,6 +228,258 @@ namespace
         if (p_close) { kmt_close kc{ ko.hAdapter }; p_close(&kc); }
         why[0] = '\0';
         return true;
+    }
+
+    // ---- R301: THE ONE FACT A CLONED DISPLAY ADAPTER CANNOT COPY ----
+    //
+    // Measured 2026-12-02 on this project's own rig, with a virtual display
+    // driver installed: DXGI enumerated a third adapter that reported the
+    // same vendor 0x10DE, device 0x2C05, SubSysId, Revision, 15995 MB of
+    // dedicated VRAM and even the same description as the real second card,
+    // and D3D12CreateDevice SUCCEEDED on it. Every identity field the add-on
+    // could read was identical. The kernel, however, reports its
+    // D3DKMT_ADAPTERADDRESS as the all-ones sentinel, because the device is
+    // enumerated on the ROOT\DISPLAY bus rather than on PCI - see
+    // 70_tools\select_probe (the same structs, from the SDK header, printing
+    // 1:0:0 / 2:0:0 for the two real cards and 4294967295:65535:65535 for
+    // the clone and for WARP).
+    //
+    // Declared here rather than included: d3dkmthk.h lives in the WDK/shared
+    // SDK tree, and the add-on otherwise has no dependency on it. The layouts
+    // are the documented ones and were verified against the SDK header by the
+    // probe above; only the three calls and one struct are needed.
+    struct kmt_open_luid { LUID AdapterLuid; UINT hAdapter; };
+    struct kmt_close_adapter { UINT hAdapter; };
+    struct kmt_query { UINT hAdapter; UINT type; void *data; UINT bytes; };
+    struct kmt_address { UINT bus; UINT device; UINT function; };
+    typedef LONG (WINAPI *pfn_kmt_open_luid)(kmt_open_luid *);
+    typedef LONG (WINAPI *pfn_kmt_close_adapter)(const kmt_close_adapter *);
+    typedef LONG (WINAPI *pfn_kmt_query)(const kmt_query *);
+
+    struct kmt_api
+    {
+        pfn_kmt_open_luid open = nullptr;
+        pfn_kmt_close_adapter close = nullptr;
+        pfn_kmt_query query = nullptr;
+    };
+
+    const kmt_api &kmt()
+    {
+        static const kmt_api api = [] {
+            kmt_api a{};
+            HMODULE g = GetModuleHandleW(L"gdi32.dll");
+            if (g != nullptr)
+            {
+                a.open = reinterpret_cast<pfn_kmt_open_luid>(
+                    reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTOpenAdapterFromLuid")));
+                a.close = reinterpret_cast<pfn_kmt_close_adapter>(
+                    reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTCloseAdapter")));
+                a.query = reinterpret_cast<pfn_kmt_query>(
+                    reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTQueryAdapterInfo")));
+            }
+            return a;
+        }();
+        return api;
+    }
+
+    // TRUE only when the kernel POSITIVELY reports a bus address. `known`
+    // separates "the query could not run" (leave the adapter physical) from
+    // "the query ran and said there is no bus" (a display-only adapter).
+    bool query_bus_address(LUID luid, unsigned &bus, unsigned &device, unsigned &function, bool &known)
+    {
+        known = false;
+        const kmt_api &a = kmt();
+        if (a.open == nullptr || a.close == nullptr || a.query == nullptr)
+            return false;
+        kmt_open_luid o{};
+        o.AdapterLuid = luid;
+        if (a.open(&o) != 0)
+            return false;
+        kmt_address addr{};
+        kmt_query q{};
+        q.hAdapter = o.hAdapter;
+        q.type = 6u;   // KMTQAITYPE_ADAPTERADDRESS
+        q.data = &addr;
+        q.bytes = static_cast<UINT>(sizeof addr);
+        const LONG qs = a.query(&q);
+        kmt_close_adapter c{};
+        c.hAdapter = o.hAdapter;
+        a.close(&c);
+        if (qs != 0)
+            return false;
+        known = true;
+        bus = addr.bus;
+        device = addr.device;
+        function = addr.function;
+        return !(bus == 0xFFFFFFFFu && device == 0xFFFFu && function == 0xFFFFu);
+    }
+
+    // ---- R301: WHICH ADAPTERS DRIVE AN ACTIVE DISPLAY ----
+    struct display_owner_sets
+    {
+        std::vector<LUID> ccd;      // QueryDisplayConfig sourceInfo.adapterId
+        std::vector<LUID> kernel;   // D3DKMTOpenAdapterFromGdiDisplayName on the path's GDI name
+        bool ccd_ok = false;
+        bool kernel_ok = false;
+    };
+
+    void collect_display_owners(display_owner_sets &out)
+    {
+        UINT32 npaths = 0, nmodes = 0;
+        if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &npaths, &nmodes) != ERROR_SUCCESS)
+            return;
+        std::vector<DISPLAYCONFIG_PATH_INFO> paths(npaths);
+        std::vector<DISPLAYCONFIG_MODE_INFO> modes(nmodes);
+        if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &npaths, paths.data(), &nmodes,
+                               modes.data(), nullptr) != ERROR_SUCCESS)
+            return;
+        out.ccd_ok = true;
+
+        HMODULE g = GetModuleHandleW(L"gdi32.dll");
+        pfn_kmt_open_gdi p_open = g != nullptr
+            ? reinterpret_cast<pfn_kmt_open_gdi>(
+                  reinterpret_cast<void *>(GetProcAddress(g, "D3DKMTOpenAdapterFromGdiDisplayName")))
+            : nullptr;
+        pfn_kmt_close_adapter p_close = kmt().close;
+
+        for (UINT32 i = 0; i < npaths; ++i)
+        {
+            out.ccd.push_back(paths[i].sourceInfo.adapterId);
+
+            if (p_open == nullptr || p_close == nullptr)
+                continue;
+            DISPLAYCONFIG_SOURCE_DEVICE_NAME src{};
+            src.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+            src.header.size = sizeof src;
+            src.header.adapterId = paths[i].sourceInfo.adapterId;
+            src.header.id = paths[i].sourceInfo.id;
+            if (DisplayConfigGetDeviceInfo(&src.header) != ERROR_SUCCESS)
+                continue;
+            kmt_open_gdi ko{};
+            wcsncpy_s(ko.DeviceName, src.viewGdiDeviceName, _TRUNCATE);
+            if (p_open(&ko) != 0)
+                continue;
+            out.kernel.push_back(ko.AdapterLuid);
+            out.kernel_ok = true;
+            kmt_close_adapter kc{};
+            kc.hAdapter = ko.hAdapter;
+            p_close(&kc);
+        }
+    }
+
+    // ---- R301: THE EXPLICIT PIN KEYS ----
+    struct pin_keys
+    {
+        mgpu::adapter::pin_spec spec;
+        bool malformed = false;
+        char why[240] = {};
+        char name[96] = {};
+    };
+
+    bool parse_hex32(const char *s, unsigned &out)
+    {
+        if (s == nullptr) return false;
+        while (*s == ' ' || *s == '\t') ++s;
+        if (s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) s += 2;
+        unsigned value = 0;
+        size_t digits = 0;
+        for (; *s != '\0' && *s != '\r' && *s != '\n' && *s != ' ' && *s != '\t' && *s != ';'; ++s)
+        {
+            int d;
+            const char c = *s;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+            else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+            else return false;
+            value = (value << 4) | static_cast<unsigned>(d);
+            if (++digits > 8) return false;
+        }
+        if (digits == 0) return false;
+        out = value;
+        return true;
+    }
+
+    bool copy_key_value(const char *text, size_t len, const char *key, char *dst, size_t cap)
+    {
+        const char *v = mgpu::config::find(text, len, key);
+        if (v == nullptr) return false;
+        size_t i = 0;
+        while (v[i] != '\0' && v[i] != '\r' && v[i] != '\n' && i + 1 < cap)
+        {
+            dst[i] = v[i];
+            ++i;
+        }
+        while (i > 0 && (dst[i - 1] == ' ' || dst[i - 1] == '\t')) --i;
+        dst[i] = '\0';
+        return i > 0;
+    }
+
+    void read_pin_keys(pin_keys &k)
+    {
+        size_t len = 0;
+        const char *text = ini_text(&len);
+        if (text == nullptr) return;
+
+        char luid_txt[64] = {}, subsys_txt[32] = {}, name_txt[96] = {};
+        const bool has_luid = copy_key_value(text, len, "BridgeAdapterLuid", luid_txt, sizeof luid_txt);
+        const bool has_subsys = copy_key_value(text, len, "BridgeAdapterSubSys", subsys_txt, sizeof subsys_txt);
+        const bool has_name = copy_key_value(text, len, "BridgeAdapterNameContains", name_txt, sizeof name_txt);
+        if (!has_luid && !has_subsys && !has_name)
+            return;
+
+        k.spec.present = true;
+
+        if (has_luid)
+        {
+            // "0xHIGH-0xLOW" exactly as the log prints it, or just the low
+            // part (the high part of a LUID is 0 on every machine seen so far,
+            // but it is compared, never assumed).
+            char hi[32] = {}, lo[32] = {};
+            const char *dash = std::strchr(luid_txt, '-');
+            size_t hl = dash != nullptr ? static_cast<size_t>(dash - luid_txt) : 0;
+            if (hl >= sizeof hi) hl = sizeof hi - 1;
+            if (dash != nullptr)
+            {
+                std::memcpy(hi, luid_txt, hl);
+                hi[hl] = '\0';
+                strncpy_s(lo, sizeof lo, dash + 1, _TRUNCATE);
+            }
+            else
+                strncpy_s(lo, sizeof lo, luid_txt, _TRUNCATE);
+
+            unsigned h = 0, l = 0;
+            const bool ok = (dash == nullptr || parse_hex32(hi, h)) && parse_hex32(lo, l);
+            if (!ok)
+            {
+                k.malformed = true;
+                snprintf(k.why, sizeof k.why,
+                         "BridgeAdapterLuid=\"%s\" is not hex of the form 0xHIGH-0xLOW or 0xLOW", luid_txt);
+                return;
+            }
+            k.spec.has_luid = true;
+            k.spec.luid.HighPart = static_cast<LONG>(h);
+            k.spec.luid.LowPart = static_cast<DWORD>(l);
+        }
+
+        if (has_subsys)
+        {
+            unsigned s = 0;
+            if (!parse_hex32(subsys_txt, s))
+            {
+                k.malformed = true;
+                snprintf(k.why, sizeof k.why,
+                         "BridgeAdapterSubSys=\"%s\" is not a hex 32-bit value", subsys_txt);
+                return;
+            }
+            k.spec.has_subsys = true;
+            k.spec.subsys = s;
+        }
+
+        if (has_name)
+        {
+            strncpy_s(k.name, sizeof k.name, name_txt, _TRUNCATE);
+            k.spec.name_contains = k.name;
+        }
     }
 
     state &st()
@@ -221,6 +507,22 @@ namespace
     bool luid_eq(const LUID &a, const LUID &b)
     {
         return a.LowPart == b.LowPart && a.HighPart == b.HighPart;
+    }
+
+    // R301. The decision's name, for one [T2p] line. Pure text: the policy
+    // decides, this says which layer decided.
+    const char *decision_name(choice_result::decision d)
+    {
+        switch (d)
+        {
+        case choice_result::decision::pin:            return "pin";
+        case choice_result::decision::physical:       return "physical-bus";
+        case choice_result::decision::display_owner:  return "display-owner";
+        case choice_result::decision::outputs:        return "outputs";
+        case choice_result::decision::single:         return "single-candidate";
+        case choice_result::decision::none:
+        default:                                      return "none";
+        }
     }
 
     // Enumerate the full adapter table. Caller holds S.cs. The VRAM figures
@@ -258,6 +560,8 @@ namespace
             e.flags = d.Flags;
             e.vendor_id = d.VendorId;
             e.device_id = d.DeviceId;
+            e.subsys_id = d.SubSysId;
+            e.revision = d.Revision;
             e.dedicated_vram = static_cast<UINT64>(d.DedicatedVideoMemory);
 
             // Output count: logged for every adapter; a rule 4 tiebreak
@@ -393,6 +697,62 @@ namespace
         std::vector<size_t> cand;   // of those, luid != the game LUID
         std::vector<choice_input> policy;
         policy.reserve(S.table.size());
+
+        // ---- R301: THE TWO KERNEL FACTS, ASKED ONCE ----
+        //
+        // `display_owners` answers "which adapters drive an active display"
+        // in the kernel's own namespace: QueryDisplayConfig gives the path,
+        // D3DKMTOpenAdapterFromGdiDisplayName on that path's GDI name gives
+        // the adapter the monitor is CABLEd to. The CCD adapter id is kept as
+        // a second source and used only if the kernel call resolves nothing,
+        // because a cloned display adapter can appear in one and not the
+        // other and the kernel side is the one that follows the cable.
+        display_owner_sets owners;
+        collect_display_owners(owners);
+        {
+            snprintf(line, sizeof line,
+                     "[MGPU][T2p] display owners: CCD=%zu path(s) adapter(s), kernel=%zu resolved%s - "
+                     "the kernel mapping (D3DKMTOpenAdapterFromGdiDisplayName) is the one used; it "
+                     "follows the cable, CCD's adapter id follows composition",
+                     owners.ccd.size(), owners.kernel.size(),
+                     owners.kernel_ok ? "" : " (kernel unresolved - falling back to the CCD ids)");
+            mgpu::diag::info(line);
+        }
+        for (const LUID &l : owners.kernel.empty() ? owners.ccd : owners.kernel)
+        {
+            snprintf(line, sizeof line, "[MGPU][T2p] display owner luid=0x%08X-0x%08X",
+                     (unsigned)l.HighPart, (unsigned)l.LowPart);
+            mgpu::diag::info(line);
+        }
+
+        // R301. The explicit pin, read before any rule so that a pin that
+        // cannot be honoured refuses instead of quietly becoming a suggestion.
+        pin_keys pins;
+        read_pin_keys(pins);
+        if (pins.spec.present && !pins.malformed)
+        {
+            char pin_luid[48] = "any";
+            char pin_subsys[16] = "any";
+            if (pins.spec.has_luid)
+                snprintf(pin_luid, sizeof pin_luid, "0x%08X-0x%08X",
+                         (unsigned)pins.spec.luid.HighPart, (unsigned)pins.spec.luid.LowPart);
+            if (pins.spec.has_subsys)
+                snprintf(pin_subsys, sizeof pin_subsys, "0x%08X", pins.spec.subsys);
+            snprintf(line, sizeof line,
+                     "[MGPU][T2p] pin present in mgpu.ini: luid=%s subsys=%s name_contains=%s - "
+                     "exactly one candidate must match ALL of them, and a pin that matches none "
+                     "or several refuses instead of falling back to the rules",
+                     pin_luid, pin_subsys, pins.spec.name_contains != nullptr ? pins.spec.name_contains : "any");
+            mgpu::diag::info(line);
+        }
+        if (pins.malformed)
+        {
+            snprintf(line, sizeof line,
+                     "[MGPU][T2p] REFUSING: %s. Fix the key in mgpu.ini, or remove it and let the "
+                     "rules choose (the [T2c] lines below list every candidate).", pins.why);
+            mgpu::diag::error(line);
+        }
+
         for (size_t i = 0; i < S.table.size(); ++i)
         {
             // The flag is not reliable on its own - see the rule 3 note at
@@ -412,8 +772,23 @@ namespace
             // calling an AMD iGPU "software" in a log would be a lie.
             const bool neural_capable = (S.table[i].vendor_id == 0x10DE);
 
+            // R301. The physical-bus question, asked per adapter. `physical`
+            // stays true unless the kernel ANSWERED and the answer was the
+            // all-ones sentinel - an unavailable query must never demote a
+            // real card. `owner` is looked up in the kernel set when it
+            // resolved anything, in the CCD set otherwise.
+            unsigned bus = 0, bus_device = 0, bus_function = 0;
+            bool bus_known = false;
+            const bool on_bus = query_bus_address(S.table[i].luid, bus, bus_device, bus_function, bus_known);
+            const bool physical = !(bus_known && !on_bus);
+            const std::vector<LUID> &owner_set = owners.kernel_ok ? owners.kernel : owners.ccd;
+            bool owner = false;
+            for (const LUID &l : owner_set)
+                if (luid_eq(l, S.table[i].luid)) { owner = true; break; }
+
             policy.push_back({S.table[i].luid, is_software, S.table[i].outputs,
-                              neural_capable});
+                              neural_capable, physical, owner,
+                              S.table[i].subsys_id, S.table[i].revision, S.table[i].desc});
             if (is_software)
             {
                 snprintf(line, sizeof line,
@@ -437,16 +812,54 @@ namespace
                 continue;
             }
             if (!luid_eq(S.table[i].luid, game))
+            {
                 cand.push_back(i);
+
+                // R301. The evidence line. Deliberately NOT folded into the
+                // [T2] adapter[] line above: that one has parsers and its
+                // schema does not change. SubSysId and Revision are printed
+                // because a reporter's virtual-display clone carries the same
+                // ones as the real card - which is the fact that rules them
+                // out as a tiebreak and makes the bus address the honest one.
+                char bus_text[48];
+                if (!bus_known)
+                    snprintf(bus_text, sizeof bus_text, "unknown");
+                else if (on_bus)
+                    snprintf(bus_text, sizeof bus_text, "%u:%u:%u", bus, bus_device, bus_function);
+                else
+                    snprintf(bus_text, sizeof bus_text, "none");
+                snprintf(line, sizeof line,
+                         "[MGPU][T2c] candidate adapter[%zu] luid=0x%08X-0x%08X desc=\"%s\" "
+                         "subsys=0x%08X rev=0x%04X vram=%lluMB outputs=%u bus=%s physical=%s "
+                         "display_owner=%s",
+                         i, (unsigned)S.table[i].luid.HighPart, (unsigned)S.table[i].luid.LowPart,
+                         S.table[i].desc, (unsigned)S.table[i].subsys_id, (unsigned)S.table[i].revision,
+                         (unsigned long long)(S.table[i].dedicated_vram / (1024ull * 1024ull)),
+                         (unsigned)S.table[i].outputs, bus_text,
+                         physical ? (bus_known ? "YES" : "YES (unconfirmed)") : "NO",
+                         owner ? "YES" : "no");
+                mgpu::diag::info(line);
+            }
         }
 
         const char *rule = "none";
         size_t sel = static_cast<size_t>(-1);
         bool degenerate = false;
-        const choice_result choice =
-            choose_adapter(policy.data(), policy.size(), game);
 
-        if (!choice.game_luid_found)
+        // R301. A pin key that cannot be parsed is a terminal refusal. It is
+        // NOT a fallback to the rules: a user who typed a key must be told it
+        // is wrong, not silently served a different card.
+        const choice_result choice =
+            pins.malformed
+                ? choice_result{}
+                : choose_adapter(policy.data(), policy.size(), game,
+                                 pins.spec.present ? &pins.spec : nullptr);
+
+        if (pins.malformed)
+        {
+            rule = "none (refused: a BridgeAdapter* pin key could not be parsed)";
+        }
+        else if (!choice.game_luid_found)
         {
             // The authoritative game LUID is absent from the enumeration.
             // Every hardware adapter is therefore an untrusted candidate;
@@ -463,10 +876,50 @@ namespace
         {
             sel = choice.selected_index;
             degenerate = choice.degenerate;
-            rule = degenerate
-                       ? "exclusion + software filter + output-count tiebreak "
-                         "(R189-A: display-count aware)"
-                       : "exclusion (luid != swapchain game luid) + software filter";
+            switch (choice.by)
+            {
+            case choice_result::decision::pin:
+                rule = "explicit pin (BridgeAdapter* key in mgpu.ini)";
+                break;
+            case choice_result::decision::physical:
+                rule = "physical bus: exactly one candidate has a PCI address "
+                       "(a display-only clone has none)";
+                break;
+            case choice_result::decision::display_owner:
+                rule = "display owner: exactly one physical candidate drives an active display";
+                break;
+            case choice_result::decision::outputs:
+                rule = "exclusion + software filter + output-count tiebreak "
+                       "(R189-A: display-count aware)";
+                break;
+            case choice_result::decision::single:
+            case choice_result::decision::none:
+            default:
+                rule = "exclusion (luid != swapchain game luid) + software filter";
+                break;
+            }
+            snprintf(line, sizeof line,
+                     "[MGPU][T2p] decision=%s selected=adapter[%zu] luid=0x%08X-0x%08X | "
+                     "candidates=%zu with_pci_address=%zu driving_a_display=%zu pin=%s",
+                     decision_name(choice.by), sel,
+                     (unsigned)S.table[sel].luid.HighPart, (unsigned)S.table[sel].luid.LowPart,
+                     choice.candidates, choice.physical_candidates,
+                     choice.display_owner_candidates,
+                     choice.pin_present ? "yes" : "no");
+            mgpu::diag::info(line);
+        }
+        else if (choice.pin_present)
+        {
+            // A pin that matched nothing, or more than one. The layers below
+            // are deliberately NOT consulted: "explicit" has to mean explicit.
+            snprintf(line, sizeof line,
+                     "[MGPU][T2] REFUSING: the BridgeAdapter* pin in mgpu.ini matched %zu of %zu "
+                     "candidates - a pin must match exactly one, and it is never a fallback. The "
+                     "card you named is not a selectable adapter here; the [T2c] lines above list "
+                     "every candidate with its SubSysId, PCI bus and description.",
+                     choice.pin_matches, choice.candidates);
+            mgpu::diag::error(line);
+            rule = "none (refused: the explicit pin matched no single candidate)";
         }
         else if (cand.empty())
         {
@@ -482,10 +935,10 @@ namespace
         }
         else
         {
-            // [rule 1] not yet satisfied: more than one candidate.
-            // [rule 4] the output count is consulted only when more than
-            // two hardware adapters exist - and it must never be the
-            // primary discriminator.
+            // [rule 1] not yet satisfied: more than one candidate and no
+            // layer singled one out. The rule 4 input line stays exactly as
+            // it was (a parser reads it); everything R301 adds goes beside it.
+            size_t n_with_outputs = 0;
             for (size_t c : cand)
             {
                 snprintf(line, sizeof line,
@@ -495,24 +948,54 @@ namespace
                          (unsigned)S.table[c].luid.LowPart,
                          (unsigned)S.table[c].outputs);
                 mgpu::diag::info(line);
+                if (S.table[c].outputs > 0)
+                    ++n_with_outputs;
             }
-            if (hw.size() > 2)
-            {
-                size_t n_with_outputs = 0;
-                for (size_t c : cand)
-                    if (S.table[c].outputs > 0)
-                        ++n_with_outputs;
-                snprintf(line, sizeof line,
-                         "[MGPU][T2] REFUSING: %zu non-game hardware adapters remain and the "
-                         "output-count tiebreak is ambiguous (%zu with outputs>0) - it applies "
-                         "only when it picks exactly one. Selecting nothing rather than guessing.",
-                         cand.size(), n_with_outputs);
-                mgpu::diag::error(line);
-                rule = "none (refused: ambiguous)";
-            }
+            snprintf(line, sizeof line,
+                     "[MGPU][T2p] layers: candidates=%zu with_pci_address=%zu driving_a_display=%zu "
+                     "outputs_above_zero=%zu rule4_gate=%s -> no layer singled one out",
+                     choice.candidates, choice.physical_candidates,
+                     choice.display_owner_candidates, n_with_outputs,
+                     hw.size() > 2 ? "open" : "closed (needs 3+ hardware adapters)");
+            mgpu::diag::info(line);
+            snprintf(line, sizeof line,
+                     "[MGPU][T2] REFUSING: %zu non-game hardware adapters remain and no layer singled "
+                     "one out. Pin the card in mgpu.ini: BridgeAdapterLuid=0x%08X-0x%08X, or "
+                     "BridgeAdapterSubSys=0x%08X, or BridgeAdapterNameContains=<part of the name> "
+                     "(the [T2c] lines above are the candidate table). Selecting nothing rather than "
+                     "guessing.",
+                     cand.size(),
+                     (unsigned)S.table[cand[0]].luid.HighPart, (unsigned)S.table[cand[0]].luid.LowPart,
+                     (unsigned)S.table[cand[0]].subsys_id);
+            mgpu::diag::error(line);
+            rule = "none (refused: no layer singled one out)";
         }
 
         // ---- R269: the Display= key, applied after the rules, never around them ----
+        //
+        // R301: EXCEPT when a pin is in play at all. Two explicit keys that
+        // name different cards must not be resolved by "whichever code runs
+        // last". The pin is the more specific statement (it names the
+        // adapter, not the monitor) and it has already refused rather than
+        // fall back, so letting R269 select a card here would both override a
+        // pin that decided and RESCUE a pin that refused - the one thing an
+        // explicit key must never allow.
+        if (pins.malformed || pins.spec.present)
+        {
+            if (pins.malformed)
+                mgpu::diag::info("[MGPU][R269] Display= NOT applied: the BridgeAdapter* pin key in "
+                                 "mgpu.ini could not be parsed, and selection refuses. Fix the key "
+                                 "or remove it.");
+            else if (choice.by == choice_result::decision::pin)
+                mgpu::diag::info("[MGPU][R269] Display= NOT applied: a BridgeAdapter* pin already "
+                                 "decided the adapter, and a pin outranks the display key. Remove one "
+                                 "of the two from mgpu.ini if this is not what you meant.");
+            else
+                mgpu::diag::info("[MGPU][R269] Display= NOT applied: the BridgeAdapter* pin in mgpu.ini "
+                                 "matched no single candidate and selection refuses. A pin that missed "
+                                 "is not rescued by another key.");
+        }
+        else
         {
             LUID dl{}; char gdi[64] = {}; char why[200] = {};
             const bool have = read_display_key(dl, gdi, sizeof gdi, why, sizeof why);

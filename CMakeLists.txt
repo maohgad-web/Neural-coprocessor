@@ -63,7 +63,6 @@ add_library(mgpu_bridge SHARED
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
     src/fg_instr.cpp
-    src/present_wait.cpp          # R375: waitable present chain, frame latency 1 (PresentLatency1; off by default)
     src/depth_src.cpp             # R376: the game's own depth as a lane source (DepthSource; off by default)
     src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook as an alternative route (NgxHook; off by default). A stub unless SafetyHook was fetched (below)
     src/alt_ffx_hook.cpp          # R381: N01950's FidelityFX hook as the FSR contract route (FfxHook; off by default). A stub unless SafetyHook was fetched

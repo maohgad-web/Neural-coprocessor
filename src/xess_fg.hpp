@@ -185,12 +185,6 @@ unsigned long long source_frames_seen();   // how many upstream ticks have been 
 // the same texture (ours, so we can keep the promise); it cannot see the provider's read, and says so.
 void note_guide_texture(const void *res, unsigned long long frame);
 
-// [C 2026-11-29] real-frame-only presentation. With native frame generation on, only the
-// frames the game actually rendered carry fresh guides; the rest are the game's own
-// interpolated frames. guides_fresh() is the discriminator (a depth AND a vector note since
-// the last tagged present), and real_only() is XeFGRealOnly, which makes the presenter skip
-// the generated frames entirely so the provider's next pair is real -> real.
-bool real_only();
 bool guides_fresh();
 
 // [HOT 2026-11-29] the live switch, the XeSS twin of the DLSS-G row: on/off keeps the feature
