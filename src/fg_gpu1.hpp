@@ -100,6 +100,16 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
 // its frames on. One relaxed load with the key absent; never a wait.
 void game_present_mark();
 
+// [GUIDE A1 2026-12-03] FgCutReset=1. The title's own history reset - the Reset its SCENE feature declares when the
+// temporal history is invalid (a cut, a teleport, a resolution change; calibrator.hpp's table::reset, read by
+// calibrator::capture) - is merged into DLSSG.Reset. Guide line L1054: DLSS-G's own scene-change detector "annotates
+// the reset flag", and it can only do that from a camera that moves; ours is a constant (fg_gpu1.cpp's identity axes),
+// so a cut reaches the generator only if the title says so. `cut_declared` is called by the bridge thread once per
+// evaluated frame, before record(); only a rising edge counts, so a title that holds Reset high for many frames
+// causes ONE reset, not one per frame. Absent key: cut_reset_on() is one relaxed load and nothing is recorded.
+bool cut_reset_on();
+void cut_declared(bool reset_declared);
+
 // Bridge thread, where present_frame would be called. True: the module presents this
 // frame (the caller must NOT call present_frame). False: the caller presents as today.
 bool handoff(float r, float g, float b);

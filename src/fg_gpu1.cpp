@@ -113,6 +113,12 @@ unsigned long long g_fill_pairs = 0ull, g_fill_shown = 0ull, g_fill_alone = 0ull
 unsigned long long g_fill_cut = 0ull;      // R391b, bridge thread: in-between frames not shown so the real frame is not held longer than the landed rule holds it
 // R395 (FGDisplayCheck=1): frame generation only while the display can show its frames. Key absent: one relaxed load.
 std::atomic<int> g_dcheck{0};
+// [GUIDE A1 2026-12-03] FgCutReset=1: the title's own history reset (calibrator table::reset) is merged into
+// DLSSG.Reset. All three are bridge-thread state; the atomic is the key, read once per evaluated frame.
+std::atomic<int> g_cut_reset{0};
+bool g_cut_prev = false;       // the title's Reset on the previous call (rising-edge detector)
+bool g_cut_pending = false;    // a rising edge was seen and has not been spent on a DLSS-G evaluate yet
+unsigned long long g_cut_taken = 0ull;   // resets actually sent because of it
 mgpu::fgpace::display_gate g_dgate;        // bridge thread (record)
 LARGE_INTEGER g_dgate_t{};                 // bridge thread: the previous evaluated frame's time
 unsigned long long g_dgate_real_only = 0ull;   // bridge thread: evaluated frames shown as the real frame alone because of it
@@ -275,6 +281,8 @@ bool read_keys(int &framegen, unsigned long long &app_id)
         g_panel_own.store(0, std::memory_order_relaxed);   // R392: a new arm reads the file again
         const char *dc = mgpu::config::find(buf.data(), got, "FGDisplayCheck");   // R395
         g_dcheck.store((dc != nullptr && atoi(dc) == 1) ? 1 : 0, std::memory_order_relaxed);
+        const char *cr = mgpu::config::find(buf.data(), got, "FgCutReset");      // [GUIDE A1 2026-12-03]
+        g_cut_reset.store((cr != nullptr && atoi(cr) == 1) ? 1 : 0, std::memory_order_relaxed);
         const char *wf = mgpu::config::find(buf.data(), got, "FGWarpFill");   // R396: absent = 1
         { const int wv = (wf != nullptr) ? atoi(wf) : 2; g_warp_fill.store((wv == 0 || wv == 1) ? wv : 2, std::memory_order_relaxed); }
         const char *sn = mgpu::config::find(buf.data(), got, "FGMvScaleNow");   // R397
@@ -486,6 +494,24 @@ bool ensure_feature(ID3D12GraphicsCommandList *cl)
                      (unsigned)ri, avail, needs, fir, mfc);
             mgpu::diag::info(line);
         }
+    }
+    // [GUIDE 1.0 L46/L972 2026-12-03] DLSS-G *requires* Hardware-accelerated GPU Scheduling, and nothing in this tree
+    // ever said whether it is on: a machine with it off would run (the snippet does not refuse) and behave oddly, with
+    // no line anywhere to point at. Read once per arm, log-only, no state. HwSchMode is the same key the Settings page
+    // writes: 2 = on, anything else = off (0/1 are the "off" values, absence = never set).
+    {
+        DWORD hws = 0u, hws_bytes = sizeof hws;
+        const LSTATUS ls = RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                                        L"HwSchMode", RRF_RT_REG_DWORD, nullptr, &hws, &hws_bytes);
+        char hw[400];
+        if (ls == ERROR_SUCCESS && hws_bytes == sizeof hws)
+            snprintf(hw, sizeof hw, "[MGPU][R341] HWS (hardware-accelerated GPU scheduling) = %s (HwSchMode=%lu). "
+                     "DLSS-G requires it on (guide 1.0); with it off the feature still runs but its pacing has no "
+                     "hardware queue to lean on.", (hws == 2ul) ? "ON" : "OFF", (unsigned long)hws);
+        else
+            snprintf(hw, sizeof hw, "[MGPU][R341] HWS (hardware-accelerated GPU scheduling): HwSchMode could not be "
+                     "read (status %ld). DLSS-G requires it on (guide 1.0).", (long)ls);
+        mgpu::diag::info(hw);
     }
     NVSDK_NGX_Parameter *p = g_params;
     p->Set("CreationNodeMask", 1u);
@@ -1071,6 +1097,7 @@ bool arm(const arm_info &i)
     g_r378_said.store(false, std::memory_order_relaxed);   // R378
     g_r379_prev_f = 0ull;   // R379
     g_carry_el = 0.0f; g_carried = 0ull;   // R384
+    g_cut_prev = false; g_cut_pending = false; g_cut_taken = 0ull;   // [GUIDE A1] FgCutReset
     g_ah_mode_was = 0; g_ah_hist_game = 0ull; g_ah_said_cq = g_ah_said_ext = g_ah_said_up = false;   // R399
     g_jump_pairs = 0ull; g_gc_marks.store(0ull); g_gc_free.store(0ull);   // R400
     g_ph_pairs = g_ph_nofit = 0ull; g_ph_said = false; g_ph_refused = false;   // R401
@@ -1138,12 +1165,33 @@ bool arm(const arm_info &i)
              (double)g_fov, (double)g_near, (double)g_far, g_invert ? 1 : 0, g_pace ? 1 : 0,
              g_gen == 3 ? "FSR frame-generation context" : (g_gen == 5 ? "forward warp pass" : "DLSS-G feature"));   // R380 / R396: the last argument; "DLSS-G feature" with FrameGen=4, as before
     mgpu::diag::info(l);
+    if (g_cut_reset.load(std::memory_order_relaxed) != 0)
+    {   // [GUIDE A1 2026-12-03] stated at arm, so a run says which rule decides DLSSG.Reset instead of leaving it in code
+        mgpu::diag::info("[MGPU][R341] FgCutReset=1: the title's own history reset (its scene feature's DLSS.Reset) is merged into "
+                         "DLSSG.Reset - one reset per rising edge. The frame-number gap rule stays as well. Absent: only the gap rule.");
+    }
     return true;
 }
 
 bool on()
 {
     return g_on.load(std::memory_order_relaxed);
+}
+
+// [GUIDE A1 2026-12-03] FgCutReset. See fg_gpu1.hpp. Both are bridge-thread calls.
+bool cut_reset_on()
+{
+    return g_cut_reset.load(std::memory_order_relaxed) != 0;
+}
+
+void cut_declared(bool reset_declared)
+{
+    if (reset_declared)
+    {
+        if (!g_cut_prev) g_cut_pending = true;   // a rising edge: ONE reset, however long the title holds it high
+        g_cut_prev = true;
+    }
+    else g_cut_prev = false;
 }
 
 // R395, bridge thread, once per evaluated neural frame. Returns 0 (no say yet / display period not known),
@@ -1505,6 +1553,17 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         if (r400_jump) ++g_jump_pairs;
         const bool reset = (g_last_fid == 0ull) || (fid != g_last_fid + 1ull) || r400_jump;
         g_last_fid = fid;
+        // [GUIDE A1 2026-12-03] FgCutReset=1: the title declared a history reset (a cut, a teleport, a resolution
+        // change) and we have not spent it yet. Merge it into this evaluate's DLSSG.Reset, so the generator drops the
+        // motion history across the cut instead of interpolating through it. Absent key: one relaxed load, and
+        // g_cut_pending is never set (cut_declared() is not called), i.e. the line above is the whole rule, as before.
+        bool reset_now = reset;
+        if (g_cut_reset.load(std::memory_order_relaxed) != 0 && g_cut_pending)
+        {
+            g_cut_pending = false;
+            reset_now = true;
+            ++g_cut_taken;
+        }
         // R373: in-between frames wanted for this pair. 1 (FGMulti absent) = the 0.5.1 call, 1 of 1.
         unsigned r373_n = g_mult.load(std::memory_order_relaxed) - 1u;
         if (g_mfc_max != 0u && r373_n > g_mfc_max) r373_n = g_mfc_max;   // the driver's ceiling when it reports one (0 = not reported: try)
@@ -1532,9 +1591,10 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             r373_n = (st.fill_n < 1u) ? 1u : st.fill_n;
         }
         // R379: the game's camera across this pair (previous evaluated frame -> this one). FGCamera absent: one
-        // relaxed load and the null pointer, i.e. the 0.5.1 call.
+        // relaxed load and the null pointer, i.e. the 0.5.1 call. [GUIDE A1] A cut frame is a reset in every sense
+        // above (the pair's camera means nothing across it), so reset_now is the test here, not reset.
         mgpu::slcam::camera r379_cam;
-        const bool r379_have = mgpu::slcam::on() && !reset && mgpu::slcam::pair(g_r379_prev_f, f, r379_cam);
+        const bool r379_have = mgpu::slcam::on() && !reset_now && mgpu::slcam::pair(g_r379_prev_f, f, r379_cam);
         const mgpu::slcam::camera *const r379_p = r379_have ? &r379_cam : nullptr;
         g_r379_prev_f = f;
         if (g_gen == 3)
@@ -1543,7 +1603,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             unsigned fn = r373_n > 3u ? 3u : r373_n;
             while (fn > 1u && st.genx[fn - 2u] == nullptr) --fn;   // only as many as the arm made textures for
             ID3D12Resource *const outs[3] = { st.gen, st.genx[0], st.genx[1] };
-            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset, r379_p);
+            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset_now, r379_p);
             ++g_evals;
             if (rc != 0u)
             {
@@ -1554,7 +1614,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
                 mgpu::diag::error(l);
                 if (g_errors >= 3ull) { g_on.store(false, std::memory_order_release); g_failed = true; }
             }
-            else if (!reset) { st.has_gen = true; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
+            else if (!reset_now) { st.has_gen = true; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
         }
         else
         {   // ---- FrameGen=4: the DLSS-G evaluates, unchanged ----
@@ -1562,10 +1622,10 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         // N of N. Only for the plain 2x pair (FGMulti 2, no FGFill, not a reset). Key absent: one relaxed load and the
         // 0.5.1 call, 1 of r373_n.
         unsigned r401_c = r373_n, r401_i = 1u;
-        bool r401_reset = reset;
+        bool r401_reset = reset_now;
         {
             const int r401_ph = g_phase.load(std::memory_order_relaxed);
-            if (r401_ph != 0 && r373_n == 1u && r391_mode == 0 && !reset && !g_ph_refused)
+            if (r401_ph != 0 && r373_n == 1u && r391_mode == 0 && !reset_now && !g_ph_refused)
             {
                 const unsigned want = (r401_ph == 67) ? 2u : 3u;
                 if (g_mfc_max != 0u && want > g_mfc_max)
@@ -1612,7 +1672,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             mgpu::diag::error(l);
             if (g_errors >= 3ull) { g_on.store(false, std::memory_order_release); g_failed = true; }
         }
-        else if (!reset)   // a reset frame has no history: real only
+        else if (!reset_now)   // a reset frame has no history: real only
         {
             st.has_gen = true; ++g_made; st.gen_n = 1u;
             if (r401_i != 1u) { st.phase = (float)r401_i / (float)(r401_c + 1u); ++g_ph_pairs; }   // R401
@@ -1761,6 +1821,14 @@ bool handoff(float r, float g, float b)
                  g_gen, n, g_made, g_pres_gen.load(), g_pres_real.load(), g_dropped.load(), g_busy_skips, g_nomv, g_errors,
                  g_half_n ? g_half_sum / g_half_n : 0.0, g_ema_ms);
         mgpu::diag::info(l);
+        if (g_cut_reset.load(std::memory_order_relaxed) != 0)
+        {   // [GUIDE A1 2026-12-03] its own line (schema is added to, never renamed): how many of the resets the
+            // generator saw came from the title's own declaration rather than from a gap in our frame numbering.
+            char lc[300];
+            snprintf(lc, sizeof lc, "[MGPU][R341] FgCutReset=1 after %llu handoffs: the title declared a history reset and it was "
+                     "sent as DLSSG.Reset %llu time(s).", n, g_cut_taken);
+            mgpu::diag::info(lc);
+        }
         if (g_ah_seats != 0ull) r399_line("after", n);   // R399
         if (g_phase.load(std::memory_order_relaxed) != 0 || g_ph_pairs != 0ull)
         {   // R401
