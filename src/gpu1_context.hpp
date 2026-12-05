@@ -549,6 +549,9 @@ struct ui_state
     unsigned nrs_work_w = 0, nrs_work_h = 0, nrs_native_w = 0, nrs_native_h = 0;
     float  nrs_gain = 1.0f, nrs_sharpness = 0.0f, nrs_color = 1.0f;
     unsigned nrs_mode = 1;
+    // 2026-12-05: the scRGB colour bridge's white point (NrHdrScrgb=1 only).
+    bool   nr_hdr_on = false;
+    float  nr_hdr_white_nits = 203.0f;
     double nrs_probe_d = -1.0;                            // last mean|composite-native|
     unsigned long long nrs_rebuilds = 0;
     double since_rebuild_ms = -1.0;
@@ -658,6 +661,9 @@ void ui_nrs_stage(float scale);
 // These are read by the very next dispatch, so they need no rebuild; they are written back
 // to the ini so a panel change survives the next launch.
 void ui_nrs_set(int which, float v);
+// 2026-12-05: the scRGB colour bridge's white point, live. Clamped 80..1000 nits;
+// writes NrHdrWhiteNits so the next launch keeps it. No feature rebuild.
+void ui_set_nr_hdr_white_nits(float v);
 // Pass count, live. Every NGX feature handle is created at arm time, so this is
 // only a count change - nothing is created or destroyed, and it takes effect on
 // the next consumed frame. Clamped to 1..max_passes.

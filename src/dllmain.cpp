@@ -146,6 +146,7 @@
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
 #include "sl_camera.hpp"  // R379: the game's camera block for frame generation from slSetConstants, off unless FGCamera=1
 #include "xess_fg.hpp"    // XeSS-FG on the neural card: the unload tail calls release/disarm
+#include "kcd2hdr.hpp"    // 2026-12-05: operator-approved KCD2 HDR10 one-byte quirk, default off
 #include "alt_ffx_hook.hpp"  // R381: N01950's FidelityFX hook as the FSR contract route, off unless FfxHook=1
 #include "alt_ngx_hook.hpp"  // R377: N01950's inline NGX hook as an alternative route, off unless NgxHook=1
 #include "depth_src.hpp"  // R376: the game's own depth as a lane source, off unless DepthSource=1|2|3
@@ -197,6 +198,9 @@ namespace mgpu
 // once, on the real render device.
 static void on_init_device(reshade::api::device *device)
 {
+    // 2026-12-05: retry the KCD2 HDR10 quirk if WHGame.dll was not loaded at
+    // DllMain. Idempotent; off unless Kcd2Hdr10=1.
+    mgpu::kcd2hdr::apply_if_requested();
     // Every device event is logged; the first d3d12 one also captures the
     // provisional game LUID and builds the adapter table. No selection
     // here - brief rule 2 defers it to the swapchain-derived game LUID
@@ -392,6 +396,10 @@ static void r353_note_colour_space(reshade::api::swapchain *swapchain)
 
 static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
+    // 2026-12-05: last retry for the KCD2 HDR10 quirk (idempotent; off unless
+    // Kcd2Hdr10=1). If the game's HDR callback already ran, this is too late;
+    // the log says so and a restart is required.
+    mgpu::kcd2hdr::apply_if_requested();
     // D2.0: journal and stall watch read their keys once, here (never in
     // DllMain). Off: one ini read each, then one load.
     mgpu::lq::rearm();   // a new game device after a destroy_device in the same load
@@ -4627,6 +4635,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             OutputDebugStringA("[MGPU][T1] register_addon failed");
             break;
         }
+        // 2026-12-05: KCD2 HDR10 quirk. Must run before the game's r_HDROutput
+        // callback chooses scRGB; this is the earliest point the add-on gets.
+        // Off unless Kcd2Hdr10=1; exact WHGame.dll signature only.
+        mgpu::kcd2hdr::apply_if_requested();
         reshade::log::message(reshade::log::level::info,
             "[MGPU][T1] MGPU Bridge add-on registered - stock ReShade, add-on API version "
             MGPU_STR(RESHADE_API_VERSION));

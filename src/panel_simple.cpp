@@ -55,6 +55,7 @@
 #include <reshade.hpp>          // the ImGui wrappers (function table), as everywhere else
 #include "gpu1_context.hpp"     // ui_ini_read / ui_ini_write / ui_nrs_* / ui_read
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
+#include "nrhdr.hpp"            // 2026-12-05: the scRGB bridge's live white point
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
 #include "fg_gpu1.hpp"          // [G/0.6.0] mgpu::fg::on() - this build only runs the author's FG module (FgOurs=0)
 #include "xess_fg.hpp"          // [HOT 2026-11-29] the XeSS live switch (on/off + SetNumInterpolatedFrames)
@@ -511,6 +512,23 @@ namespace mgpu::psimple
             if (ImGui::RadioButton(L("ui.residual", "residual", "nrs_mode1").c_str(), mo == 1)) mgpu::gpu1::ui_nrs_set(3, 1.0f);
             ImGui::SameLine();
             if (ImGui::RadioButton(L("ui.direct", "direct", "nrs_mode0").c_str(), mo == 0)) mgpu::gpu1::ui_nrs_set(3, 0.0f);
+        }
+
+        // 2026-12-05: the scRGB colour bridge's white point. 203 = BT.2408's SDR
+        // reference white (the general default); 80 = scene/1.0, the diagnostic
+        // "no white-point scaling" arm. Live: the next frame uses it.
+        void row_nrhdr_white()
+        {
+            mgpu::gpu1::ui_state st;
+            mgpu::gpu1::ui_read(st);
+            if (!st.nr_hdr_on) { ImGui::TextDisabled("HDR colour bridge off (not scRGB, or NrHdrScrgb=0)"); return; }
+            float v = st.nr_hdr_white_nits;
+            ImGui::SetNextItemWidth(190.0f);
+            if (ImGui::SliderFloat("##nrhdr_white", &v, 80.0f, 1000.0f, "%.0f nits"))
+                mgpu::gpu1::ui_set_nr_hdr_white_nits(v);
+            ImGui::SameLine();
+            if (ImGui::SmallButton(L("ui.default", "default", "nrhdr_white").c_str()))
+                mgpu::gpu1::ui_set_nr_hdr_white_nits(203.0f);
         }
 
         // ---- R330: the rows a player may also want, all live setters ----
@@ -1208,6 +1226,7 @@ namespace mgpu::psimple
             row("nrs.colour", "colour strength",&row_nrs_colour);
             row("nrs.resdepth", "silhouette guard", &row_nrs_resdepth);   // [OURS] live NRScaleResolveDepth
             row("nrs.mode",   "mode",           &row_nrs_mode);
+            row("nrhdr.white", "HDR white point (nits)", &row_nrhdr_white);   // 2026-12-05
             // R330: nrs1.on is the author's "Pass 1 scale (NRS)" On/Off radio, nrs.scale is the live
             // slider under "Neural scale (our own path)". BOTH already exist in 0.4.0 and both write
             // NRScale, so they are one control: the simple panel exposes a single slider and accepts

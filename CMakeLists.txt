@@ -55,6 +55,13 @@ add_library(mgpu_bridge SHARED
     # gpu1_context hands it D3D12 objects. OFF unless NRInput16=4 is in
     # mgpu.ini: no texture, no kernel, no extra pass.
     src/nr16.cpp
+    # 2026-12-05: the scRGB/linear-HDR colour bridge around DLSS-NR. No
+    # gpu1_context type; gpu1_context hands it D3D12 objects. OFF unless
+    # NrHdrScrgb=1 is in mgpu.ini: no texture, no kernel, no extra pass.
+    src/nrhdr.cpp
+    # 2026-12-05: the operator-approved KCD2 HDR10 one-byte quirk. Off unless
+    # Kcd2Hdr10=1; exact WHGame.dll signature only; in-memory, never on disk.
+    src/kcd2hdr.cpp
     # R316: the residual pass module (private test). No gpu1_context type;
     # gpu1_context hands it D3D12 objects and the NGX parameter block. OFF
     # unless ResidualPass=1|2 is in mgpu.ini: no texture, no kernel, no extra pass.

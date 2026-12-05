@@ -58,6 +58,7 @@
 #include "producer_diag.hpp"     // R300g1 (Dom, T1.16)
 #include "producer_gpu_timers.hpp"   // R300h (Dom, T1.16)
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
+#include "nrhdr.hpp"      // 2026-12-05: scRGB/linear-HDR colour bridge. Off unless NrHdrScrgb=1
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
@@ -12956,6 +12957,22 @@ namespace
         return (v == 0) ? 0 : 1;
     }
 
+    // 2026-12-05: the XeSS-FG format gate, product default = auto.
+    //   2 (absent or "auto") -> gate fmt 10 (scRGB) automatically
+    //   1                    -> gate fmt 10 (explicit)
+    //   0                    -> do NOT gate (the old, crashing behaviour; only for a
+    //                           controlled "without the gate" arm)
+    // A fmt 24/28 chain is never gated: the library supports those.
+    int xfg_gate_mode()
+    {
+        char buf[INI_BYTES];
+        if (!ini_slurp(buf, sizeof buf)) return 2;
+        const char *k = ini_find(buf, "XeFgFormatGate");
+        if (k == nullptr) return 2;
+        if (*k == 'a' || *k == 'A') return 2;
+        return (atoi(k) != 0) ? 1 : 0;
+    }
+
     // R290 (0.3.1). DepthHoldMax = seconds the arm waits for the game's depth
     // before it may arm without depth (only on evidence - see the hold). Absent
     // or empty = 180. 0 (or negative) = no bound, the 0.2.4 / 0.3.0 hold.
@@ -13407,6 +13424,7 @@ namespace {
         if (s.ds_rs   != nullptr) { s.ds_rs->Release();   s.ds_rs   = nullptr; }
         if (s.ds_heap != nullptr) { s.ds_heap->Release(); s.ds_heap = nullptr; }
         mgpu::nr16::release();   // R208: same point, same reason
+        mgpu::nrhdr::release();  // 2026-12-05: the scRGB colour bridge's textures and PSO
         mgpu::residual::release();   // R316: same point, same reason
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
@@ -15390,6 +15408,18 @@ namespace
         s.nrs_color_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         s.nrs_out_state   = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         if (!nrs_alloc(s.nrs_dev, s, line, cap)) return false;
+        // 2026-12-05: the colour bridge's work-sized textures are built once at arm. A live
+        // NRScale change makes them the wrong size; it goes OFF rather than rebuilding textures
+        // the GPU may still hold. Restart to get it back - and the linear path is the old one.
+        if (mgpu::nrhdr::armed() && !mgpu::nrhdr::ready(s.nrs_w, s.nrs_h))
+        {
+            char nrl[300];
+            snprintf(nrl, sizeof nrl,
+                     "[MGPU][NRHDR] NRScale changed after the colour bridge armed "
+                     "(work=%ux%u) - the bridge is OFF until restart; the model is fed "
+                     "the caller's linear values, as before.", s.nrs_w, s.nrs_h);
+            mgpu::diag::warn(nrl);
+        }
         snprintf(line, cap,
                  "[MGPU][OURS][NRS] LIVE scale -> work %ux%u: scratch resized, FEATURE UNTOUCHED "
                  "(no NGX call, no rebuild, nothing to leak)", s.nrs_w, s.nrs_h);
@@ -15846,10 +15876,14 @@ namespace
     // anchor, depth is the native depth buffer (may be null - the bytecode takes
     // a has_depth flag), and native_out is where the frame's final image goes.
     static void nrs_dispatch_res(stream_state &s, ID3D12Resource *native_color,
-                                 ID3D12Resource *native_out, ID3D12Resource *depth, unsigned pi)
+                                 ID3D12Resource *native_out, ID3D12Resource *depth, unsigned pi,
+                                 ID3D12Resource *small_in = nullptr,
+                                 ID3D12Resource *small_out = nullptr)
     {
+        if (small_in == nullptr)  small_in  = s.nrs_color;   // 2026-12-05: the colour bridge can
+        if (small_out == nullptr) small_out = s.nrs_out;     // hand decoded (linear) copies here
         if (s.nl == nullptr || s.nrs_heap == nullptr || native_color == nullptr ||
-            native_out == nullptr || s.nrs_color == nullptr || s.nrs_out == nullptr)
+            native_out == nullptr || small_in == nullptr || small_out == nullptr)
             return;
         if (pi >= stream_state::MAX_PASSES) pi = 0u;
         const DXGI_FORMAT fmt = (DXGI_FORMAT)s.format;
@@ -15874,9 +15908,9 @@ namespace
         cpu.ptr += (SIZE_T)(8u * pi + 2u) * s.nrs_inc;   // R365: this pass's range, resolve slots 2..6
         D3D12_GPU_DESCRIPTOR_HANDLE gpu = s.nrs_heap->GetGPUDescriptorHandleForHeapStart();
         gpu.ptr += (UINT64)(8u * pi + 2u) * s.nrs_inc;
-        nrs_make_srv(s.nrs_dev, s.nrs_color, cpu, fmt);                                  // t0
+        nrs_make_srv(s.nrs_dev, small_in, cpu, fmt);                                     // t0
         D3D12_CPU_DESCRIPTOR_HANDLE h1 = cpu; h1.ptr += s.nrs_inc;
-        nrs_make_srv(s.nrs_dev, s.nrs_out, h1, fmt);                                     // t1
+        nrs_make_srv(s.nrs_dev, small_out, h1, fmt);                                     // t1
         D3D12_CPU_DESCRIPTOR_HANDLE h2 = cpu; h2.ptr += 2u * s.nrs_inc;
         nrs_make_srv(s.nrs_dev, native_color, h2, fmt);                                  // t2
         D3D12_CPU_DESCRIPTOR_HANDLE h3 = cpu; h3.ptr += 3u * s.nrs_inc;
@@ -16627,7 +16661,12 @@ namespace
                                  "(nr_final is presented as before).");
             }
         }
-        if (SUCCEEDED(h)) h = make_buf(ndev, 1024, D3D12_HEAP_TYPE_READBACK, &s.nr_read);
+        // P1 2026-12-05: the 64x4 liveness sample is 8 B/px on an FP16 chain (fmt 10), so the
+        // readback buffer and the footprint's RowPitch must follow the format. 1024 / 256 were
+        // the 4 B/px numbers and made CopyTextureRegion reject the footprint on scRGB (KCD2 HDR):
+        // [HDRD] RECORDING FAILED at list Close hr=0x80070057, every frame, no picture at all.
+        if (SUCCEEDED(h)) h = make_buf(ndev, (UINT64)64ull * 4ull * (UINT64)bpp_of((unsigned)nrfmt),
+                                       D3D12_HEAP_TYPE_READBACK, &s.nr_read);
         // R338 (StrobeCalib=1 only): the two 64x64 boxes, output and input, one readback. A failure turns the
         // calibrator off and never fails the arm.
         if (SUCCEEDED(h) && s.sc_on != 0u && s.width >= 64u && s.height >= 64u)
@@ -16652,6 +16691,11 @@ namespace
         // R208: the FP16 input path. Reads NRInput16 itself; a failure here
         // leaves it off and never fails the arm.
         if (SUCCEEDED(h)) { (void)mgpu::nr16::arm(ndev, s.width, s.height); s.n16_ini_ok = true; }
+        // 2026-12-05: the scRGB/linear-HDR colour bridge around the NRS path. Reads
+        // NrHdrScrgb itself and refuses every format but R16G16B16A16_FLOAT, so a 4 B/px
+        // run never allocates a texture. A failure here leaves it off and never fails the arm.
+        if (SUCCEEDED(h) && s.nrs_on)
+            (void)mgpu::nrhdr::arm(ndev, s.width, s.height, s.nrs_w, s.nrs_h, (unsigned)nrfmt);
         // R316: the residual pass module. Reads its own keys (ResidualPass=1|2 ...); absent =
         // nothing built. Handed R299's verdict so one residual path runs at a time (theirs
         // wins), and the table's render size for ResidualRender=1 (R318). Never fails the arm.
@@ -16883,7 +16927,11 @@ namespace
         s.nr_fp.Footprint.Width = 64;
         s.nr_fp.Footprint.Height = 4;
         s.nr_fp.Footprint.Depth = 1;
-        s.nr_fp.Footprint.RowPitch = 256;
+        // P1 2026-12-05: was the literal 256 (64 px x 4 B). On fmt 10 a row is 64 x 8 = 512, and a
+        // smaller RowPitch than the format needs is an invalid placed footprint (E_INVALIDARG at
+        // Close, not at the copy). bpp_of() is 4 for every 4 B/px format, so 24/26/28/29/87/88 stay
+        // byte-for-byte on the old value.
+        s.nr_fp.Footprint.RowPitch = 64u * bpp_of((unsigned)s.nr_fp.Footprint.Format);
 
         // CreateFeature records init work into the list it is handed, and that
         // work must execute before anything it touched is released - P1.0's
@@ -17116,7 +17164,6 @@ namespace
                               "the stream.");
             return false;
         }
-        // P8.1. LEFT NULL ON PURPOSE, and this is a fix rather than a
         // tidy-up. This used to point at tex_out or tex_pong the moment the
         // handles existed - before any evaluate had run and while both
         // textures still held undefined memory. stream_present_source would
@@ -17440,7 +17487,28 @@ bool present_resize(UINT src_w, UINT src_h, int mode, DXGI_FORMAT src_fmt)   // 
     // 2b-1: enable_generation=false. The proxy takes the chain over and stays in
     // passthrough - the picture must match the plain chain exactly. Generation
     // is the next arm, and it needs the guides tagged first.
-    if (SUCCEEDED(rb) && !mgpu::xess_fg::handover_live() && mgpu::xess_fg::handover_enabled() && queue != nullptr)
+    // 2026-12-05: XeSS-FG's library refuses an FP16/scRGB chain (InitFromSwapChain -4) and the
+    // failure path takes the process down about 50 ms later. The gate is AUTO by default:
+    // fmt 10 is not handed over; fmt 24/28 is. XeFgFormatGate=0 restores the old (crashing)
+    // behaviour and exists only for the controlled "without the gate" arm.
+    const int xfg_gate_mode_v = xfg_gate_mode();
+    const bool xfg_fmt_gate = (want_fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) &&
+                              (xfg_gate_mode_v != 0);
+    if (xfg_fmt_gate && !mgpu::xess_fg::handover_live())
+    {
+        static bool xfg_fmt_said = false;
+        if (!xfg_fmt_said)
+        {
+            xfg_fmt_said = true;
+            char xl[320];
+            snprintf(xl, sizeof xl,
+                     "[MGPU][XFG] format %d is FP16/scRGB; XeSS-FG cannot take this chain - "
+                     "handover NOT armed (XeFgFormatGate=%s). The stream stays 1x.",
+                     (int)want_fmt, (xfg_gate_mode_v == 2) ? "auto" : "1");
+            mgpu::diag::warn(xl);
+        }
+    }
+    if (SUCCEEDED(rb) && !xfg_fmt_gate && !mgpu::xess_fg::handover_live() && mgpu::xess_fg::handover_enabled() && queue != nullptr)
     {
         IDXGISwapChain3 *proxy3 = nullptr;
         if (mgpu::xess_fg::handover_arm(queue, sc, buf_w, buf_h, want_fmt,
@@ -21085,6 +21153,9 @@ void ui_read(ui_state &out)
     out.nrs_native_w = s.width; out.nrs_native_h = s.height;
     out.nrs_gain = s.nrs_gain; out.nrs_sharpness = s.nrs_sharpness;
     out.nrs_color = s.nrs_color_strength; out.nrs_mode = s.nrs_mode;
+    // 2026-12-05: the scRGB colour bridge's live white point (atomic; no stream lock needed).
+    out.nr_hdr_on = mgpu::nrhdr::armed();
+    out.nr_hdr_white_nits = mgpu::nrhdr::white_nits();
     out.nrs_probe_d = s.nrs_probe_last;
     out.nrs_rebuilds = s.nrs_rebuilds;
     {
@@ -21366,6 +21437,27 @@ void ui_nrs_set(int which, float v)
     const char *key = (which == 0) ? "NRDetailGain" : (which == 1) ? "NRSharpness"
                     : (which == 2) ? "NRColorStrength" : (which == 3) ? "NRMode" : nullptr;
     if (key != nullptr) (void)ui_ini_write_float(key, v);   // persists: panel and ini cannot drift
+}
+
+// 2026-12-05: the scRGB colour bridge's white point, live. The proxy and the
+// decode use it on the very next frame; nothing is rebuilt. 203 = BT.2408's SDR
+// reference white; 80 = scene/1.0 (the diagnostic "no white-point scaling" arm).
+void ui_set_nr_hdr_white_nits(float v)
+{
+    if (v < 80.0f) v = 80.0f;
+    if (v > 1000.0f) v = 1000.0f;
+    mgpu::nrhdr::set_white_nits(v);   // atomic, read by the next encode/decode
+    static int last_written = -1;      // the slider fires every frame; write once per whole nit
+    const int whole = (int)(v + 0.5f);
+    if (whole == last_written) return;
+    last_written = whole;
+    (void)ui_ini_write_float("NrHdrWhiteNits", v);
+    char l[240];
+    snprintf(l, sizeof l,
+             "[MGPU][NRHDR] white point live -> %.0f nits (scene/%.4f). The next frame uses it; "
+             "the model's history may take a few frames to re-converge.",
+             (double)v, (double)(v / 80.0f));
+    mgpu::diag::info(l);
 }
 
 void ui_set_tuning(bool on)
@@ -30203,6 +30295,9 @@ void stream_poll()
                                     !vr_c && !vr_wh && !nr16_on &&
                                     ew == s.width && eh == s.height &&
                                     s.nrs_color != nullptr && s.nrs_out != nullptr;
+                    // One decision for both halves of the frame: the pre-evaluate block chooses the
+                    // downsample source, the post-evaluate block chooses the composite inputs.
+                    const bool hdr_bridge = nrs_here && mgpu::nrhdr::ready(s.nrs_w, s.nrs_h);
                     ID3D12Resource *nrs_anchor = nullptr;
                     float nrs_mvx0 = 1.0f, nrs_mvy0 = 1.0f;
                     if (nrs_here)
@@ -30220,9 +30315,19 @@ void stream_poll()
                                 mgpu::diag::info(nl);
                             }
                         }
+                        // 2026-12-05: on a linear-HDR (scRGB FP16) chain with NrHdrScrgb=1,
+                        // the model is shown a display-referred proxy (anchor / white point)
+                        // instead of the raw scene-linear frame. The downsample is unchanged;
+                        // only its source texture moves. Decoded copies are bound back below.
+                        ID3D12Resource *nrs_down_src = nrs_anchor;
+                        if (hdr_bridge)
+                        {
+                            mgpu::nrhdr::encode(s.nl, ii, nrs_anchor);
+                            nrs_down_src = mgpu::nrhdr::proxy();
+                        }
                         nrs_to(s, s.nrs_color, &s.nrs_color_state,
                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, false);
-                        nrs_dispatch_down(s, nrs_anchor, pi);   // R365
+                        nrs_dispatch_down(s, nrs_down_src, pi);   // R365
                         // THE WRITE IS NOT VISIBLE UNTIL THIS BARRIER SAYS IT IS. The
                         // snippet reads the colour as an SRV on its own schedule; with
                         // the resource still declared as a UAV it read the allocation's
@@ -30313,6 +30418,19 @@ void stream_poll()
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, false);
                         nrs_to(s, s.nrs_out, &s.nrs_out_state,
                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true);
+                        // 2026-12-05: decode BOTH halves of the model's view back to linear before
+                        // the residual composite. smallInput/smallOutput are then both in the
+                        // anchor's units, so the existing residual math stays exactly as it was -
+                        // no scale constant is reinterpreted, no NRS shader is touched.
+                        ID3D12Resource *nrs_small_in = s.nrs_color;
+                        ID3D12Resource *nrs_small_out = s.nrs_out;
+                        if (hdr_bridge)
+                        {
+                            mgpu::nrhdr::decode_input(s.nl, ii, s.nrs_color);
+                            mgpu::nrhdr::decode_output(s.nl, ii, s.nrs_out);
+                            nrs_small_in = mgpu::nrhdr::linear_input();
+                            nrs_small_out = mgpu::nrhdr::linear_output();
+                        }
                         ID3D12Resource *nrs_depth = nullptr;
                         (void)s.nr_params->Get("DLSSNR.Depth", &nrs_depth);
                         // NRScaleResolveDepth=0: the composite runs without its depth guard, as
@@ -30370,7 +30488,8 @@ void stream_poll()
                         // right to: a failed evaluate leaves the small output stale,
                         // and compositing a stale delta smears the previous frame in.
                         if (er == NVSDK_NGX_Result_Success)
-                            nrs_dispatch_res(s, nrs_anchor, nr_output, nrs_depth, pi);   // R365
+                            nrs_dispatch_res(s, nrs_anchor, nr_output, nrs_depth, pi,
+                                             nrs_small_in, nrs_small_out);   // R365
                         nrs_to(s, s.nrs_out, &s.nrs_out_state,
                                D3D12_RESOURCE_STATE_UNORDERED_ACCESS, true);
                         // Put the caller's binding back, exactly as the proxy does:
@@ -30398,7 +30517,7 @@ void stream_poll()
                         // (2026-10-11 23:31 run: submit ms printed n=600 once and stopped).
                         // 120 evaluates is about two seconds of gameplay - short enough
                         // that no session can fail to produce a reading.
-                        if (s.nrs_probe_ok2 && s.nrs_probe_enable && s.nrs_ev_n > 0ull &&
+                        if (!hdr_bridge && s.nrs_probe_ok2 && s.nrs_probe_enable && s.nrs_ev_n > 0ull &&
                             (s.nrs_ev_n % 240ull) == 0ull)
                         {
                             nrs_probe_collect(s);                 // the pair issued 240 evaluates ago
@@ -30948,6 +31067,15 @@ void stream_poll()
     // xfg_note_mvec above), not here: this block only runs when DLSS-G is armed,
     // and with FrameGen=0 the recorder would hand the tag two nulls - measured
     // 2026-11-29 05:57: every tag skipped, genResult=-14.
+                    if (mgpu::fg::cut_reset_on())
+                    {   // [GUIDE A1 2026-12-03] FgCutReset=1: the title declares its own history reset (its scene
+                        // feature's DLSS.Reset = a cut, a teleport, a resolution change; calibrator.hpp table::reset).
+                        // Transported, not interpreted: the module turns a rising edge into one DLSSG.Reset. One
+                        // relaxed load when the key is absent - no table read, no call, nothing recorded.
+                        mgpu::calibrator::table gct;
+                        const bool gct_ok = mgpu::calibrator::read(gct);
+                        mgpu::fg::cut_declared(gct_ok && (gct.have & mgpu::calibrator::KEY_RESET) != 0u && gct.reset != 0u);
+                    }
                     mgpu::fg::record(s.nl, s.nr_final,
                                                      mvec_here ? s.tex_mvec_r[ii] : (keep_fresh ? s.tex_mvec_keep : nullptr),
                                                      (depth_here && (s.fg_skip_tap == 0u || s.depth_route_kind[slot] == 2u))
@@ -31088,6 +31216,23 @@ void stream_poll()
 
             h = s.nl->Close();
         }
+        // 2026-12-05: the one line that names a failed recording list. Before it the frame was
+        // dropped with no log at all - the 10:27 [HDRD] probe found the 64x4/RowPitch bug this
+        // way. Silent on a healthy run, so the test matrix's "[HDRD] = 0" means something.
+        if (FAILED(h))
+        {
+            static std::atomic<unsigned> hdrd_rec{0};
+            const unsigned hn = hdrd_rec.fetch_add(1u, std::memory_order_relaxed);
+            if (hn < 5u || (hn % 1000u) == 0u)
+            {
+                char hd[340];
+                snprintf(hd, sizeof hd,
+                         "[MGPU][HDRD] RECORDING FAILED: hr=0x%08X f=%llu fmt=%d consumed=%llu "
+                         "fence=%llu - the frame is abandoned (no seal read, no neural output).",
+                         (unsigned)h, f, (int)s.format, s.consumed, s.nf_value);
+                mgpu::diag::error(hd);
+            }
+        }
         if (SUCCEEDED(h))
         {
             // R26. A QUEUE wait, not a list command, and it must be issued
@@ -31176,7 +31321,25 @@ void stream_poll()
                 }
             }
         }
-        if (FAILED(h)) { if (mgpu::t119::perf_active()) mgpu::perf::job_abort(); s.consumed = f; continue; }   // R300e1
+        if (FAILED(h))
+        {
+            // 2026-12-05: this used to count the frame as consumed and say nothing. The [HDRD]
+            // line is the detector; the silent-consumption defect itself is still open (see the
+            // audit report D4) - this only makes it visible.
+            static std::atomic<unsigned> hdrd_ab{0};
+            const unsigned an = hdrd_ab.fetch_add(1u, std::memory_order_relaxed);
+            if (an < 5u || (an % 1000u) == 0u)
+            {
+                char ha[300];
+                snprintf(ha, sizeof ha,
+                         "[MGPU][HDRD] FRAME ABANDONED: hr=0x%08X f=%llu fmt=%d (counted consumed, "
+                         "no seal read).", (unsigned)h, f, (int)s.format);
+                mgpu::diag::error(ha);
+            }
+            if (mgpu::t119::perf_active()) mgpu::perf::job_abort();
+            s.consumed = f;
+            continue;
+        }   // R300e1
 
         // D1: one checker, two callers. See seal_consume.
         seal_consume(s, f, slot, run_nr, use_cq, ii);
