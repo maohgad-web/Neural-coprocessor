@@ -1,0 +1,228 @@
+# Neural Coprocessor / MGPU Bridge
+
+**Run DLSS Neural Rendering on a second GPU while the first GPU renders the game.**
+
+**English** | **[简体中文](README.md)**
+
+![release](https://img.shields.io/badge/release-hdr--20261205-orange)
+![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+**[Download](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[简体中文](README.md)** · **[HDR note](#hdr-support-matrix)** · **[Full 0.6.0 delta](#what-is-different-from-060)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+
+> **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
+
+---
+
+## 2026-12-05 — what was actually proven
+
+**scRGB linear HDR (FP16, `dxgi=10`) games can now run NR with a display-referred colour bridge. They still cannot run XeSS frame generation on scRGB.**
+
+If you want **HDR and XeSS-FG at the same time**, there are only two options:
+
+1. **Find an HDR10 output path built into the game**, like KCD2's `r_HDRPipeline=2`. Switch the game to **HDR10 (`fmt24` / `R10G10B10A2` / PQ)**; only then can XeSS-FG take over. KCD2's own `r_HDROutput` callback overwrites `r_HDRPipeline=2` from `user.cfg`, so this build provides an optional, default-off, one-byte in-memory quirk for one exact `WHGame.dll` build (`Kcd2Hdr10=1`).
+2. **Give up HDR in that game** and use XeSS-FG in SDR.
+
+This is not our gate and not a driver bug. The DLSS Frame Generation and XeSS-FG developer guides both state that HDR is supported only as **HDR10 / `R10G10B10A2_UNORM` / BT.2100**, not FP16 / scRGB. XeSS-FG's guide says it verbatim:
+
+> *"XeSS-FG provides support for HDR displays with the `R10G10B10A2_UNORM` pixel format. … must be in HDR10 / BT.2100 color space."*
+>
+> *"Please note that XeSS-FG does not support the FP16 HDR format and scRGB color space."*
+
+`XeFgFormatGate=auto` therefore falls back to **1× on `fmt10`** — stable, no crash, no generated frames. It does not "fix" scRGB for FG.
+
+---
+
+## HDR support matrix
+
+| Game output | NR (colour bridge) | XeSS frame generation | Notes |
+|---|---|---|---|
+| **SDR** (`fmt28` etc.) | not needed | **yes** | unchanged |
+| **HDR10** (`fmt24`, `R10G10B10A2` / PQ) | not needed; the model sees PQ code values | **yes** | RE4 verified; recommended HDR + FG path |
+| **scRGB linear HDR** (`fmt10`, FP16) | **yes** (automatic bridge) | **no** | XeSS-FG only accepts HDR10; gate falls back to 1× |
+| **scRGB + built-in HDR10 path** (KCD2 `r_HDRPipeline=2`) | output becomes `fmt24`; bridge turns off | **yes** | KCD2 needs `Kcd2Hdr10=1` (exact build, in-memory quirk) |
+| **scRGB, no HDR10 path** | yes | no | choose HDR without FG, or SDR with FG |
+
+**How to tell:** look at `[P9.0] … dxgi=` in `ReShade.log`. `10` = scRGB FP16, `24` = HDR10, `28` = SDR. Do not guess from the game's menu.
+
+---
+
+## What this is
+
+MGPU Bridge is a **ReShade add-on** (`.addon64`, log prefix `[MGPU]`), not a driver, not a game patch, and not SLI. The game finishes a frame; the add-on sends it to a second GPU for DLSS Neural Rendering and brings the result back for composition. It does not modify game files and does not require native DLSS support in the game.
+
+**Two baselines:** upstream **0.6.0** is the starting point. `pr/060-xess-fg` is **not** "0.6.0 + an HDR patch". On top of clean 0.6.0 it first ported the four 0.5.1 lanes (vectors / depth / the game's own FG / depth carry), then added the window, panel, live-rate and R301 work, then XeSS-FG, and only then the HDR work. As of 2026-12-05, `0.6.0..HEAD` is **19 commits, 52 files, about +13.2k/−0.8k lines (including docs)**.
+
+---
+
+## What is different from 0.6.0
+
+> 0.6.0's existing features (camera responsiveness, DLSS-G stability, dynamic mode, the path-tracing workaround, FSR FG, presets, VSync, launcher) are still there. The table below lists only what this branch **adds or changes**.
+
+### Summary
+
+| Subsystem | 0.6.0 | This branch (`pr/060-xess-fg`) | Keys / visibility | Evidence |
+|---|---|---|---|---|
+| **Vector lane** | basic path; provider label / merge / keep incomplete | provider label, two binding-path multipliers, merge rule, keep half; `[R78]` refills 5 fields | `MVec=3`, `MVecFunnel`, `MVecContract` | `scale=(1.000,1.000)`, ~45% carried, `[R139b] src=ngx`, fresh+keep=bound |
+| **Depth lane** | no complete depth lane | `same_family` accepts the 4-byte plane inside DXGI 19/20/21 8-byte depth+stencil; four-layer net; per-door refusals | `Depth=1`, `DepthTransport=3/1`, `DepthContract`, `DepthFunnel` | `[R376] copied 962/1200`, `[R63] 100%`, `[R801] decisions=1200` |
+| **Game's own FG** | `SignalAt` parsed only 0/1/2 | `SignalAt=3` conditional door: game FG active → effects-time, otherwise finish_present; `StopReset` | `SignalAt=3` | `[R141o] CONDITIONAL`, `game_fg_active=1`, `[R63] 100%` |
+| **DF-11 depth carry** | door present, `tex_depth_keep` never created (dead) | create/release + `[R809c]` instrument; `DepthCarry=1` | `DepthCarry` | `[R809c] kept/used/stale`, `[R811b] src=carried` |
+| **Window / mouse / foreground** | no Magpie hit-test or foreground follow | layered hit-through window, `DispFollow`, `Ctrl+Alt+F6` peek, `[FG1]` foreground hand-back | `DispHitThrough=1`, `DispFollow`, `DispClickThrough=0` | `[MP3] HIT-THROUGH`, `[R455]`, `[FG1] equal=1` |
+| **Panel / HUD / T5** | panel did not cover the new keys; T5 logged every frame | 6 replacements, 73 rows, zero unknown IDs; T5 down to 23/run; `FgHud` frame-rate HUD | `PanelSimple=1`, `FgHud` | `[R330] 73 row(s)`; T5 10,804 → 23 |
+| **Live rate / on-off** | some rate switching; FG on/off not ported | on/off hot switch, 2x–6x, `[GROW]`/`[SHRINK]` allocate/release intermediates | `FGLive`, `XeFGFrames`, `XeFGMaxInterp` | `[R372]` 3x takes effect; `[R341]` grow/shrink MB |
+| **XeSS-FG** | none | Intel FG on the bridge's own chain: hand-over, 2x–6x, per-frame tags, `SetPresentId`, XeLL markers, five-site unlock | `XeFG=1`, `XeFGHandover=1`, `XeFGGen=1`, `XeFGUnlock=3`, `XeFGFrames`, `XeFGMaxInterp=5`, `XeFGSceneThreshold=0.7`, `XeFGGapResetMs=100` | 5× PBZ: 4.95× PresentMon, p50 6.068 ms, 14,336 calls, 0 warnings / 0 errors |
+| **Depth-lane fixes** | n/a | lane format follows the tap, tag uses the common sub-region, a smaller source fits; removed `XeFGGuideCrop`/`DepthCapacity` | none | PBZ `size-rejected=0`, RE4 5× unchanged, zero `PRESENT HOLE` |
+| **R301 adapter selection** | a cloned display adapter could make T2 refuse to arm | kernel PCI address (`D3DKMT_ADAPTERADDRESS`) distinguishes real vs clone; 162-line unit test | none | no refusal with a virtual display present |
+| **FgCutReset / HWS** | none | title's history reset (rising edge) merged into `DLSSG.Reset`; read-only HWS diagnostic | `FgCutReset=1` | `[R341]` reset count; `HWS ON/OFF` |
+| **HDR scRGB** | only followed the game's HDR; broken `fmt10` readback/pitch; model saw linear light | `64×4` pitch fix, sRGB+SoftKnee bridge, auto `NrHdrScrgb`/gate, white-point slider, KCD2 HDR10 quirk | `NrHdrScrgb=auto`, `NrHdrWhiteNits=203`, `XeFgFormatGate=auto`, `Kcd2Hdr10=0/1` | KCD2 scRGB NR; RE4 HDR10+FG; KCD2 HDR10+FG |
+
+### XeSS-FG — the largest addition
+
+- **Where:** `src/xess_fg.cpp` / `xess_fg.hpp`. `InitFromSwapChain` on the bridge's own window chain; per-frame tags for depth / mvec / back-buffer / constants; `SetPresentId` before Present; six XeLL markers; five-site unlock (table from Coldwood1026 / OptiScaler).
+- **Range:** 2x–6x, one panel row off / 2x / 3x / 4x / 5x / 6x. `XeFGMaxInterp=5` is the baked ceiling; `XeFGFrames` is the current step. `XeFGSceneThreshold=0.7` and `XeFGGapResetMs=100` are keys and are printed on the GATE line.
+- **Hard requirement `DcompOverlay=0`:** XeSS-FG needs a real HWND. `DcompOverlay=1` uses a composition chain with no HWND; `InitFromSwapChain` returns `-18`, and the process dies about 9 ms later. `DcompOverlay=0` gives an independent flip chain and is also the VRR / G-Sync path.
+- **Measured:** PBZ 5×, 12,544 presents (the game's own chain: 2,535; PresentMon 4.95×), interval p50 6.068 ms, 14,336 provider calls, 0 warnings / 0 errors, `framesPresented=5`.
+- **Not solved / not measured:** 4×/40 fps high-load switching drops frames (100% Present budget); 5×/30 fps has headroom. 6× is built but untested (KCD2 caps at 30 fps → 180 > 165 Hz). Do not promise "smooth in every scenario".
+
+### Vectors, depth, the game's own FG, depth carry
+
+- **Vectors:** provider label `[R139b] src=ngx`; `[R78]` refills five fields; merge/keep rules; `scale=(1.000,1.000)`, ~45% carried, `bound-fresh + bound-keep = bound`.
+- **Depth:** `same_family` accepts the 4-byte plane inside DXGI 19/20/21 8-byte depth+stencil; `DepthFunnel`/`DepthFollowContract` four-layer net; `[R376b]` splits refusals by door; `[R376] copied 962/1200`, `[R63] 100%`, `[R801] decisions=1200`.
+- **Game's own FG:** `SignalAt=3` conditional door — game FG active → effects-time, inactive → finish_present; `[R141o]` declares it, `game_fg_active=1`; `StopReset`.
+- **DF-11 depth carry:** `DepthCarry=1` creates/releases `tex_depth_keep`; `[R809c] kept/used/stale`, `[R811b] src=carried`. Previously the door existed but the resource was never created — the mechanism was dead; this branch wires it.
+- **Depth-lane fixes:** the lane format follows the tap (not the declared depth+stencil format), the tag uses the min common sub-region of depth/mvec, and a source smaller than the lane is accepted; the one-day `XeFGGuideCrop`/`DepthCapacity` keys are gone.
+
+### Window, panel, live rate
+
+- **Window / mouse / foreground:** Magpie hit-through layered window (`WS_EX_LAYERED | NOREDIRECTIONBITMAP | NOACTIVATE | TOOLWINDOW | TRANSPARENT`); `DispHitThrough=1` by default; `DispFollow`; `Ctrl+Alt+F6` peek; `[FG1]` gives the foreground back after showing.
+- **Panel / HUD / T5:** six panel replacements for the 0.6.0 port; `[R330] 73 row(s)` with zero unknown IDs; T5 down from 10,804 per run to 23; `FgHud` frame-rate HUD outside the render path.
+- **Live rate / on-off:** FG on/off hot switch (no new chain, no re-arm); 2x–6x hot switch; `[GROW]`/`[SHRINK]` allocate intermediates and release VRAM on downgrade, `[R341]` prints the MB delta.
+- **The two faces of `DcompOverlay`:** `=0` gives an independent flip chain / VRR but keeps a bridge window; `=1` has no bridge window, but XeSS-FG cannot hand over (`-18` crash). Use 0 for FG.
+
+### R301 adapter selection
+
+A cloned display adapter reports `FFFFFFFF:FFFF:FFFF` as its PCI address. This branch uses the kernel PCI address from `D3DKMT_ADAPTERADDRESS` to distinguish a real GPU from a clone instead of the old "output count" heuristic. A virtual display no longer makes T2 refuse to arm; pure policy + a 162-line unit test + real-machine verification. See [`docs/R301_ADAPTER_SELECTION.md`](docs/R301_ADAPTER_SELECTION.md).
+
+### FgCutReset and HWS diagnostic
+
+- `FgCutReset=1`: the title's own `Reset` (cut, teleport, resolution change) is merged into `DLSSG.Reset` on a **rising edge**, one reset per edge; default off; `[R341]` prints how many were sent.
+- `[R341] HWS`: reads `HwSchMode` and prints ON/OFF. DLSS-G's guide requires HWS; this is read-only diagnostics, it does not change the OS setting.
+
+### HDR in this build
+
+0.6.0 only "followed the game's HDR". This branch fixes the `fmt10` readback/pitch, adds the scRGB colour bridge and auto keys, the white-point slider, and the optional KCD2 HDR10 quirk. The full matrix is above; the technical note is [`docs/HDR_20261205_ZH.md`](docs/HDR_20261205_ZH.md) (Chinese).
+
+---
+
+## Install
+
+1. Use an **add-on-enabled** ReShade (add-on API 20). This project does not ship ReShade.
+2. Put `nvngx.dll_mgpu_bridge.addon64` next to the game's `.exe` (same folder as ReShade's `dxgi.dll`).
+3. Put `mgpu.ini` and `panel_simple.txt` there too.
+4. The `mgpu\` folder needs `nvngx_dlssnr.dll`, `libxess_fg.dll`, `libxell.dll`. These runtimes have their own licenses and are **not redistributed** by this repo/release; use your existing install or the official SDK.
+5. Start the game and confirm `[MGPU][R141]` and `[MGPU][R141n]` in `ReShade.log`.
+
+**This build does not modify game files.** The one exception is the optional KCD2 `Kcd2Hdr10=1`: it changes one byte in memory, defaults to off, and is restored by a restart.
+
+### Minimal `mgpu.ini`
+
+```ini
+; ---- scRGB linear HDR ----
+NrHdrScrgb=auto        ; absent/auto: on for fmt10, off for fmt24/28
+NrHdrWhiteNits=203     ; BT.2408 reference white; 80 = scene/1.0 (diagnostic)
+
+; ---- XeSS-FG (only if you want frame generation) ----
+XeFG=1
+XeFGHandover=1
+XeFGGen=1
+XeFGUnlock=3
+XeFGMaxInterp=5        ; baked ceiling: the panel can switch up to 6x
+XeFGFrames=1           ; current step: 1 = 2x (conservative; hot-switchable)
+DcompOverlay=0         ; required for XeSS-FG; =1 crashes with -18
+XeFGSceneThreshold=0.7
+XeFGGapResetMs=100
+
+; ---- format gate / KCD2 ----
+XeFgFormatGate=auto    ; fmt10: do not hand over (1x); fmt24/28: normal
+Kcd2Hdr10=0            ; only KCD2 HDR10 + XeSS-FG: set 1
+```
+
+`NrHdrScrgb` / `XeFgFormatGate` absent also means `auto`; `0` is an explicit off. Old 0.6.0 ini files upgrade without changes. **Never combine `DcompOverlay=1` with `XeFG=1`:** XeSS-FG needs a real HWND; the composition chain has none, `InitFromSwapChain` returns `-18`, and the process dies about 9 ms later.
+
+---
+
+## Usage / troubleshooting
+
+| Log line | Meaning |
+|---|---|
+| `[MGPU][R141n] DISK IDENTITY: <bytes> …` | the add-on actually loaded; check this first |
+| `[MGPU][P9.0] … dxgi=10/24/28` | game output: 10=scRGB, 24=HDR10, 28=SDR |
+| `[MGPU][R139b] src=ngx` / `[R78] scale=(1.000,1.000)` | vector lane is using the game's declared vectors |
+| `[MGPU][R376] … copied …` / `[R376b] depth refusals by door` | depth-lane copies / per-door refusals |
+| `[MGPU][R809c] DEPTH CARRY` / `[R811b] src=carried` | DF-11 depth carry active |
+| `[MGPU][R141o] SignalAt=3 CONDITIONAL` | the game's own FG conditional door |
+| `[MGPU][NRHDR] COLOUR BRIDGE ON … (NrHdrScrgb=auto)` | scRGB colour bridge active |
+| `[MGPU][NRHDR] auto: format 24 … off` | fmt24 needs no bridge; auto off (normal) |
+| `[MGPU][XFG] GATE 5/5 …` | XeSS-FG adapter/library/pipelines passed |
+| `[MGPU][XFG] format 10 … handover NOT armed (XeFgFormatGate=auto)` | fmt10 + XeSS-FG safely refused; 1×, no crash |
+| `[MGPU][XFG][HO] HANDOVER LIVE … fmt 24` | XeSS-FG took over on the HDR10 chain |
+| `[MGPU][KCD2HDR] HDR10 quirk APPLIED` | the KCD2 one-byte quirk hit |
+| `[MGPU][KCD2HDR] … not the expected build / 175-byte callback does not match` | KCD2 build mismatch; the game was left alone |
+| `[MGPU][HDRD] RECORDING FAILED …` | FP16 readback/pitch problem; should not appear in this build |
+
+**XeSS-FG first checks:** are `[XFG] GATE 1/5 … 5/5` all present; is `DcompOverlay=0`; does `[XFG][HO] HANDOVER LIVE` appear; `-18` / `0x24` is the composition-chain-no-HWND signature. **For scRGB games wanting FG:** check `[P9.0] dxgi=`. If it is 10 and the game has no HDR10 path, do not expect FG; `XeFgFormatGate=auto` only guarantees no crash and 1×. Do not patch `libxess_fg.dll`'s format check.
+
+---
+
+## Build
+
+Windows, CMake and Visual Studio (MSVC, x64). ReShade headers are pinned by the build scripts through `VENDOR_LOCK.md`; Intel XeSS-FG SDK headers cannot be committed and must be placed in `third_party/xess_fg/`.
+
+```powershell
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
+cmake --build build --config Release --target mgpu_bridge
+```
+
+Output: `build/mgpu_bridge.addon64`. Tested build identity:
+
+```text
+2,008,064 bytes
+SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
+2026-12-05 13:04:16
+```
+
+`build/`, `ext/` and `third_party/xess_fg/*.h` are not committed (see `.gitignore`).
+
+---
+
+## Known limitations
+
+- **HDR + XeSS-FG is HDR10-only.** This is the DLSS/XeSS developer-guide format contract, not a gate choice in this project.
+- **scRGB linear HDR guarantees NR only.** For FG, find the game's own HDR10 path or give up HDR.
+- KCD2's `Kcd2Hdr10=1` is valid only for `WHGame.dll` `0x6A350E20 / 0x05B2D000` with the matching 175-byte callback; a game update can invalidate it (it skips safely, it never hard-patches).
+- The colour bridge only runs on the NRS path (`NRScale < 1`); the `NRScale=1` `nr16` path is not bridged.
+- **XeSS-FG requires `DcompOverlay=0`.** `DcompOverlay=1` has no HWND; `InitFromSwapChain` returns `-18` and the process dies about 9 ms later. Exclusive fullscreen is not supported; use borderless.
+- **6x is built but untested** (KCD2 caps at 30 fps; 30×6=180 > 165 Hz). `XeFGMaxInterp=5` is the baked ceiling; the panel switches 2x–6x.
+- **4x/40 fps high-load switching drops frames.** It is a Present-budget problem (100% duty cycle), unsolved; 5x/30 fps has headroom. Do not market it as "smooth everywhere".
+- The vector/depth lanes were measured only on PBZ, RE4 and KCD2; other titles need their own `[R63]`/`[R376]`/`[R78]` checks.
+- `DepthTransport=3` needs the game's own DLSS table; RE4 has no DLSS, so it uses `DepthTransport=1` (output size).
+- `FgCutReset` defaults to off; it only merges a title-declared Reset, it does not change the frame-number gap rule.
+- R301 only handles cloned display adapters; a different GPU/driver still needs a fresh adapter check.
+- HDR was tested only on KCD2 (SDR / scRGB / HDR10) and RE4 (HDR10).
+- Research/experimental code, no commercial support; evaluate anti-cheat/online-game risk yourself.
+
+---
+
+## Docs, release, credits
+
+- Full Chinese README: [`README.md`](README.md)
+- Changelog: [`CHANGELOG.md`](CHANGELOG.md)
+- HDR technical note (Chinese): [`docs/HDR_20261205_ZH.md`](docs/HDR_20261205_ZH.md)
+- Depth-lane plan/ledger: [`docs/20261202_depth_lane_PLAN_ZH.md`](docs/20261202_depth_lane_PLAN_ZH.md), [`docs/20261202_depth_lane_LEDGER_ZH.md`](docs/20261202_depth_lane_LEDGER_ZH.md)
+- R301 adapter selection: [`docs/R301_ADAPTER_SELECTION.md`](docs/R301_ADAPTER_SELECTION.md)
+- Player key table: [`docs/CONTRIBUTED_KEYS.md`](docs/CONTRIBUTED_KEYS.md)
+- Release: <https://github.com/NO1950/Neural-coprocessor/releases>
+
+**Credits:** original project and 0.6.0 code by **Marcelo Guibout** (`maohgad-web/Neural-coprocessor`, MIT). XeSS-FG five-site unlock table referenced from Coldwood1026 / OptiScaler; DLSS-NR HDR colour bridge and HDR10 format boundary referenced from OptiScaler's DLSS-NR HDR work and the KCD2 HDR10 quirk (see `THIRD_PARTY.md` and source comments). This branch's vector/depth lanes, window/panel, XeSS-FG, HDR fixes, KCD2 quirk and Chinese/English docs: **NO1950**. Not affiliated with NVIDIA or Intel; DLSS and XeSS are trademarks of their owners.
+
+MIT License, see [`LICENSE`](LICENSE).

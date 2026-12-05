@@ -2,6 +2,14 @@
 
 **让第二张显卡跑游戏的 DLSS 神经渲染，第一张显卡继续渲染游戏。**
 
+**[English](README_EN.md)** | **简体中文**
+
+![release](https://img.shields.io/badge/release-hdr--20261205-orange)
+![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
+![license](https://img.shields.io/badge/license-MIT-green)
+
+**[下载](https://github.com/NO1950/Neural-coprocessor/releases/latest)** · **[English](README_EN.md)** · **[简体中文](README.md)** · **[HDR 说明](docs/HDR_20261205_ZH.md)** · **[完整 0.6.0 差异](#我们和-060-的差别完整版)** · **[Issues](https://github.com/NO1950/Neural-coprocessor/issues)**
+
 本仓库是 [`maohgad-web/Neural-coprocessor`](https://github.com/maohgad-web/Neural-coprocessor) 0.6.0 的一个维护分支（fork），默认分支为 `pr/060-xess-fg`。原作者是 **Marcelo Guibout**；本分支的 XeSS-FG、向量/深度通道、窗口/面板、HDR 颜色桥、KCD2 HDR10 quirk 和中文文档由 **NO1950** 维护。许可证仍是 MIT。
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
