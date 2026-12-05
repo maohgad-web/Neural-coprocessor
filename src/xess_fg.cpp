@@ -86,6 +86,20 @@ int                g_fg_liblog   = 2;
 // 0 leaves the old behaviour (none). Measured before this key existed: xellAddMarkerFailed 2,228 times in 95 s,
 // every one XELL_RESULT_ERROR_INVALID_ARGUMENT, never a success. 0 exists so the arm can be reverted without a build.
 int                g_xell_markers = 1;
+// [GUIDE 2026-12-05] D1. The guide makes it a "must" that XeLL markers and the XeSS-FG present id
+// carry the SAME frame value: L240-241 "The application must use the same frame ID value for XeLL
+// markers and the XeSS-FG present ID", with the sample at L250-257 using one frameCounter for both.
+// This file had two counters - g_ho_seq for the tags and g_xell_frame for the markers - so the two
+// agreed only while every frame was tagged and nothing skipped. With this key the present id IS the
+// XeLL frame id (g_xell_frame, bumped once per frame in xell_frame_begin, L2375). XeFGSingleId=0
+// restores the old private counter so the change can be A/B'd without a rebuild.
+// It is only used while markers are actually on: with XeLLMarkers=0 nothing bumps g_xell_frame and
+// every present would carry id 0.
+int                g_single_id   = 1;
+// [GUIDE 2026-12-05] The XeLL frame counter, moved here from the XeLL section so tag_frame() can read it:
+// xell_frame_begin() bumps it once per frame (L2375) and every marker for that frame uses the value
+// (xell_marker, load()). With XeFGSingleId=1 the present id is this same number.
+static std::atomic<unsigned>          g_xell_frame{0u};
 // [XELL 2026-11-30] XeLLSleep: 1 makes xell_frame_begin call xellSleep - the ONLY XeLL call here that can
 // BLOCK, and therefore the one that is off by default. The marker fix does not need it.
 int                g_xell_sleep_on = 0;
@@ -346,6 +360,13 @@ std::atomic<unsigned> g_live_want{1u};       // what the panel asked for
 std::atomic<bool>     g_live_on{false};      // SetEnabled state as we last set it
 std::atomic<bool>     g_live_want_on{false};
 std::atomic<bool>     g_live_dirty{false};
+// [HOT 2026-12-05] P4's two numbers. The guide makes a count change "may be expensive" (L506-508) and
+// names framesPresented as the witness of what the display receives (L1046-1054); neither was visible AT
+// the switch - the cost had no clock and the count only printed every 600 presents (20 s at a 30 fps
+// source). These record what to expect and how many presents may still answer with the old count. They
+// change no behaviour: a mismatch is a log line, never a retry.
+std::atomic<unsigned> g_live_expect{0u};     // framesPresented expected on the next present (0 = nothing pending)
+std::atomic<unsigned> g_live_check_left{0u}; // presents still allowed to report the previous count
 
 void say(const char *fmt, ...)
 {
@@ -483,6 +504,11 @@ void read_keys(bool &on, unsigned &frames, unsigned &inverted, int &raw, bool &h
         const int v = atoi(gpv);
         if (v >= 0 && v <= 5000) g_gap_floor_ms = (unsigned)v;
     }
+    // [GUIDE 2026-12-05] D1: one frame id for the XeLL markers and the present id (L240-258). Default
+    // on; the key exists only to A/B it back to the private tag counter without a rebuild.
+    g_single_id = 1;
+    const char *siv = config::find(buf.data(), got, "XeFGSingleId");
+    if (siv != nullptr) g_single_id = (atoi(siv) != 0) ? 1 : 0;
     // [HOT-XFG 2026-12-01] THE CEILING IS STRUCTURAL, THE RATE IS NOT - SO THE CEILING IS ALWAYS
     // COOKED AT THE TABLE'S LAST VALUE (5 = 6x), NOT AT THE RATE THE PLAYER PICKED.
     //
@@ -1148,6 +1174,12 @@ bool arm(ID3D12Device *dev, unsigned width, unsigned height)
     if (g_unlock_arm > 0) g_unlock_ok = unlock_provider(g_fg_lib, g_unlock_arm, g_unlock_n);
     say("[MGPU][XFG] arm keys: XeFGFrames=%u (=%ux), XeFGUnlock=%d (%d site(s)), XeFGMaxInterp=%d.",
         frames, frames + 1u, g_unlock_arm, g_unlock_ok, g_unlock_n);
+    // [GUIDE 2026-12-05] D1: which number the tags and SetPresentId will carry, said once at the arm.
+    say("[MGPU][XFG] present id source: %s (guide L240-258: XeLL markers and the XeSS-FG present id must be the "
+        "same frame value). XeFGSingleId=%d, XeLLMarkers=%d.",
+        (g_single_id != 0 && g_xell_markers != 0) ? "the XeLL frame counter (one id per frame)"
+                                                  : "the private tag counter (pre-D1 behaviour)",
+        g_single_id, g_xell_markers);
 
     // ---- 2. the context, on GPU 1's device ----
     const xefg_swapchain_result_t rc = efg_create_ctx(dev, &g_ctx);
@@ -1445,7 +1477,7 @@ void apply_live()
 {
     if (!g_live_dirty.exchange(false, std::memory_order_acq_rel)) return;
     if (g_ctx == nullptr) return;
-    char l[260];
+    char l[420];
     const bool on = g_live_want_on.load(std::memory_order_acquire);
     const unsigned want = g_live_want.load(std::memory_order_acquire);
     const bool was_on = g_live_on.load(std::memory_order_relaxed);
@@ -1464,12 +1496,30 @@ void apply_live()
     }
     if (on && efg_set_num != nullptr && want != was_n)
     {
+        // [HOT 2026-12-05] P3: the guide's own sentence is that this call "may be expensive (XeSS-FG may
+        // switch to a different model and trigger shader compilation)" (L506-508). Until now the one number
+        // that could prove or disprove "the switch costs a frame" was not measured. It is now: the call is
+        // timed on the thread that makes it, which is the display thread, inside tag_frame (L1774) - so this
+        // duration is spent in the same frame whose tags and Present follow it.
+        LARGE_INTEGER qf, q0, q1;
+        QueryPerformanceFrequency(&qf);
+        QueryPerformanceCounter(&q0);
         const int r = (int)efg_set_num(g_ctx, want);
+        QueryPerformanceCounter(&q1);
+        const double ms = (qf.QuadPart > 0) ? (double)(q1.QuadPart - q0.QuadPart) * 1000.0 / (double)qf.QuadPart : -1.0;
         snprintf(l, sizeof l, "[MGPU][XFG][HO] live multiplier: XeXf %ux -> %ux, SetNumInterpolatedFrames(%u) "
-                 "returned %d (0 = SUCCESS). Nothing to grow or release: the provider sized its heaps at "
-                 "init for the ceiling this chain allocated.", was_n + 1u, want + 1u, want, r);
+                 "returned %d (0 = SUCCESS) after %.2f ms on the display thread (guide L506-508: may compile "
+                 "shaders). Nothing to grow or release: the provider sized its heaps at init for the ceiling this "
+                 "chain allocated.", was_n + 1u, want + 1u, want, r, ms);
         diag::info(l);
         g_live_frames.store(want, std::memory_order_relaxed);
+        // [HOT 2026-12-05] P4: ask the next presents what the provider actually puts out. Three presents is
+        // the allowance - the first present after the call may still answer with the previous count.
+        if (r >= 0)
+        {
+            g_live_expect.store(want + 1u, std::memory_order_relaxed);
+            g_live_check_left.store(3u, std::memory_order_relaxed);
+        }
     }
 }
 
@@ -1859,7 +1909,13 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
     }
     if (fresh) { g_ho_seen_depth = g_ho_depth_seq; g_ho_seen_mvec = g_ho_mvec_seq; }
     else ++g_ho_carried;   // this present rides on the previous frame's guides
-    const uint32_t id = ++g_ho_seq;
+    // [GUIDE 2026-12-05] D1: the id the tags carry and the id SetPresentId names is now the SAME number
+    // the XeLL markers for this frame carried (L240-258). xell_frame_begin() ran earlier in this frame
+    // (gpu1_context.cpp:2544) and bumped g_xell_frame once, so .load() here is that frame's value.
+    // XeFGSingleId=0, or markers switched off (nothing would bump the counter), keeps the old counter.
+    const uint32_t id = (g_single_id != 0 && g_xell_markers != 0)
+                            ? g_xell_frame.load(std::memory_order_relaxed)
+                            : ++g_ho_seq;
     bool ok = true;
     // [SRCUP 2026-11-30] THE VALIDITY IS AN ARGUMENT, NOT A CONSTANT BURIED IN THE LAMBDA.
     // It used to be hard-wired to ONLY_NOW here while the HUDLESS tag line printed "validity
@@ -2301,8 +2357,11 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
 // THE DISCIPLINE. Every call is SEH-guarded (a third-party entry point taking a wrong argument must not take the
 // present thread down), every failure is counted, and the first failure OF EACH MARKER is named once. The id is
 // this module's own monotonic counter: XeLL only needs it to agree between the sleep and the markers of one frame,
-// and nothing in the guide ties it to the provider's present id.
-static std::atomic<unsigned>          g_xell_frame{0u};
+// and ~~nothing in the guide ties it to the provider's present id~~.
+// [GUIDE 2026-12-05] THAT STRUCK SENTENCE WAS WRONG (D1). L240-241: "The application must use the same frame ID
+// value for XeLL markers and the XeSS-FG present ID", and L250-257 uses one frameCounter for both. So the counter
+// lives at the top of the file now (g_xell_frame, next to g_single_id) because tag_frame() takes its value as the
+// present id; this location keeps only the strikethrough and the correction, as this file's rule requires.
 static std::atomic<unsigned long long> g_xell_ok{0ull}, g_xell_bad{0ull};
 static std::atomic<bool>              g_xell_said[8];   // 0..6 = the markers, 7 = the one-shot xellSleep note
 
@@ -2414,6 +2473,42 @@ bool present_status(unsigned *frames_presented, int *gen_result, unsigned *gen_e
     if (gen_result != nullptr) *gen_result = (int)ps.frameGenResult;
     if (gen_enabled != nullptr) *gen_enabled = ps.isFrameGenEnabled;
     return true;
+}
+
+// [HOT 2026-12-05] P4. Called right AFTER the Present whose status this reads - the guide says every
+// Present updates that status (L1043), and defines framesPresented as the count the display receives
+// (L1046-1054). So this is the only place that can answer "did the count I just asked for actually take
+// effect" without waiting for the 600-present line (20 s at a 30 fps source). A mismatch is a log line,
+// never a retry: the guide's recovery for a rejected value is to check the argument (L1151-1153), not to
+// call again.
+void live_check()
+{
+    if (g_live_expect.load(std::memory_order_relaxed) == 0u) return;
+    const unsigned left = g_live_check_left.load(std::memory_order_relaxed);
+    if (left == 0u) { g_live_expect.store(0u, std::memory_order_relaxed); return; }
+    unsigned fp = 0u, ge = 0u; int gr = 0;
+    if (!present_status(&fp, &gr, &ge)) { g_live_expect.store(0u, std::memory_order_relaxed); return; }
+    const unsigned want = g_live_expect.load(std::memory_order_relaxed);
+    char l[340];
+    if (fp == want)
+    {
+        snprintf(l, sizeof l, "[MGPU][XFG][HO] live check: framesPresented=%u = %ux, the count took effect on this "
+                 "present (genResult=%d gen_enabled=%u).", fp, want, gr, ge);
+        diag::info(l);
+        g_live_expect.store(0u, std::memory_order_relaxed);
+        g_live_check_left.store(0u, std::memory_order_relaxed);
+        return;
+    }
+    g_live_check_left.store(left - 1u, std::memory_order_relaxed);
+    if (left == 1u)
+    {
+        snprintf(l, sizeof l, "[MGPU][XFG][HO] live check FAILED: framesPresented=%u, asked for %u (%ux), three "
+                 "presents after SetNumInterpolatedFrames returned success. genResult=%d gen_enabled=%u. Either the "
+                 "provider did not take the count or this status is still the previous present's; the next "
+                 "600-present line settles it.", fp, want, want, gr, ge);
+        diag::warn(l);
+        g_live_expect.store(0u, std::memory_order_relaxed);
+    }
 }
 
 bool handover_arm(ID3D12CommandQueue *present_queue, IDXGISwapChain *app_chain,

@@ -3391,6 +3391,10 @@ bool present_frame(float r, float g, float b)
     // [XELL 2026-11-30] PRESENT_END closes the six-marker set. Called whether Present succeeded or not: the
     // marker describes a moment, not a result, and a missing END would leave the id's timeline open.
     mgpu::xess_fg::xell_present_end();
+    // [HOT 2026-12-05] P4: the Present above has just updated the provider's last-present status (guide
+    // L1043), so this is the earliest moment "did the panel's new count take effect" can be answered.
+    // One call, no work when no change is pending; a mismatch logs once and never retries.
+    mgpu::xess_fg::live_check();
     // S3 instrument. framesPresented is the ONE success criterion for this arm:
     // 2 means the provider put one interpolated frame between the application's,
     // 1 means it did not (and its own log callback says why - we registered it).

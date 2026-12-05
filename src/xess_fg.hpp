@@ -202,6 +202,10 @@ bool ui_enabled();
 // a row that read the ini would keep telling the player "restart required" for a rate that is live.
 unsigned ui_ceiling();
 void apply_live();
+// [HOT 2026-12-05] P4: read the status of the Present that has just happened and say whether the count
+// requested by apply_live() took effect (guide L1043/L1046-1054). Called immediately after Present, next
+// to xell_present_end(). No behaviour: a mismatch is a log line only.
+void live_check();
 
 // After the chain is gone: drop the proxy reference, then destroy the context.
 void handover_disarm();
