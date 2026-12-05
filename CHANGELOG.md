@@ -1,5 +1,7 @@
 # Changelog
 
+> 本条目只记 2026-12-05 的 HDR 改动。`pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset 等）见 README 的“我们和 0.6.0 的差别（完整版）”。
+
 ## 2026-12-05 — scRGB 线性 HDR 的 NR 颜色桥、XeSS-FG 自动门、KCD2 HDR10
 
 ### 一句话
