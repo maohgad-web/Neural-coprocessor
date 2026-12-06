@@ -17,9 +17,10 @@
 //   4           (R381) the depth the game hands its FSR upscale call, copied at that call with the state the
 //               game declared in the descriptor (needs FfxHook=1).
 // A frame whose copy lands is sealed with that depth and the tap's copy is skipped for that frame;
-// any other frame takes the tap exactly as before. So the pick is live: no re-arm, and a refused
-// source falls back to the tap on its own. Refusals (format family, size, multisampling, state not
-// declared) are counted and each reason is said once.
+// any other frame takes the tap when the tap's NUMERIC CLASS matches the lane's (see depth_fmt.hpp),
+// and a tap of another class is refused by name with the frame sealed without depth. So the pick is
+// live: no re-arm, and a refused source falls back to a same-class tap on its own. Refusals (format
+// class, size, multisampling, state not declared) are counted and each reason is said once.
 //
 // WHERE THE COPY RUNS. On the game's own command list, inside the call the game is already making
 // (its DLSS evaluate or its slSetTag call), like the two vector routes. No wait, no new queue.

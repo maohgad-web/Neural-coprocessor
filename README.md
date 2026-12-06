@@ -47,7 +47,9 @@
 | Kingdom Come 2（原生 DLSS） | 只 C | `captured 1880/1880`；向量 1802/1801；`framesPresented=2 genResult=0`；0 崩溃 | 正常 |
 | Dead Island 2 | 只 A（`FfxBackend=0`） | 深度 kept 2023/2101；向量 2031/2101；`framesPresented=5` | 闪烁无、**条纹在**（FSR2 上采样自带） |
 
-KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，被格式族拒（`refused: format 960`）——深度仍由 ReShade tap 提供，画面正常；这是旧有覆盖缺口，不是本版回归。
+~~KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，被格式族拒（`refused: format 960`）——深度仍由 ReShade tap 提供，画面正常；这是旧有覆盖缺口，不是本版回归。~~
+
+> **2026-12-06 16:46 更新（构建 `2,114,048 B` / `C8309E9D…`，尚未重新打包）**：上一句已作废。车道现在按**源的格式类**建：KCD2 的 24 位声明深度进 `R24_UNORM_X8_TYPELESS`（fmt 46）车道，不再被格式族拒。实测一局：`[R376d] lane class=UNORM24 lane fmt=46`、`[R376] copied 3360/3600`（差 240 全是 arm 前 `not-armed`）、`[R63] producer valid=3901/3901 class-rejected=0`、`[R811b] src=declared fmt=46 zero=0%`、`[XFG][HO] presents=3600 framesPresented=2 genResult=0`、0 条 `DEVICE_HUNG`；RE4/DI2 回归见 `40_reports/RUN_20261206_1700_KCD2_24bit_depth_class_ZH.md`。44/45 不能直接做车道纹理（44 typeless、45 depth-only），46 是这一族里能做 SRV 的成员，理由与设备读数在该报告 §2.3/§1.1。
 
 ### 包
 

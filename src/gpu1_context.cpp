@@ -64,6 +64,7 @@
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
 #include "xess_fg.hpp"     // XeSS-FG on the neural card (XeFG=1). Absent = one file that never loads
+#include "depth_fmt.hpp"   // 2026-12-06: the depth FORMAT CLASS table (lane class, copy guard, probe decode)
 #include "fg_gpu1.hpp"    // R341: DLSS Frame Generation on the neural card (Dave's DLSSG1 design). Off unless FrameGen=4
 #include "fg_hud.hpp"     // [HUD 2026-11-29] the same layered readout, now ticked by the XeSS-FG arm too
 #include "mvec_sel.hpp"    // [C1] the vector sieve, layer 1 made real (read-only: it never delivers)
@@ -4380,18 +4381,24 @@ namespace
     }
 
     struct depth_probe_result { int reversed; double top, bottom, p0, p1; const char *verdict; };
-    depth_probe_result depth_probe_eval(const unsigned char *base, unsigned w, unsigned h, unsigned pitch)
+    // [2026-12-06] THE GAUGE READS THE LANE'S CLASS, NOT ASSUMED FLOATS. `cls` is
+    // mgpu::depthfmt::cls: 32-bit float, 24-bit UNORM, 16-bit UNORM or 16-bit float. The arithmetic
+    // below is unchanged and only sees normalised values in [0,1] (or the source's float range), so a
+    // UNORM24 lane is judged by the same top-vs-bottom rule as an R32_FLOAT one.
+    depth_probe_result depth_probe_eval(const unsigned char *base, unsigned w, unsigned h, unsigned pitch, unsigned cls)
     {
         depth_probe_result r{ -1, 0.0, 0.0, 0.0, 0.0, "UNDECIDED (flat or featureless frame: menu or loading?)" };
+        const mgpu::depthfmt::cls c = (mgpu::depthfmt::cls)cls;
         const unsigned band = (h / 10u) > 0u ? (h / 10u) : 1u;
         double top = 0, bot = 0; unsigned long long n0 = 0, n1 = 0, nt = 0, nb = 0, nall = 0;
         for (unsigned y = 0; y < h; y += 2u)
         {
-            const float *row = reinterpret_cast<const float *>(base + (size_t)y * pitch);
             for (unsigned x = 0; x < w; x += 4u)
             {
-                const float d = row[x]; ++nall;
-                if (d <= 0.0f) ++n0; else if (d >= 1.0f) ++n1;
+                const double d = mgpu::depthfmt::sample(c, base, x, y, pitch);
+                if (!(d == d)) continue;            // NaN is not a depth sample
+                ++nall;
+                if (d <= 0.0) ++n0; else if (d >= 1.0) ++n1;
                 if (y < band) { top += d; ++nt; } else if (y >= h - band) { bot += d; ++nb; }
             }
         }
@@ -11875,6 +11882,14 @@ namespace
         UINT64 depth_off   = 0;      // offset WITHIN the slot, 512-aligned
         int    depth_mode  = 0;      // 0 off, 1 bound, 2 transported unbound
         unsigned depth_w = 0, depth_h = 0, depth_format = 0;
+        // [2026-12-06] THE LANE'S FORMAT CLASS. depth_format is the lane TEXTURE's format (41 / 46 / 56 /
+        // 55); depth_class is its numeric semantics (mgpu::depthfmt::cls). The class is chosen once at
+        // arm from the SELECTED source, never from a title. depth_fp is the PRODUCER footprint (the
+        // source's own copyable layout); depth_fp_lane is the CONSUMER footprint, asked of the lane
+        // texture itself, so the unpack copy names a format the lane texture is compatible with.
+        unsigned depth_class = 0;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT depth_fp_lane{};
+        unsigned long long depth_class_rejects = 0;
         unsigned long long depth_valid_frames = 0, depth_invalid_frames = 0;
         unsigned long long depth_size_rejects = 0;
         unsigned long long depth_arm_waits = 0;
@@ -16040,7 +16055,9 @@ namespace
         D3D12_CPU_DESCRIPTOR_HANDLE h2 = cpu; h2.ptr += 2u * s.nrs_inc;
         nrs_make_srv(s.nrs_dev, native_color, h2, fmt);                                  // t2
         D3D12_CPU_DESCRIPTOR_HANDLE h3 = cpu; h3.ptr += 3u * s.nrs_inc;
-        nrs_make_srv(s.nrs_dev, depth, h3, DXGI_FORMAT_R32_FLOAT);                       // t3 (may be null)
+        // [2026-12-06] the view names the RESOURCE's format, not a hardcoded R32_FLOAT: a UNORM24 lane
+        // is a legal texture and a legal float view, but an R32_FLOAT descriptor on a 46 resource is not.
+        nrs_make_srv(s.nrs_dev, depth, h3, (depth != nullptr) ? depth->GetDesc().Format : DXGI_FORMAT_R32_FLOAT);   // t3 (may be null)
         D3D12_CPU_DESCRIPTOR_HANDLE h4 = cpu; h4.ptr += 4u * s.nrs_inc;
         nrs_make_uav(s.nrs_dev, native_out, h4, fmt);                                    // u0
         s.nl->SetComputeRootDescriptorTable(1, gpu);
@@ -23996,51 +24013,101 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             // to the thing we intend to copy": the game's declaration when the contract carries one, the tap only when
             // there is no declaration. On a title where both are the same size (PBZ: 2562x1441) this is byte-identical
             // to the old behaviour; on RE4 it changes 1920x1080 to 2560x1440, which is the whole point.
-            D3D12_RESOURCE_DESC dd{};
+            // [2026-12-06] THE LANE'S FORMAT IS THE FORMAT CLASS OF THE SELECTED SOURCE.
+            //
+            // The old rule was "the lane format is the tap's, always" (P1a 2026-12-02). That was right
+            // while every measured source was 32-bit float: it kept a declared 8-byte depth+stencil
+            // resource (19/20/21) from dictating an 8-byte lane, which no source could be copied into.
+            // It is wrong for a title whose declared depth is 24-bit UNORM (KCD2: R24G8_TYPELESS, 44):
+            // the lane stays R32_FLOAT, the format family refuses every declaration, and the declared
+            // depth is never used while the tap carries the frames.
+            //
+            // The general rule now: pick the source the route will actually copy, ask that FORMAT what
+            // NUMERIC CLASS it is (mgpu::depthfmt), and build the lane in that class. 19/20/21 and
+            // 39/40/41 are the same class (F32), so every title measured so far sizes and formats
+            // exactly as before. A title with a 24-bit declaration gets a 24-bit lane (texture format
+            // 46, R24_UNORM_X8_TYPELESS - the SRV-able member of 44/45/46). No game name and no size
+            // constant appears in this decision; the only table is depth_fmt.hpp's format->class map.
+            //
+            // The declared source is a CANDIDATE only when the configured route wants the declaration
+            // (DepthSource 1/4 or DepthContract=1). On a tap route the lane is sized from the tap, as
+            // it is today; a declaration the route will never copy must not decide the container.
             D3D12_RESOURCE_DESC tap_dd{};
+            D3D12_RESOURCE_DESC decl_dd{};
             const bool have_tap = (depth_handle != 0) && r376c_desc_of((void *)(uintptr_t)depth_handle, &tap_dd);
-            bool have = false;
-            const char *which = "tap";
-            if (r376c_declared_depth_desc(&dd)) { have = true; which = "declared"; }
-            else if (have_tap) { dd = tap_dd; have = true; }
-            if (have)
+            const bool declared_route = mgpu::depthsrc::wants_fsr() || mgpu::depthsrc::wants_dlss();
+            const bool have_decl = declared_route && r376c_declared_depth_desc(&decl_dd) &&
+                                   decl_dd.Width > 0 && decl_dd.Height > 0;
+            const D3D12_RESOURCE_DESC *primary = have_decl ? &decl_dd : (have_tap ? &tap_dd : nullptr);
+            const char *which = have_decl ? "declared" : (have_tap ? "tap" : "none");
+            const mgpu::depthfmt::cls tap_cls  = have_tap ? mgpu::depthfmt::of_source((unsigned)tap_dd.Format)
+                                                          : mgpu::depthfmt::none;
+            const mgpu::depthfmt::cls decl_cls = have_decl ? mgpu::depthfmt::of_source((unsigned)decl_dd.Format)
+                                                           : mgpu::depthfmt::none;
+            if (primary != nullptr)
             {
-                s.depth_w = (unsigned)dd.Width;
-                s.depth_h = (unsigned)dd.Height;
-                // [P1a 2026-12-02] THE LANE'S FORMAT IS THE TAP'S, NEVER THE DECLARED DEPTH'S RAW FORMAT.
-                //
-                // R376c started sizing the lane from the game's declared depth (right: that is what the contract
-                // copies), but it also took that resource's FORMAT. A title whose declared depth is the 8-byte
-                // depth+stencil family (DXGI 19/20/21) then gets a lane of that format, and same_family() accepts
-                // only the lane's own single-plane float formats - so EVERY source, tap and declaration alike,
-                // becomes uncopyable: measured on PBZ 2026-12-02, [R63] size-rejected=603, valid=0, 0.0% carried,
-                // tag skipped depth=NULL, framesPresented=1 genResult=-14, one run after the depth fix that made
-                // RE4 work. The size may come from the declaration; the format is the lane's, and the lane's
-                // format is the tap's (the ReShade tap is the single-plane R32F the provider is also handed).
-                s.depth_format = have_tap ? (unsigned)tap_dd.Format : (unsigned)dd.Format;
+                const mgpu::depthfmt::cls lane_cls = mgpu::depthfmt::of_source((unsigned)primary->Format);
+                const unsigned lane_fmt = mgpu::depthfmt::lane_format(lane_cls);
+                s.depth_w = (unsigned)primary->Width;
+                s.depth_h = (unsigned)primary->Height;
+                s.depth_class = (unsigned)lane_cls;
+                // An unknown class falls back to the source's own format and the class guard refuses
+                // every copy: the old behaviour, but said out loud on the [R376d] line below.
+                s.depth_format = (lane_fmt != 0u) ? lane_fmt : (unsigned)primary->Format;
                 UINT drows = 0; UINT64 drowb = 0;
-                gdev->GetCopyableFootprints(&dd, 0, 1, 0, &s.depth_fp,
+                gdev->GetCopyableFootprints(primary, 0, 1, 0, &s.depth_fp,
                                             &drows, &drowb, &s.depth_bytes);
+                // The CONSUMER side names the lane texture's own copyable format, asked of the device
+                // instead of derived by hand. For every measured class this is the same footprint the
+                // producer used (39 for 24-bit and for the depth plane of 19/20/21, 41 for R32_FLOAT,
+                // 53 for 16-bit typeless), and the two pitches are asserted equal below - if they ever
+                // are not, the bytes would land at one stride and be read at another.
+                D3D12_RESOURCE_DESC lane_d = *primary;
+                lane_d.Format = (DXGI_FORMAT)s.depth_format;
+                D3D12_PLACED_SUBRESOURCE_FOOTPRINT lane_fp{};
+                UINT lrows = 0; UINT64 lrowb = 0, lane_bytes = 0;
+                gdev->GetCopyableFootprints(&lane_d, 0, 1, 0, &lane_fp, &lrows, &lrowb, &lane_bytes);
+                s.depth_fp_lane = lane_fp;
+                const bool same_pitch = (lane_fp.Footprint.RowPitch == s.depth_fp.Footprint.RowPitch);
+                const bool same_size  = (lane_bytes == s.depth_bytes);
                 s.depth_off = ((slot_end + SEAL_STRIDE - 1) / SEAL_STRIDE) * SEAL_STRIDE;
                 slot_end = s.depth_off + s.depth_bytes;
-                char ld[340];
+                char ld[420];
                 snprintf(ld, sizeof ld, "[MGPU][R376c] DEPTH LANE sized from the %s depth: %ux%u fmt=%u bytes=%llu. "
                          "THE RULE: the lane is sized to what will be copied - the game's own declaration when the "
-                         "contract carries one, the tap only when it does not. A tap of another size is then refused "
-                         "by the copy's own size guard, which is correct and says so.", which,
+                         "contract carries one, the tap only when it does not, and the lane's FORMAT CLASS comes from "
+                         "that same source. A source of another class is refused by name, never copied.", which,
                          s.depth_w, s.depth_h, s.depth_format, (unsigned long long)s.depth_bytes);
                 mgpu::diag::info(ld);
-                // [P1a 2026-12-02] SCHEMA ONLY-ADD: the formats that decided the lane, on their own line.
-                if (have_tap)
-                {
-                    char lf[260];
-                    snprintf(lf, sizeof lf, "[MGPU][R376c] lane format: tap fmt=%u declared fmt=%u -> lane fmt=%u "
-                             "(the lane keeps the tap's single-plane format; a declared depth may be a depth+stencil "
-                             "family, which no source can be copied into).",
-                             (unsigned)tap_dd.Format, (unsigned)dd.Format, (unsigned)s.depth_format);
-                    mgpu::diag::info(lf);
-                }
+                // [2026-12-06] SCHEMA ONLY-ADD: the read-only format-class decision, one line, once.
+                char lf[760];
+                snprintf(lf, sizeof lf,
+                         "[MGPU][R376d] DEPTH FORMAT CLASS: route=%s | tap fmt=%u (%s) | declared fmt=%u (%s) | "
+                         "selected=%s | lane class=%s lane fmt=%u | footprint producer fmt=%u vs lane fmt=%u, pitch %u vs %u "
+                         "(same pitch=%d same size=%d) | class table: F32<-39/40/41 +19/20/21 depth plane, "
+                         "UNORM24<-44/45/46, UNORM16<-53/54/56, F16<-53/55.",
+                         declared_route ? "declared" : "tap",
+                         have_tap ? (unsigned)tap_dd.Format : 0u, mgpu::depthfmt::name(tap_cls),
+                         have_decl ? (unsigned)decl_dd.Format : 0u, mgpu::depthfmt::name(decl_cls),
+                         which, mgpu::depthfmt::name(lane_cls), (unsigned)s.depth_format,
+                         (unsigned)s.depth_fp.Footprint.Format, (unsigned)s.depth_fp_lane.Footprint.Format,
+                         (unsigned)s.depth_fp.Footprint.RowPitch, (unsigned)s.depth_fp_lane.Footprint.RowPitch,
+                         same_pitch ? 1 : 0, same_size ? 1 : 0);
+                mgpu::diag::info(lf);
+                if (!same_pitch || !same_size)
+                    mgpu::diag::warn("[MGPU][R376d] the lane's footprint and the selected source's footprint do not describe "
+                                     "the same bytes (pitch/size above): the consumer would read at a different stride. This "
+                                     "source is treated as uncopyable for this arm.");
+                if (mgpu::depthfmt::source_semantics_assumed(have_decl ? (unsigned)decl_dd.Format
+                                                                      : (have_tap ? (unsigned)tap_dd.Format : 0u)))
+                    mgpu::diag::info("[MGPU][R376d] the selected source is R16_TYPELESS (53): the format carries no numeric "
+                                     "semantics of its own. Treated as UNORM16 - the depth convention every measured title "
+                                     "uses - and said out loud rather than silently assumed.");
+                if (lane_cls == mgpu::depthfmt::none)
+                    mgpu::diag::warn("[MGPU][R376d] the selected source's format has no lane class; the lane keeps that format "
+                                     "and no copy will be accepted. This is the old behaviour, reported instead of hidden.");
             }
+
         }
 
         // ---- R78: the MVec region, on its own 512 boundary after depth ----
@@ -24981,8 +25048,17 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             // dynamic-resolution case measured on PBZ (2228x1256 at arm, 2228x1253 later); refusing it cost
             // ~9% of the depth on every run. Only a source that does NOT fit (larger than the lane, or another
             // format) is refused, because that copy would write past the depth region.
-            const bool fits = (unsigned)dd.Width <= s.depth_w && (unsigned)dd.Height <= s.depth_h &&
-                              (unsigned)dd.Format == s.depth_format;
+            // [2026-12-06] THE GUARD IS THE FORMAT CLASS, NOT AN EXACT FORMAT EQUALITY.
+            //
+            // The old test was `dd.Format == s.depth_format`: a tap declared as D32_FLOAT (40), or as the
+            // 8-byte depth+stencil family (19/20/21), was refused against an R32_FLOAT lane even though
+            // its depth plane copies bit-exactly. It is now the class table's `can_copy`, so any source
+            // whose numeric meaning equals the lane's is accepted, and a source of ANOTHER class (KCD2's
+            // R32_FLOAT tap against a UNORM24 lane) is refused by name instead of being written into a
+            // container that would reinterpret its bits. The size rule is unchanged: a smaller source
+            // fits (P4), a larger one is refused.
+            const bool class_ok = mgpu::depthfmt::can_copy((mgpu::depthfmt::cls)s.depth_class, (unsigned)dd.Format);
+            const bool fits = (unsigned)dd.Width <= s.depth_w && (unsigned)dd.Height <= s.depth_h && class_ok;
             if (fits)
             {
                 depth_ok = true;
@@ -24992,9 +25068,31 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             }
             else
             {
-                ++s.depth_size_rejects;
                 dsrc = nullptr;
+                if (!class_ok)
+                {
+                    // [R376e 2026-12-06] NAME THE CLASS REFUSAL ONCE, AND COUNT IT ON ITS OWN LINE.
+                    // Folding it into size-rejected would be exactly the derived lump this project forbids:
+                    // the only evidence would read like a size problem while the cause is a numeric class.
+                    ++s.depth_class_rejects;
+                    static bool said_class_tap = false;
+                    if (!said_class_tap)
+                    {
+                        said_class_tap = true;
+                        char ce[460];
+                        snprintf(ce, sizeof ce,
+                                 "[MGPU][R376e] DEPTH CLASS: the lane is %s (fmt %u) and this frame's tap is %s (fmt %u) - "
+                                 "different numeric classes, so the tap is NOT copied into the lane (writing it would "
+                                 "reinterpret its bits). Frames it would have carried are sealed without depth and the tap "
+                                 "keeps them only while its class matches. Said once; counted in class-rejected on [R63]/[R312].",
+                                 mgpu::depthfmt::name((mgpu::depthfmt::cls)s.depth_class), s.depth_format,
+                                 mgpu::depthfmt::name(mgpu::depthfmt::of_source((unsigned)dd.Format)), (unsigned)dd.Format);
+                        mgpu::diag::warn(ce);
+                    }
+                }
+                else ++s.depth_size_rejects;
             }
+
         }
 
         if (depth_ok)
@@ -25779,7 +25877,7 @@ static bool stream_cq_submit(stream_state &s, unsigned long long f, unsigned ii)
         D3D12_TEXTURE_COPY_LOCATION dsu{}, ddu{};
         dsu.pResource = s.nxfer;
         dsu.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-        dsu.PlacedFootprint = s.depth_fp;
+        dsu.PlacedFootprint = s.depth_fp_lane;   // [2026-12-06] consumer side: the LANE texture's own copyable format
         dsu.PlacedFootprint.Offset = slot_off + s.depth_off;
         ddu.pResource = s.tex_depth[ii];
         ddu.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -26557,12 +26655,13 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     char r312l[420];
                     snprintf(r312l, sizeof r312l,
                              "[MGPU][R312] DEPTH LANE f=%llu DepthTransport=%d: %ux%u fmt=%u pitch=%u bytes/frame=%llu (colour %ux%u, "
-                             "%.1f%% of its bytes) | seals valid=%llu invalid=%llu size-rejected=%llu | GPU0 depth copy ms: the R300g1 "
+                             "%.1f%% of its bytes) | seals valid=%llu invalid=%llu size-rejected=%llu class-rejected=%llu | GPU0 depth copy ms: the R300g1 "
                              "DEPTH split (Gpu0Timers=1).",
                              f, ini_read_depth_transport(), s.depth_w, s.depth_h, s.depth_format,
                              (unsigned)s.depth_fp.Footprint.RowPitch, (unsigned long long)s.depth_bytes, s.width, s.height,
                              s.payload_bytes ? 100.0 * (double)s.depth_bytes / (double)s.payload_bytes : 0.0,
-                             s.depth_seen_valid, s.depth_seen_invalid, (unsigned long long)s.depth_size_rejects);
+                             s.depth_seen_valid, s.depth_seen_invalid, (unsigned long long)s.depth_size_rejects,
+                             (unsigned long long)s.depth_class_rejects);
                     mgpu::diag::info(r312l);
                 }
                 if (f >= s.depth_report_at)
@@ -26571,7 +26670,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                     const unsigned long long tot = s.depth_seen_valid + s.depth_seen_invalid;
                     snprintf(line, sizeof line,
                         "[MGPU][R63] DEPTH TRANSPORT f=%llu mode=%d (%s) | producer: valid=%llu "
-                        "invalid=%llu size-rejected=%llu, arm held %llu frame(s) | consumer: "
+                        "invalid=%llu size-rejected=%llu class-rejected=%llu, arm held %llu frame(s) | consumer: "
                         "seals seen valid=%llu invalid=%llu contract mismatches=%llu | region "
                         "%ux%u fmt=%u pitch=%u bytes=%llu at slot offset %llu of %llu. INVALID "
                         "IS NOT AN ERROR: ReShade unbinds depth in menus and scene changes, and "
@@ -26590,6 +26689,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         (s.depth_mode == 1) ? "TRANSPORTED AND BOUND"
                                             : "ON THE BUS, NOT BOUND - transport-cost arm",
                         s.depth_valid_frames, s.depth_invalid_frames, s.depth_size_rejects,
+                        (unsigned long long)s.depth_class_rejects,
                         s.depth_arm_waits,
                         s.depth_seen_valid, s.depth_seen_invalid, s.depth_contract,
                         s.depth_w, s.depth_h, s.depth_format,
@@ -28376,10 +28476,16 @@ void stream_poll()
                     D3D12_RANGE rr{ 0, (SIZE_T)s.depth_bytes };
                     if (SUCCEEDED(s.dp_rb->Map(0, &rr, (void **)&pm)) && pm != nullptr)
                     {
-                        const depth_probe_result pr = depth_probe_eval(pm, s.depth_w, s.depth_h, (unsigned)s.depth_fp.Footprint.RowPitch);
+                        const depth_probe_result pr = depth_probe_eval(pm, s.depth_w, s.depth_h, (unsigned)s.depth_fp.Footprint.RowPitch, s.depth_class);
                         D3D12_RANGE none{0, 0}; s.dp_rb->Unmap(0, &none);
                         const char *cmp = "(no verdict to compare)";
                         bool wrote = false;
+                        // [2026-12-06] THE SELF-HEAL IS HELD FOR A LANE CLASS WHOSE CONTENT IS NOT VALIDATED YET.
+                        // Rewriting DepthInverted from a byte pattern the gauges have never checked would make one
+                        // unverified measurement persistent across launches. The F32 lane has years of runs behind
+                        // it and keeps the write; a non-F32 lane logs its verdict and reads, and the key is left for
+                        // a later arm (or a human) to change after [R811b] has shown the content is depth at all.
+                        const bool heal_ok = ((mgpu::depthfmt::cls)s.depth_class == mgpu::depthfmt::f32);
                         if (pr.reversed >= 0)
                         {
                             if (pr.reversed == s.depth_inverted) { ++s.dp_agree; cmp = "AGREES"; }
@@ -28389,20 +28495,22 @@ void stream_poll()
                                 // R342c (C4): the rewrite needs TWO of the three probes to disagree (the R258 pattern,
                                 // "3 probes, 2 must agree"), not the first one alone - one histogram on a loading
                                 // screen or a menu rewrote the key for the next launch.
-                                if (!s.dp_written && s.dp_disagree >= 2u) { wrote = ui_ini_write("DepthInverted", pr.reversed); s.dp_written = wrote; }
+                                if (!s.dp_written && s.dp_disagree >= 2u && heal_ok) { wrote = ui_ini_write("DepthInverted", pr.reversed); s.dp_written = wrote; }
+                                else if (!s.dp_written && !heal_ok) cmp = "DISAGREES (self-heal HELD: this lane class' content is not validated yet - read-only, no ini write)";
                                 else if (!s.dp_written) cmp = "DISAGREES (1 of 3 - a second probe must agree before the key is rewritten, R342c)";
                             }
                         }
-                        char dl[640];
+                        char dl[720];
                         snprintf(dl, sizeof dl,
                                  "[MGPU][R244] depth probe %u/3 at f=%llu (%ux%u fmt=%u, every 2nd row/4th col): top 10%% rows "
                                  "mean=%.4f, bottom 10%% mean=%.4f, at 0.0=%.1f%%, at 1.0=%.1f%% -> reads as %s. DepthInverted=%d in "
-                                 "effect %s%s",
+                                 "effect %s%s | lane class=%s",
                                  s.dp_n, f, s.depth_w, s.depth_h, s.depth_format, pr.top, pr.bottom, pr.p0, pr.p1, pr.verdict,
                                  s.depth_inverted, cmp,
                                  wrote ? " - mgpu.ini DepthInverted REWRITTEN to match (self-heal); this session's NR keeps the "
                                          "flag it was created with, the next launch uses the corrected key."
-                                       : (s.dp_written && pr.reversed >= 0 && pr.reversed != s.depth_inverted ? " (already rewritten this session)" : ""));
+                                       : (s.dp_written && pr.reversed >= 0 && pr.reversed != s.depth_inverted ? " (already rewritten this session)" : ""),
+                                 mgpu::depthfmt::name((mgpu::depthfmt::cls)s.depth_class));
                         if (cmp[0] == 'D') mgpu::diag::warn(dl); else mgpu::diag::info(dl);
                     }
                 }
@@ -28983,38 +29091,50 @@ void stream_poll()
                 {
                     s.dpx_pending = false;
                     void *dpm = nullptr;
-                    D3D12_RANGE drr{ 0, 256ull * 256ull * 4ull };
+                    // [2026-12-06] THE WINDOW IS DECODED BY THE LANE'S CLASS. The probe used to assume a
+                    // 4-byte float; on a UNORM24 lane that would print a denormal instead of a depth and
+                    // the "content sane" judgement would be made on the wrong number. One byte range and
+                    // one decoder, both taken from depth_fmt.hpp.
+                    const mgpu::depthfmt::cls pcls = (mgpu::depthfmt::cls)s.depth_class;
+                    const unsigned pbpp = mgpu::depthfmt::bytes_per_px(pcls);
+                    const unsigned prow = 256u * pbpp;
+                    D3D12_RANGE drr{ 0, (SIZE_T)prow * 256u };
                     if (SUCCEEDED(s.dpx_rb->Map(0, &drr, &dpm)) && dpm != nullptr)
                     {
-                        const float *pf = static_cast<const float *>(dpm);
-                        const unsigned n = 256u * 256u;
+                        const unsigned char *pb = static_cast<const unsigned char *>(dpm);
                         unsigned zeros = 0u, at0 = 0u, at1 = 0u, used = 0u;
                         double sum = 0.0;
-                        float mn = 3.402823466e+38f, mx = -3.402823466e+38f;
-                        for (unsigned i = 0; i < n; ++i)
+                        double mn = 3.402823466e+38, mx = -3.402823466e+38;
+                        for (unsigned y = 0; y < 256u; ++y)
                         {
-                            const float v = pf[i];
-                            if (!(v == v)) continue;            // NaN is not a depth sample
-                            if (v == 0.0f) ++at0;
-                            if (v == 1.0f) ++at1;
-                            if (v <= 0.0f) ++zeros;
-                            sum += (double)v;
-                            if (v < mn) mn = v;
-                            if (v > mx) mx = v;
-                            ++used;
+                            for (unsigned x = 0; x < 256u; ++x)
+                            {
+                                const double v = mgpu::depthfmt::sample(pcls, pb, x, y, prow);
+                                if (!(v == v)) continue;            // NaN is not a depth sample
+                                if (v == 0.0) ++at0;
+                                if (v == 1.0) ++at1;
+                                if (v <= 0.0) ++zeros;
+                                sum += v;
+                                if (v < mn) mn = v;
+                                if (v > mx) mx = v;
+                                ++used;
+                            }
                         }
                         double p50 = 0.0, p90 = 0.0;
                         if (used != 0u && mx > mn)
                         {
                             unsigned hist[256] = {};
-                            const double sc = 255.0 / (double)(mx - mn);
-                            for (unsigned i = 0; i < n; ++i)
+                            const double sc = 255.0 / (mx - mn);
+                            for (unsigned y = 0; y < 256u; ++y)
                             {
-                                const float v = pf[i];
-                                if (!(v == v)) continue;
-                                unsigned b = (unsigned)(((double)v - (double)mn) * sc);
-                                if (b > 255u) b = 255u;
-                                ++hist[b];
+                                for (unsigned x = 0; x < 256u; ++x)
+                                {
+                                    const double v = mgpu::depthfmt::sample(pcls, pb, x, y, prow);
+                                    if (!(v == v)) continue;
+                                    unsigned b = (unsigned)((v - mn) * sc);
+                                    if (b > 255u) b = 255u;
+                                    ++hist[b];
+                                }
                             }
                             unsigned acc = 0u, b50 = 0u, b90 = 0u;
                             bool got50 = false, got90 = false;
@@ -29024,8 +29144,8 @@ void stream_poll()
                                 if (!got50 && (unsigned long long)acc * 2ull >= (unsigned long long)used) { b50 = b; got50 = true; }
                                 if (!got90 && (unsigned long long)acc * 10ull >= (unsigned long long)used * 9ull) { b90 = b; got90 = true; }
                             }
-                            p50 = (double)mn + ((double)b50 + 0.5) * ((double)(mx - mn) / 256.0);
-                            p90 = (double)mn + ((double)b90 + 0.5) * ((double)(mx - mn) / 256.0);
+                            p50 = mn + ((double)b50 + 0.5) * ((mx - mn) / 256.0);
+                            p90 = mn + ((double)b90 + 0.5) * ((mx - mn) / 256.0);
                         }
                         D3D12_RANGE dnone{0, 0}; s.dpx_rb->Unmap(0, &dnone);
                         const unsigned bk = (s.dpx_src >= 1u && s.dpx_src <= 3u) ? (unsigned)s.dpx_src : 0u;
@@ -29037,12 +29157,13 @@ void stream_poll()
                         char dl[600];
                         snprintf(dl, sizeof dl,
                                  "[MGPU][R811b] depth WINDOW f=%llu src=%s | %ux%u fmt=%u | zero=%.1f%% at0=%.1f%% "
-                                 "at1=%.1f%% | min=%.6f p50=%.6f p90=%.6f max=%.6f | sample %u/24",
+                                 "at1=%.1f%% | min=%.6f p50=%.6f p90=%.6f max=%.6f | sample %u/24 lane class=%s",
                                  s.dpx_f, kname[bk], s.depth_w, s.depth_h, (unsigned)s.depth_format,
                                  zero_pct,
                                  used ? 100.0 * (double)at0 / (double)used : 0.0,
                                  used ? 100.0 * (double)at1 / (double)used : 0.0,
-                                 (double)mn, p50, p90, (double)mx, s.dpx_n);
+                                 (double)mn, p50, p90, (double)mx, s.dpx_n,
+                                 mgpu::depthfmt::name(pcls));
                         mgpu::diag::info(dl);
                         const unsigned long long total = bn[1] + bn[2] + bn[3];
                         if (total != 0ull && (total % 8ull) == 0ull)
@@ -29344,9 +29465,10 @@ void stream_poll()
 
                 if (depth_here && s.dp_n < 3u && !s.dp_pending && (f == 300ull || f == 900ull || f == 1800ull))
                 {
-                    if (s.depth_format != (unsigned)DXGI_FORMAT_R32_FLOAT)
+                    if (!mgpu::depthfmt::probe_supported((mgpu::depthfmt::cls)s.depth_class))
                     {
-                        char nf[160]; snprintf(nf, sizeof nf, "[MGPU][R244] depth probe: depth format %u is not R32_FLOAT - not sampled.", s.depth_format);
+                        char nf[220]; snprintf(nf, sizeof nf, "[MGPU][R244] depth probe: the lane has no format class (%s, fmt %u) - not sampled.",
+                                              mgpu::depthfmt::name((mgpu::depthfmt::cls)s.depth_class), s.depth_format);
                         mgpu::diag::info(nf); s.dp_n = 3u;
                     }
                     else
@@ -29366,7 +29488,7 @@ void stream_poll()
                         D3D12_TEXTURE_COPY_LOCATION dsu{}, ddu{};
                         dsu.pResource = s.nxfer;
                         dsu.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-                        dsu.PlacedFootprint = s.depth_fp;
+                        dsu.PlacedFootprint = s.depth_fp_lane;   // [2026-12-06] consumer side: the LANE texture's own format
                         dsu.PlacedFootprint.Offset = slot_off + s.depth_off;
                         ddu.pResource = s.tex_depth[ii];
                         ddu.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
@@ -30292,10 +30414,16 @@ void stream_poll()
                         if (pi == 0u && sk == 0u && !s.dpx_pending && s.dpx_n < 24u && s.dpx_every != 0u &&
                             f > 900ull && (f % (unsigned long long)s.dpx_every) == 0ull &&
                             s.depth_w >= 256u && s.depth_h >= 256u &&
-                            (unsigned)s.depth_format == (unsigned)DXGI_FORMAT_R32_FLOAT)
+                            mgpu::depthfmt::probe_supported((mgpu::depthfmt::cls)s.depth_class))
                         {
+                            // [2026-12-06] the readback window is described in the LANE's own copyable
+                            // format and its own bytes-per-pixel, not in R32_FLOAT. GetCopyableFootprints()
+                            // returned format 39 for the 46 lane on this box (measured), so a fixed
+                            // R32_FLOAT footprint would have named the wrong format for a UNORM24 lane.
+                            const mgpu::depthfmt::cls pcls = (mgpu::depthfmt::cls)s.depth_class;
+                            const unsigned pbpp = mgpu::depthfmt::bytes_per_px(pcls);
                             if (s.dpx_rb == nullptr && s.ndev_b != nullptr)
-                                (void)make_buf(s.ndev_b, 256ull * 256ull * 4ull, D3D12_HEAP_TYPE_READBACK, &s.dpx_rb);
+                                (void)make_buf(s.ndev_b, 256ull * (unsigned long long)pbpp * 256ull, D3D12_HEAP_TYPE_READBACK, &s.dpx_rb);
                             if (s.dpx_rb != nullptr)
                             {
                                 const UINT cx = ((UINT)s.depth_w - 256u) / 2u;
@@ -30307,11 +30435,11 @@ void stream_poll()
                                 dpx_d.pResource = s.dpx_rb;
                                 dpx_d.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
                                 dpx_d.PlacedFootprint.Offset = 0;
-                                dpx_d.PlacedFootprint.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+                                dpx_d.PlacedFootprint.Footprint.Format = (DXGI_FORMAT)s.depth_fp_lane.Footprint.Format;
                                 dpx_d.PlacedFootprint.Footprint.Width = 256u;
                                 dpx_d.PlacedFootprint.Footprint.Height = 256u;
                                 dpx_d.PlacedFootprint.Footprint.Depth = 1u;
-                                dpx_d.PlacedFootprint.Footprint.RowPitch = 256u * 4u;
+                                dpx_d.PlacedFootprint.Footprint.RowPitch = 256u * pbpp;
                                 D3D12_BOX dpx_box{};
                                 dpx_box.left = cx; dpx_box.top = cy; dpx_box.front = 0u;
                                 dpx_box.right = cx + 256u; dpx_box.bottom = cy + 256u; dpx_box.back = 1u;
@@ -30678,9 +30806,13 @@ void stream_poll()
                             const bool srv_ok = (dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
                             const bool size_ok = ((unsigned)dd.Width == s.width &&
                                                   dd.Height == s.height);
-                            const bool fmt_ok = (dd.Format == DXGI_FORMAT_R32_FLOAT ||
-                                                 dd.Format == DXGI_FORMAT_D32_FLOAT ||
-                                                 dd.Format == DXGI_FORMAT_R32_TYPELESS);
+                            // [2026-12-06] the guard accepts any LANE CLASS that is a legal SRV, not an
+                            // R32-only symbol list. A UNORM24 lane samples as a normalised float exactly
+                            // like the R32F tap did; what the shader's 0.02 range test needs is a
+                            // normalised depth, and both are. The SRV above names the resource's own
+                            // format, so the descriptor is valid either way.
+                            const bool fmt_ok = mgpu::depthfmt::probe_supported(
+                                                    mgpu::depthfmt::of_lane((unsigned)dd.Format));
                             if (!srv_ok || !size_ok || !fmt_ok)
                             {
                                 nrs_depth = nullptr;

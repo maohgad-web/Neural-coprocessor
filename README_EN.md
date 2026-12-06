@@ -43,7 +43,9 @@ Only `A→consumer`, `B`, `C→consumer` are legal; `A+C` and `B+C` create two w
 | Kingdom Come 2 (native DLSS) | C only | `captured 1880/1880`; vectors 1802/1801; `framesPresented=2 genResult=0`; no TDR | normal |
 | Dead Island 2 | A only (`FfxBackend=0`) | depth kept 2023/2101; vectors 2031/2101; `framesPresented=5` | flicker gone; FSR2's own stripes remain |
 
-KCD2's declared depth is 24-bit (`R24G8_TYPELESS`) while the lane is `R32_FLOAT`, so the format family refuses it (`refused: format 960`); the ReShade tap carries depth and the picture is normal — a pre-existing coverage gap, not a regression from this build.
+~~KCD2's declared depth is 24-bit (`R24G8_TYPELESS`) while the lane is `R32_FLOAT`, so the format family refuses it (`refused: format 960`); the ReShade tap carries depth and the picture is normal — a pre-existing coverage gap, not a regression from this build.~~
+
+> **2026-12-06 16:46 update (build `2,114,048 B` / `C8309E9D…`, not repackaged yet):** the sentence above is superseded. The lane is now built from the **format class of the source**: KCD2's 24-bit declared depth goes into a `R24_UNORM_X8_TYPELESS` (fmt 46) lane and is no longer refused. Measured in one run: `[R376d] lane class=UNORM24 lane fmt=46`, `[R376] copied 3360/3600` (the 240 difference is all pre-arm `not-armed`), `[R63] producer valid=3901/3901 class-rejected=0`, `[R811b] src=declared fmt=46 zero=0%`, `[XFG][HO] presents=3600 framesPresented=2 genResult=0`, zero `DEVICE_HUNG`. RE4/DI2 regression is in `40_reports/RUN_20261206_1700_KCD2_24bit_depth_class_ZH.md`. 44/45 cannot be the lane texture (44 is typeless, 45 is depth-only); 46 is the SRV-able member of that family — device readings and reasoning in §1.1/§2.3 of that report.
 
 ### Packages
 

@@ -10,6 +10,7 @@
 
 #include "depth_src.hpp"
 #include "depth_sel.hpp"      // [S1b 2026-11-25] the four-layer net's glue, 0.5.1's DF-2, wired again
+#include "depth_fmt.hpp"      // 2026-12-06: the format CLASS table (which source belongs in which lane)
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // stream_depth_from_game, depth_lane_t
 #include "mgpu_ini_parser.hpp"
@@ -34,6 +35,7 @@ std::atomic<unsigned long long> g_why[7] = {};
 std::atomic<unsigned long long> g_ref_funnel{0};   // [S1b] the funnel said NONE / held a different handle
 int g_refuse = 0;   // set by record(): 1 multisampled, 2 format, 3 size, 4 funnel-none, 5 funnel-hold
 std::atomic<unsigned long long> g_ref_fmt{0}, g_ref_size{0}, g_ref_ms{0}, g_ref_state{0}, g_ref_life{0}, g_not_live{0};
+std::atomic<unsigned long long> g_ref_class{0};   // [2026-12-06] format refusals where BOTH ends have a known class
 std::atomic<bool> g_said_fmt{false}, g_said_size{false}, g_said_ms{false}, g_said_state{false}, g_said_life{false}, g_said_first{false};
 
 // One source resource remembered, so GetDevice / GetCopyableFootprints run when it changes, not per frame.
@@ -81,33 +83,19 @@ bool read_ini(int &mode, unsigned &state, bool &have, bool &contract, int &funne
     return true;
 }
 
-// Formats CopyTextureRegion may copy into the lane's footprint: the lane's own typeless family, one plane.
-bool same_family(unsigned lane_fmt, unsigned src_fmt)
+// [2026-12-06] THE COPY GUARD IS THE FORMAT CLASS TABLE, NOT A SYMBOL LIST PER LANE FORMAT.
+//
+// The old `same_family(lane_fmt, src_fmt)` listed the 32-bit float symbols (39/40/41) plus the 8-byte
+// depth+stencil family (19/20/21, whose copied plane is 4-byte float). It had no way to express
+// "24-bit UNORM belongs in a 24-bit lane", so KCD2's declared R24G8_TYPELESS (44) was refused against
+// an R32_FLOAT lane on every frame. Adding 44 to that list would have been the wrong fix (2026-11-22
+// already judged it): the bytes would be copied but read as floats.
+//
+// The guard is now "the source's numeric class equals the lane's numeric class" (depth_fmt.hpp).
+// A source of another class is refused here and counted; the frame is sealed without depth.
+bool lane_accepts(unsigned lane_fmt, unsigned src_fmt)
 {
-    switch ((DXGI_FORMAT)lane_fmt)
-    {
-    case DXGI_FORMAT_R32_FLOAT:
-        // [0.5.1 NICE parity, DF-3c] The game declares its depth as the 8-byte
-        // depth+stencil family (19/20/21), but the plane that is copied is the
-        // 4-byte depth plane: GetCopyableFootprints() below returns format 39
-        // (R32_TYPELESS) for it, and the destination footprint follows that, so
-        // the copy is a 4-byte depth-plane copy into this R32 lane. 0.5.1's
-        // guard was byte-width (bsrc == blane) and accepted exactly this; the
-        // symbolic list here was too narrow. Three symbols, no format
-        // conversion, no lane change.
-        return src_fmt == (unsigned)DXGI_FORMAT_R32_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS ||
-               src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
-    case DXGI_FORMAT_R16_UNORM:
-        return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D16_UNORM ||
-               src_fmt == (unsigned)DXGI_FORMAT_R16_UNORM;
-    case DXGI_FORMAT_R16_FLOAT:
-        return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_R16_FLOAT;
-    default:
-        return false;
-    }
+    return mgpu::depthfmt::can_copy(mgpu::depthfmt::of_lane(lane_fmt), src_fmt);
 }
 
 struct job
@@ -167,18 +155,22 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         g_ref_ms.fetch_add(1, std::memory_order_relaxed);
         g_refuse = 1;
         say_once(g_said_ms, "[MGPU][R376] DepthSource: the game's depth is multisampled or not a 2D texture - not copied, "
-                            "the tap carries depth for these frames. Said once; the count is on the periodic line.");
+                            "a same-class tap carries depth for these frames. Said once; the count is on the periodic line.");
         return false;
     }
-    if (!same_family(ln.format, (unsigned)d.Format))
+    if (!lane_accepts(ln.format, (unsigned)d.Format))
     {
         g_ref_fmt.fetch_add(1, std::memory_order_relaxed);
+        if (mgpu::depthfmt::of_source((unsigned)d.Format) != mgpu::depthfmt::none)
+            g_ref_class.fetch_add(1, std::memory_order_relaxed);
         g_refuse = 2;
         if (!g_said_fmt.exchange(true))
         {
-            snprintf(l, sizeof l, "[MGPU][R376] DepthSource: the game's depth is format %u and the depth lane is format %u - "
-                     "not one copyable family (a depth + stencil format, or another width), so it is not copied and the "
-                     "tap carries depth for these frames. Said once.", (unsigned)d.Format, ln.format);
+            snprintf(l, sizeof l, "[MGPU][R376] DepthSource: the game's depth is format %u (%s) and the depth lane is format %u "
+                     "(%s) - different numeric classes, so it is not copied (copying would reinterpret its bits). A frame the "
+                     "declaration does not fill is sealed without depth unless a tap of the same class carries it. Said once.",
+                     (unsigned)d.Format, mgpu::depthfmt::name(mgpu::depthfmt::of_source((unsigned)d.Format)),
+                     ln.format, mgpu::depthfmt::name(mgpu::depthfmt::of_lane(ln.format)));
             mgpu::diag::info(l);
         }
         return false;
@@ -198,7 +190,7 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
         if (!g_said_size.exchange(true))
         {
             snprintf(l, sizeof l, "[MGPU][R376] DepthSource: the game's depth is %ux%u (image %ux%u) and the depth lane is %ux%u - "
-                     "not copied, the tap carries depth for these frames. DepthTransport=3 sizes the lane to the game's "
+                     "not copied, a same-class tap carries depth for these frames. DepthTransport=3 sizes the lane to the game's "
                      "render size. Said once.", (unsigned)d.Width, d.Height, j.box_w, j.box_h, ln.width, ln.height);
             mgpu::diag::info(l);
         }
@@ -259,12 +251,12 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     if (!g_said_first.exchange(true))
     {
         snprintf(l, sizeof l, "[MGPU][R376] DepthSource=%d ACTIVE: first copy of the game's own depth, %s, resource 0x%llx %ux%u "
-                 "format %u (footprint format %u) state 0x%X (%s) into slot %u of the depth lane %ux%u. Frames it lands on "
-                 "are sealed with this depth; every other frame takes the tap.",
+                 "format %u (footprint format %u) state 0x%X (%s) into slot %u of the depth lane %ux%u fmt=%u (%s). Frames it lands on "
+                 "are sealed with this depth; every other frame takes a same-class tap, or no depth.",
                  g_mode.load(std::memory_order_relaxed), j.route == 1 ? "at the game's DLSS evaluate" : (j.route == 3 ? "at the game's FSR upscale call" : "at the Streamline tag"),
                  (unsigned long long)(uintptr_t)j.res, (unsigned)d.Width, d.Height, (unsigned)d.Format,
                  (unsigned)dst.PlacedFootprint.Footprint.Format, j.state, j.route == 1 ? "ASSUMED, DepthSourceState" : "declared by the game",
-                 ln.slot, ln.width, ln.height);
+                 ln.slot, ln.width, ln.height, ln.format, mgpu::depthfmt::name(mgpu::depthfmt::of_lane(ln.format)));
         mgpu::diag::info(l);
     }
     return true;
@@ -286,10 +278,11 @@ void attempt(job &j)
     {
         char l[520];
         snprintf(l, sizeof l, "[MGPU][R376] DepthSource=%d, totals: attempts %llu | copied %llu | frames sealed with the game's depth %llu | "
-                 "refused: format %llu, size %llu, multisampled %llu, state not declared %llu, lifecycle %llu | "
-                 "stream not live, lane busy or slot already filled %llu. A frame without a copy takes the tap.",
+                 "refused: format %llu (of which another class %llu), size %llu, multisampled %llu, state not declared %llu, lifecycle %llu | "
+                 "stream not live, lane busy or slot already filled %llu. A frame without a copy takes a same-class tap, or no depth.",
                  g_mode.load(std::memory_order_relaxed), n, g_copies.load(std::memory_order_relaxed), g_sealed.load(std::memory_order_relaxed),
-                 g_ref_fmt.load(std::memory_order_relaxed), g_ref_size.load(std::memory_order_relaxed), g_ref_ms.load(std::memory_order_relaxed),
+                 g_ref_fmt.load(std::memory_order_relaxed), g_ref_class.load(std::memory_order_relaxed),
+                 g_ref_size.load(std::memory_order_relaxed), g_ref_ms.load(std::memory_order_relaxed),
                  g_ref_state.load(std::memory_order_relaxed), g_ref_life.load(std::memory_order_relaxed),
                  n - g_copies.load(std::memory_order_relaxed) - g_ref_fmt.load(std::memory_order_relaxed) -
                      g_ref_size.load(std::memory_order_relaxed) - g_ref_ms.load(std::memory_order_relaxed) -
@@ -426,3 +419,4 @@ void on_declared(void *cmd_list, unsigned long long resource, unsigned state, un
 void note_sealed() { g_sealed.fetch_add(1, std::memory_order_relaxed); }
 }   // namespace depthsrc
 }   // namespace mgpu
+
