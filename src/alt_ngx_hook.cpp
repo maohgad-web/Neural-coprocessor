@@ -73,6 +73,13 @@ pf_eval    g_t_eval = nullptr;
 pf_release g_t_release = nullptr;
 
 uintptr_t g_self_lo = 0, g_self_hi = 0;   // the bridge's own image: its NGX calls are not the game's
+// [ARM 2026-12-06] ONE EXCEPTION, AND IT IS THE WHOLE POINT OF THIS ARM.
+// The self-bypass keeps the bridge's OWN neural calls (the NR stage, on the second card, with its own parameter
+// block) from overwriting the game's contract. It must not also hide the SR evaluate that the replacement point
+// makes on the GAME's device with the GAME's four resources: that call is indistinguishable from a native
+// title's, and the capture (table + R106 vectors + R376 depth) is written for exactly it. Set around that one
+// call in fsr2_dlss.cpp; cleared immediately after. Thread-local: the detour runs on the caller's thread.
+thread_local bool t_own_as_game = false;
 std::atomic<bool> g_busy{false};
 std::atomic<int> g_tries{0};
 
@@ -109,6 +116,7 @@ void reg_del(unsigned long long h)
 
 inline bool own_call(void *ret)
 {
+    if (t_own_as_game) return false;   // [ARM 2026-12-06] our SR evaluate is a game-style call
     const uintptr_t ra = reinterpret_cast<uintptr_t>(ret);
     return ra >= g_self_lo && ra < g_self_hi;
 }
@@ -191,6 +199,9 @@ void refuse(const char *why)
 }
 #endif   // MGPU_ALT_HOOKS
 }   // namespace
+
+// [ARM 2026-12-06] OUTSIDE the anonymous namespace: fsr2_dlss.cpp links to this one.
+void set_own_as_game(bool on) { t_own_as_game = on; }
 
 bool wanted() { return g_want.load(std::memory_order_relaxed); }
 bool pending() { return g_want.load(std::memory_order_relaxed) && !g_live.load(std::memory_order_relaxed); }

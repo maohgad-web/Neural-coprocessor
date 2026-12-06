@@ -148,6 +148,11 @@
 #include "xess_fg.hpp"    // XeSS-FG on the neural card: the unload tail calls release/disarm
 #include "kcd2hdr.hpp"    // 2026-12-05: operator-approved KCD2 HDR10 one-byte quirk, default off
 #include "alt_ffx_hook.hpp"  // R381: N01950's FidelityFX hook as the FSR contract route, off unless FfxHook=1
+#include "alt_fsr2_hook.hpp" // F2: the legacy FSR2 API anchor, off unless FfxFsr2Hook=1 (UNTESTED)
+#include "fsr2_core.hpp"      // M1: the generic FSR2 pass anchor (FfxPassProbe; off by default)
+#include "re4_profile.hpp"    // M1: RE4's pure-data profile (pass ids, cb layout, chain slots, camera pass)
+#include "di2_profile.hpp"    // S3 (2026-12-06): DI2's pure-data profile (one pass row; the contract is declared by the title)
+#include "fsr2_profile.hpp"   // S3: the FfxProfile selector - the only place that knows profile NAMES live in data
 #include "alt_ngx_hook.hpp"  // R377: N01950's inline NGX hook as an alternative route, off unless NgxHook=1
 #include "depth_src.hpp"  // R376: the game's own depth as a lane source, off unless DepthSource=1|2|3
 #include "sl_tags.hpp"    // R300c/R300d (Dom's R220/R221): the Streamline-tagged vectors
@@ -671,6 +676,9 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             mgpu::depthsrc::init();   // R376: reads DepthSource. Key absent = nothing installed, mode 0
             mgpu::slcam::init();      // R379: reads FGCamera. Key absent = nothing installed
             mgpu::altffx::init();     // R381: reads FfxHook. Key absent = nothing installed
+            mgpu::altfsr2::init();    // F2: reads FfxFsr2Hook. Key absent = nothing installed
+            // F3a's pass events are registered in DllMain, before the game creates its pipelines:
+            // registering them at this swapchain one-shot missed the whole FSR2 chain (20:19 run).
             if (mgpu::depthsrc::present())
                 mgpu::sltags::set_depth_capture(&mgpu::depthsrc::on_sl_tag);
 
@@ -3470,6 +3478,40 @@ static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 static bool on_reshade_open_overlay(reshade::api::effect_runtime *runtime, bool open,
                                     reshade::api::input_source source)
 {
+    // [OW-1c 2026-12-05] RECORD ONLY for control flow: no early return, so the shipped mode-1 /
+    // R158 logic below runs exactly as it did. The flag is set ONLY for the BRIDGE runtime, and
+    // worker.cpp's hit-test tick reads it: while the overlay drawn on OUR swapchain is open, this
+    // window must take the hit test back or the panel can never be clicked.
+    //
+    // MEASURED 2026-12-05 (17:04 RE4 run, this very log line): Home opens the overlay on BOTH
+    // runtimes - "OPEN on the game runtime" then "OPEN on the BRIDGE runtime" two lines later
+    // (R158's mirror). Foreground stayed the GAME for the whole session (24 x "[MP3] fg=... owner=
+    // the GAME"), so this is not a focus theft and not a keyboard problem: the visible panel is the
+    // BRIDGE runtime's, and WS_EX_TRANSPARENT means it receives no mouse at all. The game's panel is
+    // behind our window, invisible, and gets every click. That is the whole mechanism.
+    //
+    // A bridged process has two ReShade runtimes (ReShade.ini / ReShade2.ini); DLSS5-Feeder hit the
+    // same shape under NVIDIA Smooth Motion's invisible proxy swapchain. Identity is by runtime
+    // pointer, so a close on the GAME's runtime can never clear a bridge overlay that is still up.
+    if (!mgpu::gpu1::dcomp_overlay_mode())
+    {
+        void *b = g_rt_bridge.load(std::memory_order_relaxed);
+        void *g = g_rt_game.load(std::memory_order_relaxed);
+        void *r = runtime;
+        const char *which = (b != nullptr && r == b) ? "BRIDGE"
+                            : (g != nullptr && r == g) ? "game"
+                            : (b == nullptr && g == nullptr) ? "unknown (no runtime mapped yet)" : "neither";
+        char l[340];
+        snprintf(l, sizeof l,
+                 "[MGPU][MP3] ReShade overlay %s on the %s runtime. The hit test is taken while the "
+                 "BRIDGE runtime's overlay is open (otherwise the window stays WS_EX_TRANSPARENT and "
+                 "the game keeps the real mouse); the game runtime's state never moves our hit test.",
+                 open ? "OPEN" : "CLOSED", which);
+        mgpu::diag::info(l);
+        if (b != nullptr && r == b)
+            mgpu::live_panel::set_reshade_overlay_open(open);   // read by worker.cpp's hit-test tick
+    }
+
     if (mgpu::gpu1::dcomp_overlay_mode())
     {
         // PanelOverPicture (N01950, live_panel.cpp). Off: straight through to
@@ -3996,6 +4038,8 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     if (mgpu::slcam::on()) mgpu::slcam::tick();                 // R379: FGCamera absent = one relaxed load
                     if (mgpu::altffx::pending()) mgpu::altffx::try_install();   // R381: FfxHook absent = one relaxed load
                     mgpu::altffx::tick();                                       // [N1-a] FSR route counters; FfxHook absent = one relaxed load
+                    if (mgpu::altfsr2::pending()) mgpu::altfsr2::try_install(); // F2: FfxFsr2Hook absent = one relaxed load
+                    mgpu::altfsr2::tick();                                      // F2 counters; key absent = one relaxed load
 
                     // ---- R103: HAND THE TRANSPORT THE GAME'S OWN HANDLE ----
                     //
@@ -4790,6 +4834,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         }
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+        mgpu::fsr2core::register_events(mgpu::fsr2profile::pick());   // M1: before the game creates its pipelines (keys read here, once). S3: FfxProfile picks the data.
         // PanelOverPicture (N01950): reads its key once and registers its
         // reshade_overlay event only when PanelOverPicture=1 (live_panel.cpp).
         mgpu::live_panel::attach(hModule);
@@ -4923,6 +4968,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // Discovery=1 installed them.
         mgpu::discovery::uninstall();
         mgpu::altffx::uninstall();   // R381: the FSR DLL's two entries get their bytes back (nothing unless the hook is live)
+        mgpu::altfsr2::uninstall();  // F2: the legacy FSR2 entries go back (nothing unless the hook is live)
+        mgpu::fsr2core::shutdown();  // M1: the pass anchor's events (nothing unless FfxPassProbe=1)
         mgpu::slcam::uninstall();    // R379: the slSetConstants slots go back (nothing unless the tap is installed)
         mgpu::altngx::uninstall();   // R377: the three entries of _nvngx.dll get their bytes back (nothing unless the hook is live)
         mgpu::calibrator::uninstall();

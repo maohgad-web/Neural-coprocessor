@@ -346,6 +346,7 @@ bool present() { return g_present.load(std::memory_order_relaxed); }
 int mode() { return g_mode.load(std::memory_order_relaxed); }
 bool wants_dlss() { return g_mode.load(std::memory_order_relaxed) == 1 || g_contract.load(std::memory_order_relaxed); }
 bool wants_fsr() { return g_mode.load(std::memory_order_relaxed) == 4 || g_contract.load(std::memory_order_relaxed); }
+unsigned long long attempts() { return g_attempts.load(std::memory_order_relaxed); }
 
 void read_live()
 {

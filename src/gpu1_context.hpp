@@ -1091,4 +1091,37 @@ void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long 
 // title/device-removed pair, 4 = at the end of the body. `post` was one opaque bucket in the first
 // version, and the first run's long presents were inside it with every other bracket at zero.
 void pace_mark_post(int which);
+
+// ===========================================================================
+// M6c (2026-12-06) - THE RENDER CARD'S NGX SESSION
+// ===========================================================================
+//
+// WHY A SECOND SESSION EXISTS. The neural stage's session is bound to this file's private device on
+// GPU 1: it reads textures carried across the link and writes a texture we present. The FSR2
+// replacement point needs the opposite arrangement - it reads the RENDER card's own colour, depth and
+// vectors and writes the game's own display-size output ON THE GAME'S OWN COMMAND LIST, so the
+// resource the game's next pass reads is the very one DLSS wrote. A different device means a
+// different NGX session. It is not a second backend and not a second loader.
+//
+// WHAT IS SHARED, and this is the point of it living here: every line of module resolution and
+// session bring-up. ngx_find_core (R240), sr_load_driver_snippet (C2-SR-c), load_private_snippet
+// (V46), ngx_resolve / ngx_resolve_strict (P1.0c), ngx_core_init_ladder (R255/R256/R274),
+// ngx_logging_info, ngx_app_id. The caller owns the FEATURE and its per-frame parameter block only.
+//
+// THE `why` STRING IS FILLED ON EVERY OUTCOME, success included. A session that did not open has to
+// say which rung answered what, or the next run is another guess.
+struct ngx_sr_session
+{
+    FARPROC create_feature   = nullptr;   // NVSDK_NGX_D3D12_CreateFeature    (the snippet's)
+    FARPROC evaluate_feature = nullptr;   // NVSDK_NGX_D3D12_EvaluateFeature  (the snippet's)
+    FARPROC release_feature  = nullptr;   // NVSDK_NGX_D3D12_ReleaseFeature   (the snippet's)
+    void *params             = nullptr;   // NVSDK_NGX_Parameter*, populated by the SR snippet itself
+    void *device             = nullptr;   // the ID3D12Device this session is bound to
+};
+
+// `d3d12_device` is the GAME's device. The session is opened once and cached; a later call - including
+// one with device == nullptr, which is how the backend releases a feature - returns the cached one.
+// FALSE MEANS: DO NOT CALL CreateFeature ON IT. On a session that reported a failure, CreateFeature
+// does not return an error, it takes the process with it (V44), and the caller keeps the game's FSR2.
+bool ngx_sr_open(void *d3d12_device, ngx_sr_session &out, char *why, size_t why_n);
 }

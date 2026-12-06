@@ -61,6 +61,13 @@ struct table
     unsigned long long depth;
     unsigned long long mvec;
     unsigned long long output;
+    // F1 (2026-12-05): the two OPTIONAL guides FSR2's upscale dispatch can carry. They are published only
+    // when the game declared them AND the declared resource is at least the render size - a smaller mask is
+    // not a mask of this frame's colour (OptiScaler FfxApi_Dx12.cpp:665-672 states the same rule). The
+    // FFX route is their only writer today; nothing consumes them yet, they exist so the contract is
+    // complete before F4 replaces the upscaler.
+    unsigned long long reactive;
+    unsigned long long transparency;
     // [DF-19 2026-11-25] WHICH PROVIDER THIS TABLE'S FIELDS CAME FROM: 1 = the game's NGX evaluate
     // (calibrator::capture), 2 = the game's FFX upscale dispatch (alt_ffx_hook.cpp ->
     // publish_external). Both already wrote this one table; nothing recorded which, so "whoever wrote
@@ -152,7 +159,10 @@ enum
     KEY_DISPLAY_EXT= 1u << 9,
     KEY_SUBRECTS   = 1u << 10,
     KEY_QUALITY    = 1u << 11,
-    KEY_DYNAMIC    = 1u << 12
+    KEY_DYNAMIC    = 1u << 12,
+    // F1: the optional FSR2 guides, present only when the FFX upscale dispatch declared them at >= render size.
+    KEY_REACTIVE     = 1u << 13,
+    KEY_TRANSPARENCY = 1u << 14
 };
 
 // R110. THE ARGUMENT IS PACKED. Low byte is the capture mode, exactly as it
@@ -225,8 +235,21 @@ struct cam
     void *hudless;
     unsigned hl_w, hl_h, hl_fmt;
     unsigned long long evals;            // the evaluate count at the moment of publishing
+    // [CAM 2026-12-05] M2: a camera read from a PASS constant buffer (RE Engine SceneInfo) states
+    // matrices, not a basis/lens. The DLSS-G block above keeps its derivation; this provider reports
+    // the view matrix it read and leaves lens_ok/basis_ok false. Additive fields only.
+    float world_to_view[16];
+    bool w2v_ok;
+    unsigned char src;                   // 1 = the DLSS-G block, 2 = a pass's SceneInfo
 };
 bool read_camera(cam &out);              // false = never published (the game's frame generator never ran)
+
+// [M2 2026-12-05] THE SECOND CAMERA PROVIDER: a pass's constant buffer (SceneInfo), published on its
+// own seqlock so the two writers never share one. The consumer prefers read_camera (a title that
+// states the camera to DLSS-G) and falls back to this one; that is the "one source per frame" rule.
+// False = never published (no such pass in this title, or it has not run yet).
+bool read_camera_external(cam &out);
+bool publish_camera_external(const cam &c);
 
 // Called once per frame from the same place the probe counts frames, so the
 // tap's frame column lines up with every other counter in the log. It also
@@ -403,7 +426,8 @@ void external_note_scene(unsigned long long handle);
 // is counted in contract_frame_counter(), which HistoryGate reads beside the DLSS count.
 // Works with Calib=0 too (no install rung is needed for it). The caller keeps the one-writer rule (it stays out
 // while DLSS captures). Always true.
-bool publish_external(table t);
+// F1/F3: the provider label is 2 for the FFX upscale dispatch, 3 for the RE4 pass-hash route.
+bool publish_external(table t, unsigned char src = 2u);
 unsigned long long contract_frame_counter();   // R382a: FSR contract publishes so far (0 for ever without FfxHook)
 
 } // namespace calibrator

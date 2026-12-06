@@ -334,6 +334,20 @@ void runtime_destroyed(reshade::api::effect_runtime *runtime)
 
 bool live() { return g_live.load(std::memory_order_relaxed) != 0; }
 
+// [OW-1 2026-12-05] MODE 0: the bridge runtime's overlay state, for the window's hit test.
+// Deliberately independent of PanelOverPicture - this is input routing, not the panel.
+static std::atomic<int> g_reshade_overlay_open{0};
+
+void set_reshade_overlay_open(bool open)
+{
+    g_reshade_overlay_open.store(open ? 1 : 0, std::memory_order_relaxed);
+}
+
+bool reshade_overlay_open()
+{
+    return g_reshade_overlay_open.load(std::memory_order_relaxed) != 0;
+}
+
 void set_live(bool up)
 {
     g_live.store(up ? 1 : 0, std::memory_order_relaxed);

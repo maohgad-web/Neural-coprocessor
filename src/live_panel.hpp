@@ -39,6 +39,18 @@ namespace mgpu::live_panel
     // bridge window's WM_NCHITTEST so the panel stays clickable while click-through is on.
     bool drawn_recently();
 
+    // [OW-1 2026-12-05] MODE 0 ONLY (DcompOverlay=0, the bridge owns a real window). Is the ReShade
+    // overlay open on THIS process's BRIDGE runtime? A bridged process has two ReShade runtimes -
+    // measured in ReShade.log: "Recreated runtime environment ... ReShade.ini" (the game's chain) and
+    // "... ReShade2.ini" (the GPU 1 chain). Two overlays, two ImGui contexts, both toggled by the same
+    // Home key. The one the user SEES is the bridge's, and it gets no mouse at all while the window is
+    // WS_EX_TRANSPARENT, so the window has to take the hit test back while it is open - Magpie's
+    // CursorManager does the same thing through IsCursorOnOverlay().
+    // Set from dllmain's reshade_open_overlay handler; read once per frame by the hit-test tick.
+    // Ungated by PanelOverPicture: this is input, not the panel.
+    void set_reshade_overlay_open(bool open);
+    bool reshade_overlay_open();
+
     // R158's init_effect_runtime / destroy_effect_runtime. Records the game's
     // runtime and the windowless GPU 1 runtime; drops the host on destroy.
     void note_runtime(reshade::api::effect_runtime *runtime, bool is_game);

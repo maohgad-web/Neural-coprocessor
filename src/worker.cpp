@@ -2008,9 +2008,36 @@ namespace
                 if (hit_through_enabled())
                 {
                     const bool panel_up = mgpu::live_panel::drawn_recently();
-                    set_hit_through(hwnd, !panel_up,
-                                    panel_up ? "the over-picture panel was drawn recently and needs the clicks"
-                                             : "the game owns the screen underneath");
+                    // [OW-1c 2026-12-05] Magpie's IsCursorOnOverlay half. Measured on this rig: Home
+                    // opens the overlay on BOTH ReShade runtimes (R158 mirror), the one the user SEES
+                    // is the BRIDGE runtime's, and while this window is WS_EX_TRANSPARENT that overlay
+                    // receives no mouse at all - every click goes to the game's invisible panel behind
+                    // this window. So the window takes the hit test while the BRIDGE overlay is open,
+                    // and goes back to transparent (game gets the real mouse) the moment it closes.
+                    const bool ov_up = mgpu::live_panel::reshade_overlay_open();
+                    const bool take = panel_up || ov_up;
+                    set_hit_through(hwnd, !take,
+                                    take ? (ov_up ? "the ReShade overlay on THIS window is open and needs the clicks"
+                                                  : "the over-picture panel was drawn recently and needs the clicks")
+                                         : "the game owns the screen underneath");
+                    // [OW-1b] A cheap foreground witness, every 10 s. "Keyboard dead" is a question
+                    // about who owns the foreground, and this arm printed nothing about it before
+                    // (the pump's line only prints on the pump arm). GetForegroundWindow is one call.
+                    if ((frame % 600) == 0)
+                    {
+                        HWND fg = GetForegroundWindow();
+                        HWND game_w = (HWND)mgpu::gpu1::dcomp_game_hwnd();
+                        char fl[300];
+                        snprintf(fl, sizeof fl,
+                                 "[MGPU][MP3] fg=f=%llu owner=%s (our window %s, game %s) overlay-open=%s hit-test=%s",
+                                 (unsigned long long)frame,
+                                 (fg == hwnd) ? "OUR WINDOW" : (fg == game_w) ? "the GAME" : (fg == nullptr) ? "NULL" : "another window",
+                                 (fg == hwnd) ? "YES" : "no",
+                                 (fg == game_w) ? "YES" : "no",
+                                 ov_up ? "on the BRIDGE runtime" : "no",
+                                 take ? "TAKEN" : "through");
+                        mgpu::diag::info(fl);
+                    }
                 }
                 mgpu::gpu1::pace_mark_post(2);   // R440: end of follow_foreground + the hit-test read
                 if (frame == 1)

@@ -41,6 +41,9 @@ int  mode();          // one relaxed load: 0 tap, 1 DLSS evaluate, 2 / 3 Streaml
 // of whichever contract call arrives. It is honoured as DepthSource 1 at a DLSS evaluate and 4 at an FSR dispatch.
 bool wants_dlss();    // mode 1, or DepthContract=1
 bool wants_fsr();     // mode 4, or DepthContract=1
+// [GAUGE 2026-12-06] how many times the lane was ASKED for the depth. A caller can print this before and after
+// its call, which turns "the call is wired" from a claim about source code into a measurement.
+unsigned long long attempts();
 void read_live();     // bridge thread: the key again (only when it was present at init)
 
 // calibrator hook_evaluate (game's render thread), scene feature, once per frame; mode 1 only.

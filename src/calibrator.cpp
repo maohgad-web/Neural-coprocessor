@@ -686,6 +686,12 @@ static void cam_probe(const NVSDK_NGX_Parameter *p, bool from_fg)
 // No lock, no allocation, no wait: a seqlock publish, the same shape `read(table&)` uses.
 static std::atomic<unsigned> g_cam_seq{0u};
 static cam g_cam_pub{};
+// [M2 2026-12-05] the second camera provider's own seqlock. Kept apart from the DLSS-G one on
+// purpose: two writers on one seqlock can tear, and a try-lock on the game's evaluate path is a
+// worse trade than one more 200-byte publish slot.
+static std::atomic<unsigned> g_camx_seq{0u};
+static cam g_camx_pub{};
+static std::mutex g_camx_write;
 
 static void cam_publish(const NVSDK_NGX_Parameter *p)
 {
@@ -818,6 +824,7 @@ static void cam_publish(const NVSDK_NGX_Parameter *p)
 
     g_cam_seq.fetch_add(1u, std::memory_order_release);
     std::atomic_thread_fence(std::memory_order_release);
+    c.src = 1u;   // [M2] a DLSS-G block camera, for the source line and the consumer's priority
     g_cam_pub = c;
     std::atomic_thread_fence(std::memory_order_release);
     g_cam_seq.fetch_add(1u, std::memory_order_release);
@@ -846,6 +853,12 @@ static void store_table(table t)
         if ((t.have & KEY_DEPTH) == 0u && (prev.have & KEY_DEPTH) != 0u) { t.depth = prev.depth; t.have |= KEY_DEPTH; }
         if ((t.have & KEY_MVEC) == 0u && (prev.have & KEY_MVEC) != 0u) { t.mvec = prev.mvec; t.have |= KEY_MVEC; }
         if ((t.have & KEY_OUTPUT) == 0u && (prev.have & KEY_OUTPUT) != 0u) { t.output = prev.output; t.have |= KEY_OUTPUT; }
+        // F1: the optional guides follow the same same-frame merge rule as the four mandatory resources -
+        // a second capture in this frame that did not declare them must not erase the ones that did.
+        if ((t.have & KEY_REACTIVE) == 0u && (prev.have & KEY_REACTIVE) != 0u)
+        { t.reactive = prev.reactive; t.have |= KEY_REACTIVE; }
+        if ((t.have & KEY_TRANSPARENCY) == 0u && (prev.have & KEY_TRANSPARENCY) != 0u)
+        { t.transparency = prev.transparency; t.have |= KEY_TRANSPARENCY; }
         if ((t.have & KEY_MV_SCALE) == 0u && (prev.have & KEY_MV_SCALE) != 0u)
         { t.mv_scale_x = prev.mv_scale_x; t.mv_scale_y = prev.mv_scale_y; t.have |= KEY_MV_SCALE; }
         if ((t.have & KEY_RENDER_EXT) == 0u && (prev.have & KEY_RENDER_EXT) != 0u)
@@ -2514,6 +2527,43 @@ bool read_camera(cam &out)
     return false;
 }
 
+// [M2 2026-12-05] The pass/SceneInfo camera. A separate publish slot and the same bounded read, so
+// a source that publishes on the game's render thread cannot tear the DLSS-G block's reader.
+bool read_camera_external(cam &out)
+{
+    for (int i = 0; i < 4; ++i)
+    {
+        const unsigned s1 = g_camx_seq.load(std::memory_order_acquire);
+        if ((s1 & 1u) != 0u || s1 == 0u) continue;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        out = g_camx_pub;
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_camx_seq.load(std::memory_order_acquire) == s1) return true;
+    }
+    return false;
+}
+
+bool publish_camera_external(const cam &c)
+{
+    // [SYNTHESIS 2026-12-06] A LENS-ONLY CAMERA IS A CAMERA. The guard used to require a matrix because the
+    // only writer was the SceneInfo provider. A title that states cameraNear/Far/Fov in its upscaler call (the
+    // legacy FSR2 dispatch does, and OptiScaler feeds exactly those three to NGX) has no matrix to give - and
+    // the consumer already knows what to do with four scalars: gpu1_context.cpp builds the projection from
+    // them with the reference's XMMatrixPerspectiveFovLH (plus the inverted-depth near/far swap), and only the
+    // VIEW needs a basis. Refusing the lens would have been a guard against a case that was never reached, at
+    // the cost of the only camera this title can state.
+    if (c.src == 0u || (!c.v2c_ok && !c.w2v_ok && !c.lens_ok)) return false;
+    // The writer is at most one game thread per frame; the lock cannot be held by a reader (readers
+    // are lock-free) and the critical section is a 200-byte copy.
+    std::lock_guard<std::mutex> lock(g_camx_write);
+    g_camx_seq.fetch_add(1u, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+    g_camx_pub = c;
+    std::atomic_thread_fence(std::memory_order_release);
+    g_camx_seq.fetch_add(1u, std::memory_order_release);
+    return true;
+}
+
 // ---------------------------------------------------------------------------
 
 // R245: public, outside the anonymous namespace (the hook and the walker it
@@ -3193,7 +3243,7 @@ void external_note_scene(unsigned long long handle)
 static std::atomic<unsigned long long> g_contract_frames{0};
 unsigned long long contract_frame_counter() { return g_contract_frames.load(std::memory_order_relaxed); }
 
-bool publish_external(table t)
+bool publish_external(table t, unsigned char src)
 {
     // R382: no Calib test. N01950's instruction for the hook routes is Calib=0 (no install rungs); the table is
     // read by read(), which asks only whether anything was ever captured.
@@ -3203,7 +3253,7 @@ bool publish_external(table t)
     // [DF-19 2026-11-25] SAME TABLE, SAME MERGE RULE, AND NOW LABELLED. The FFX upscale call is the
     // provider that actually drove this frame's guides; labelling it lets [R139b] and any future
     // consumer tell it apart from a DLSS evaluate's table.
-    t.src = 2u;
+    t.src = src;   // 2 = FFX upscale dispatch, 3 = the RE4 pass-hash route (F3), 4 = the legacy FSR2 API / AOB route (M3)
     store_table(t);
     g_captures.fetch_add(1, std::memory_order_relaxed);
     return true;

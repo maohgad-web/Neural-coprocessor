@@ -71,6 +71,7 @@
 #include "fg_instr.hpp"   // R371: read-only frame-generation instruments. Off unless FGInstr=1 and FrameGen=4
 #include "alt_ngx_hook.hpp"   // R382: is N01950's contract path in use (NgxHook / FfxHook)
 #include "alt_ffx_hook.hpp"
+#include "alt_fsr2_hook.hpp"  // F2: the legacy FSR2 API route is a contract source too (untested)
 #include "sl_camera.hpp"   // R379: stamps each seal with the game's newest camera block. Off unless FGCamera=1
 #include "depth_src.hpp"   // R376: the game's own depth as a lane source. Off unless DepthSource=1|2|3
 #include "fg_map.hpp"     // D2.0 NR step one: read-only frame-gen vector map. Off unless NRFrameFilter=1 (one load per site)
@@ -2030,7 +2031,11 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
         if ((fm & (4u | 16u)) != 0u)
         {
             mgpu::calibrator::cam cc{};
-            if (mgpu::calibrator::read_camera(cc))
+            // [M2 2026-12-05] TWO PROVIDERS, ONE STRUCT, ONE CONSUMER. The DLSS-G block is preferred
+            // (a title that states the camera to its own frame generator); a title that states none
+            // (RE4: no Streamline, no sl.interposer.dll) falls back to the pass/SceneInfo provider.
+            // The source fields are what make the two distinguishable in the log, not a heuristic.
+            if (mgpu::calibrator::read_camera(cc) || mgpu::calibrator::read_camera_external(cc))
             {
                 // [GUIDE 2026-12-01] the HUD-less publish that stood here is DELETED with the tag it fed: the
                 // guide pairs that optional input with UI composition ENABLED (S:490-512) and we never enable it.
@@ -2161,7 +2166,7 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
                             // pixels, where y points down. So the two agree only after negating y, and this
                             // code used to hand the provider the matrix's raw y - a flipped sign for every frame
                             // in which the camera block was live. It is also the wrong priority: the title's own
-                            // declaration is the thing we transport (濠㈠湱澧楀Σ鎴﹀础閸愭彃绀嬪ù?, the matrix is a fallback for a
+                            // declaration is the thing we transport (濠电姰鍨瑰﹢杈ㄦ櫠濡も偓鍗遍柟杈剧畱绾偓闂佸憡鍔栬ぐ鍐矆鐎ｎ€?, the matrix is a fallback for a
                             // title that declares none.
                             if (g_xfg_guides.dw != 0u && g_xfg_guides.dh != 0u &&
                                 fabsf(jx_px) <= 0.5f && fabsf(jy_px) <= 0.5f && (jx != 0.0f || jy != 0.0f))
@@ -2217,7 +2222,11 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
                     // falsifiable on every sample rather than asserted once.
                     static unsigned cam_samp = 0u;
                     static bool full_said = false;
-                    if (cc.v2c_ok)
+                    // [M2 2026-12-05] The derived-vs-stated comparison needs a lens; a SceneInfo
+                    // camera states matrices only, so that comparison would compare the title's
+                    // matrix against a formula built from near=0. Skip it; [R381j] carries this
+                    // provider's numbers.
+                    if (cc.v2c_ok && cc.lens_ok)
                     {
                         ++cam_samp;
                         if (cam_samp >= 600u && (cam_samp % 600u) == 0u)
@@ -2260,10 +2269,21 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
                         }
                     }
                 }
-                if ((fm & 16u) && cc.basis_ok && fin && !cam_stale)
+                if ((fm & 16u) && fin && !cam_stale)
                 {
-                    cam_build_view(cc, g_xfg_guides.view);
-                    g_xfg_guides.view_ok = true;
+                    // [M2 2026-12-05] A provider that states the view matrix directly (the pass's
+                    // SceneInfo) is transported as-is; the basis derivation stays the fallback for a
+                    // title that states only basis + position (the DLSS-G block).
+                    if (cc.w2v_ok)
+                    {
+                        memcpy(g_xfg_guides.view, cc.world_to_view, sizeof g_xfg_guides.view);
+                        g_xfg_guides.view_ok = true;
+                    }
+                    else if (cc.basis_ok)
+                    {
+                        cam_build_view(cc, g_xfg_guides.view);
+                        g_xfg_guides.view_ok = true;
+                    }
                 }
             }
         }
@@ -2331,7 +2351,7 @@ static inline void r440_mark(std::atomic<long long> &a) { a.store(r440_qpc(), st
 
 // [C5 2026-12-01] WHAT THE PROVIDER LAST SAID IT PRESENTED, PUBLISHED FOR THE HOLE LINE.
 //
-// The operator's report was "婧愬抚 26 / 绁炵粡 40" during a load spike, and the HUD's own arithmetic (out = src x
+// The operator's report was "婵犙勫姇閹?26 / 缂佷胶鍋熺划?40" during a load spike, and the HUD's own arithmetic (out = src x
 // framesPresented, 500 ms window) says that pair implies framesPresented ~= 1.5 for a moment. Nothing in the log
 // could confirm it: present_status() ran once per 600 presents (~23 s), so a one-second dip was averaged away.
 // The HUD already probes it every 30 presents (~0.2 s) - this publishes that same value instead of adding a
@@ -4377,9 +4397,19 @@ namespace
         }
         r.top = nt ? top / (double)nt : 0.0; r.bottom = nb ? bot / (double)nb : 0.0;
         r.p0 = nall ? 100.0 * (double)n0 / (double)nall : 0.0; r.p1 = nall ? 100.0 * (double)n1 / (double)nall : 0.0;
-        if (r.p1 >= 95.0)      { r.reversed = 0; r.verdict = "STANDARD (frame cleared to far=1.0)"; }
-        else if (r.p0 >= 95.0) { r.reversed = 1; r.verdict = "REVERSED-Z (frame cleared to far=0.0)"; }
-        else if (r.top > r.bottom + 0.02 || (r.p1 > 2.0 && r.top > r.bottom)) { r.reversed = 0; r.verdict = "STANDARD (far=1.0, near=0.0)"; }
+        // [GAUGE 2026-12-06] A CLEARED FRAME IS NOT A VERDICT. These two branches used to conclude the depth
+        // convention from an all-zero (or all-one) buffer: "cleared to far=0.0" was read as reversed-Z. Measured
+        // on Dead Island 2: two probes sampled a cleared depth during loading, the gauge said REVERSED-Z twice,
+        // and the self-heal rewrote DepthInverted=1 - while every probe that actually had a scene (top 10% rows
+        // 0.0227 vs bottom 0.0000, 55.6% of samples at 0.0) read STANDARD. An unwritten or cleared buffer is
+        // byte-identical under both conventions, so it is UNDECIDED by construction: the criterion must be unique
+        // or it is not a criterion.
+        if (r.p1 >= 95.0 || r.p0 >= 95.0)
+        {
+            r.verdict = "UNDECIDED (the frame is uniformly cleared: both conventions look like this)";
+            return r;
+        }
+        if (r.top > r.bottom + 0.02 || (r.p1 > 2.0 && r.top > r.bottom)) { r.reversed = 0; r.verdict = "STANDARD (far=1.0, near=0.0)"; }
         else if (r.bottom > r.top + 0.02 || (r.p0 > 2.0 && r.top < r.bottom)) { r.reversed = 1; r.verdict = "REVERSED-Z (far=0.0, near=1.0)"; }
         return r;
     }
@@ -11871,6 +11901,7 @@ namespace
         unsigned long long depth_seen_valid = 0, depth_seen_invalid = 0;
         unsigned long long depth_report_at = 0;
         bool r312_hold_said = false;            // R312
+        bool r312_declared_said = false;        // R312: the route selected the declaration on a frame the tap's geometry disagreed
         unsigned long long r312_report_at = 0;  // R312
         // R315b (MVecBarrierSource=2): the second vector region (the tail copy during the judge
         // window), the readback for the compare, and the judge's bookkeeping. Key absent / 1:
@@ -15474,6 +15505,69 @@ namespace
         return s.structure_cap;
     }
 
+    // R847: the tuning family belongs to the CREATE block too, not only to the evaluate block.
+    // MEASURED 2026-12-05 (this build's own [R846] lines, one session): the arm created pass 1
+    // with style=-1 (nothing written at all) while a panel recreate of the SAME pass created it
+    // with style=2.00 - because that path inherited whatever the last evaluate had left in the
+    // shared parameter block. So the create block depended on history, and the same setting
+    // built two different features. This writes the family explicitly before every create, in
+    // the order the evaluate path uses (tuning, then the ini's Set.* escape hatch).
+    static void nr_apply_tuning(stream_state &s, unsigned pass)
+    {
+        const unsigned pi = (pass < stream_state::MAX_PASSES) ? pass : 0u;
+        s.nr_params->Set("DLSSNR.Intensity", s.intensity[pi]);
+        if (s.tuning_on)
+        {
+            s.nr_params->Set("DLSSNR.LocalToneStrength",      s.tone_strength);
+            s.nr_params->Set("DLSSNR.LocalStructureStrength", r406_structure(s));
+            s.nr_params->Set("DLSSNR.SkinStructureStrength",  s.skin_strength);
+            s.nr_params->Set("DLSSNR.Style",                  s.style);
+            s.nr_params->Set("DLSSNR.UseAutoMask", s.auto_mask ? 1u : 0u);
+        }
+        for (unsigned si = 0; si < s.set_n; ++si)
+        {
+            if (s.set_is_float[si]) s.nr_params->Set(s.set_key[si], s.set_f[si]);
+            else                    s.nr_params->Set(s.set_key[si], s.set_u[si]);
+        }
+    }
+
+    // R846: what a CreateFeature block ACTUALLY said, read BACK from the parameter block (typed
+    // Get) instead of printed from the variables we believe we set. One line per CreateFeature, so
+    // "the same settings built a different feature" becomes a diff between two lines instead of a
+    // source review, and so a hint of 0 (Light-FP8) is visibly distinct from "no hint written".
+    // A key that was never set reads back as an error and leaves the -1 sentinels, which is how an
+    // absent tuning parameter shows up in the line.
+    static void r846_create_block(const stream_state &s, const char *why, unsigned pass,
+                                  unsigned long r, const NVSDK_NGX_Handle *h)
+    {
+        unsigned w = 0u, hh = 0u, cw = 0u, ch = 0u, ow = 0u, oh = 0u, hint = 0xFFFFFFFFu;
+        float style = -1.0f, inten = -1.0f, tone = -1.0f, str = -1.0f, skin = -1.0f;
+        (void)s.nr_params->Get("DLSSNR.Width",  &w);
+        (void)s.nr_params->Get("DLSSNR.Height", &hh);
+        (void)s.nr_params->Get("DLSSNR.ColorSubrectWidth",  &cw);
+        (void)s.nr_params->Get("DLSSNR.ColorSubrectHeight", &ch);
+        (void)s.nr_params->Get("DLSSNR.OutputSubrectWidth",  &ow);
+        (void)s.nr_params->Get("DLSSNR.OutputSubrectHeight", &oh);
+        (void)s.nr_params->Get("DLSSNR.Hint.Render.Preset", &hint);
+        (void)s.nr_params->Get("DLSSNR.Style",               &style);
+        (void)s.nr_params->Get("DLSSNR.Intensity",           &inten);
+        (void)s.nr_params->Get("DLSSNR.LocalToneStrength",   &tone);
+        (void)s.nr_params->Get("DLSSNR.LocalStructureStrength", &str);
+        (void)s.nr_params->Get("DLSSNR.SkinStructureStrength",  &skin);
+        char b[400];
+        snprintf(b, sizeof b,
+                 "[MGPU][R846] NR CREATE BLOCK (%s) pass %u: %ux%u subrect c=%ux%u o=%ux%u "
+                 "hint=%s style=%.2f intensity=%.2f tone=%.2f structure=%.2f skin=%.2f | "
+                 "result=0x%08X handle=0x%p. READ IT AS: hint=-1 means no key was written at all "
+                 "(the snippet default), 0 means Light-FP8 explicitly, 1 Full-FP8, 2 Light-FP8 "
+                 "explicit; the tuning values are what the block carries AT CREATE.",
+                 why, pass + 1u, w, hh, cw, ch, ow, oh,
+                 (hint == 0xFFFFFFFFu) ? "-1" : (hint == 2u) ? "2" : (hint == 1u) ? "1" : (hint == 0u) ? "0" : "?",
+                 (double)style, (double)inten, (double)tone, (double)str, (double)skin,
+                 (unsigned)r, (const void *)h);
+        mgpu::diag::info(b);
+    }
+
     // R361: recreate pass 1's feature on the bridge thread (inside the open consume list, before the
     // frame's evaluates), when a live x1 <-> x2 switch changed its effective network. The old handle is
     // PARKED behind the stream fence (nrs_park_now's list, handle only) and released by nrs_tick_retired
@@ -15529,16 +15623,31 @@ namespace
         else if (p2f) { cw = s.p2r_w; chh = s.p2r_h; }
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
         s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
-        s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)want);
+        // R845 (D2): the SAME create block the arm writes. This path used to leave the four
+        // subrect pairs at the LAST EVALUATE's extent (the work scratch) while creating the
+        // feature at the cap, and it wrote the hint unconditionally - so a panel rebuild built a
+        // different feature from the same settings. Both are now the arm's rule: subrects at the
+        // extent being created, hint only when a key exists.
+        s.nr_params->Set("DLSSNR.ColorSubrectBaseX", 0u);
+        s.nr_params->Set("DLSSNR.ColorSubrectBaseY", 0u);
+        s.nr_params->Set("DLSSNR.ColorSubrectWidth",  (unsigned int)cw);
+        s.nr_params->Set("DLSSNR.ColorSubrectHeight", (unsigned int)chh);
+        s.nr_params->Set("DLSSNR.OutputSubrectBaseX", 0u);
+        s.nr_params->Set("DLSSNR.OutputSubrectBaseY", 0u);
+        s.nr_params->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)cw);
+        s.nr_params->Set("DLSSNR.OutputSubrectHeight", (unsigned int)chh);
+        nr_apply_tuning(s, i);   // R847: same create block as the arm, not whatever the block held
+        if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)want);
         arm_sentinel_set();
         unsigned long seh_code = 0ul;
         const NVSDK_NGX_Result rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nr_cre_v, s.nl,
                                                        (NVSDK_NGX_Feature)NVSDK_NGX_Feature_Reserved18,
                                                        s.nr_params, &s.nr_handle[i], &seh_code);
         arm_sentinel_clear();
+        r846_create_block(s, why, i, (unsigned long)rr, s.nr_handle[i]);   // R846: read back
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)s.width);
         s.nr_params->Set("DLSSNR.Height", (unsigned int)s.height);
-        s.nr_params->Set("DLSSNR.Hint.Render.Preset", 0u);
+        if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", 0u);
         QueryPerformanceCounter(&t1);
         char l[400];
         if (rr == NVSDK_NGX_Result_Success && s.nr_handle[i] != nullptr)
@@ -15601,6 +15710,18 @@ namespace
             const UINT chh = nrs1 ? s.nrs_h : s.height;
             s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
             s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
+            // R845 (D2): per pass, the subrects describe THIS pass's created extent. The single
+            // block above the loop wrote the work extent for every pass, so pass 2 (created at
+            // native) inherited pass 1's subrect.
+            s.nr_params->Set("DLSSNR.ColorSubrectBaseX", 0u);
+            s.nr_params->Set("DLSSNR.ColorSubrectBaseY", 0u);
+            s.nr_params->Set("DLSSNR.ColorSubrectWidth",  (unsigned int)cw);
+            s.nr_params->Set("DLSSNR.ColorSubrectHeight", (unsigned int)chh);
+            s.nr_params->Set("DLSSNR.OutputSubrectBaseX", 0u);
+            s.nr_params->Set("DLSSNR.OutputSubrectBaseY", 0u);
+            s.nr_params->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)cw);
+            s.nr_params->Set("DLSSNR.OutputSubrectHeight", (unsigned int)chh);
+            nr_apply_tuning(s, i);   // R847: same create block as the arm
             s.nr_preset_built[i] = r361_eff_preset(s, i, s.passes);   // R361
             if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)s.nr_preset_built[i]);   // R349: a recreated feature keeps its pass's hint
             unsigned long seh_code = 0ul;
@@ -15619,6 +15740,7 @@ namespace
                      "[MGPU][OURS][NRS] LIVE recreate handle %u/%u %ux%u: result=0x%08X handle=0x%p",
                      i + 1, s.nr_built, cw, chh, (unsigned)rr, (void *)s.nr_handle[i]);
             mgpu::diag::info(line);
+            r846_create_block(s, "live-scale", i, (unsigned long)rr, s.nr_handle[i]);   // R846
             if (rr != NVSDK_NGX_Result_Success || s.nr_handle[i] == nullptr) break;
         }
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)s.width);
@@ -17028,6 +17150,19 @@ namespace
                 }
                 s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
                 s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
+                // R845 (D2): one rule for every create path - the subrects describe the extent
+                // being CREATED, not whichever extent the last evaluate happened to leave in the
+                // shared block. Before this the arm set them at the cap and the two rebuild paths
+                // did not, so the same settings could build two different features.
+                s.nr_params->Set("DLSSNR.ColorSubrectBaseX", 0u);
+                s.nr_params->Set("DLSSNR.ColorSubrectBaseY", 0u);
+                s.nr_params->Set("DLSSNR.ColorSubrectWidth",  (unsigned int)cw);
+                s.nr_params->Set("DLSSNR.ColorSubrectHeight", (unsigned int)chh);
+                s.nr_params->Set("DLSSNR.OutputSubrectBaseX", 0u);
+                s.nr_params->Set("DLSSNR.OutputSubrectBaseY", 0u);
+                s.nr_params->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)cw);
+                s.nr_params->Set("DLSSNR.OutputSubrectHeight", (unsigned int)chh);
+                nr_apply_tuning(s, i);   // R847: the create block carries the tuning, not only the evaluate block
                 const int r361_hint = r361_eff_preset(s, i, s.passes);   // R361: pass 1 follows the launch pass count
                 s.nr_preset_built[i] = r361_hint;
                 if (s.nr_preset_any)   // R349: the create-time hint, per feature
@@ -17067,6 +17202,7 @@ namespace
                          s.nr_preset_any ? (r361_hint == 2 ? " preset-hint=2" : (r361_hint == 1 ? " preset-hint=1" : " preset-hint=0")) : "");   // R349: what WE wrote (R361: the effective one)
                 mgpu::diag::info(line);
                 if (r != NVSDK_NGX_Result_Success) r337_identity_line((unsigned)r);   // R337: error path only
+                r846_create_block(s, "arm", i, (unsigned long)r, s.nr_handle[i]);     // R846: read back
                 if ((unsigned)r == 0xBAD00001u && s.gdev != nullptr)   // R339 (A): FeatureNotSupported on the neural device
                     r339_adapter_hint(s.gdev->GetAdapterLuid(), "CreateFeature refused with 0xBAD00001 (FeatureNotSupported) on the bridge's card");
                 if (r != NVSDK_NGX_Result_Success || s.nr_handle[i] == nullptr) break;
@@ -22284,7 +22420,12 @@ void stream_request()
             if (v < 0) v = 0;
             if (v > 2) v = 2;
             s.nr_preset_pass[i] = v;
-            if (v != 0) s.nr_preset_any = true;
+            // R845 (D1): a key that EXISTS is an explicit choice, including 0 (Light-FP8). The old
+            // `if (v != 0)` meant "select the small network" alone wrote NO hint at all, so the
+            // feature was created with whatever the snippet defaults to - and that default is a
+            // property of the DLL version, not of our key. Measured shape of the bug: with only
+            // NRPreset1=0 and no NRPreset1x2, nothing reached DLSSNR.Hint.Render.Preset.
+            s.nr_preset_any = any_key;
         }
         s.best_mode = (ini_read_sr_int("BestQuality", 0, 0, 1) == 1);   // R414
         s.best_checked = false;
@@ -23445,16 +23586,46 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                             (ff == 0u || (unsigned)r312_d.Format == ff);
             if (!ok)
             {
-                if (!s.r312_hold_said)
+                // [2026-12-05] ROUTE-AWARE, NOT SIZE-EQUAL. The tap's geometry is only a precondition on the TAP route.
+                // When the configured route copies the game's DECLARED depth (DepthSource 1/4 or DepthContract=1), the
+                // declaration is the source and the tap is the fallback: a stale tap of another size must not stop the
+                // arm. This is the same three-layer rule as 2026-12-02 (select the source, keep capacity, intersect the
+                // tag) applied to the one place the arm still asked for exact equality. The lane's FORMAT stays the
+                // tap's (P1a) because depth_handle is left intact; only the hold decision changes. On a tap route this
+                // block is unchanged, so PBZ (DepthSource=0) sees the same code path as before.
+                D3D12_RESOURCE_DESC declared{};
+                const bool declared_route = mgpu::depthsrc::wants_fsr() || mgpu::depthsrc::wants_dlss();
+                const bool declared_ok = declared_route && r376c_declared_depth_desc(&declared) &&
+                                         declared.Width > 0 && declared.Height > 0;
+                if (declared_ok)
                 {
-                    s.r312_hold_said = true;
-                    char hl[300];
-                    snprintf(hl, sizeof hl, "[MGPU][R312] DEPTH LANE: holding the arm - the tap is still %ux%u fmt=%u, the pushed "
-                                            "geometry is %ux%u fmt=%u (the effect reloads once; DepthHoldMax decides if it never does).",
-                             (unsigned)r312_d.Width, r312_d.Height, (unsigned)r312_d.Format, ww, hh, ff);
-                    mgpu::diag::info(hl);
+                    if (!s.r312_declared_said)
+                    {
+                        s.r312_declared_said = true;
+                        char hl[460];
+                        snprintf(hl, sizeof hl,
+                                 "[MGPU][R312] DEPTH LANE: tap %ux%u fmt=%u != pushed %ux%u fmt=%u, but the route selects the "
+                                 "DECLARED depth (%s) and the declaration is valid this frame: %ux%u fmt=%u. The arm continues "
+                                 "on the declaration; the tap is the format/fallback, not the source.",
+                                 (unsigned)r312_d.Width, r312_d.Height, (unsigned)r312_d.Format, ww, hh, ff,
+                                 mgpu::depthsrc::wants_fsr() ? "fsr" : "dlss",
+                                 (unsigned)declared.Width, declared.Height, (unsigned)declared.Format);
+                        mgpu::diag::info(hl);
+                    }
                 }
-                depth_handle = 0;
+                else
+                {
+                    if (!s.r312_hold_said)
+                    {
+                        s.r312_hold_said = true;
+                        char hl[300];
+                        snprintf(hl, sizeof hl, "[MGPU][R312] DEPTH LANE: holding the arm - the tap is still %ux%u fmt=%u, the pushed "
+                                                "geometry is %ux%u fmt=%u (the effect reloads once; DepthHoldMax decides if it never does).",
+                                 (unsigned)r312_d.Width, r312_d.Height, (unsigned)r312_d.Format, ww, hh, ff);
+                        mgpu::diag::info(hl);
+                    }
+                    depth_handle = 0;
+                }
             }
         }
         if (depth_handle != 0) s.depth_hold_saw_depth = true;
@@ -25246,7 +25417,7 @@ void stream_mvec_copy(void *cmd_list_v, unsigned long long mvec_handle)
     s.mvec_fresh_slot.store(slot, std::memory_order_relaxed);            // [C3a] the carry anchor
     s.mvec_fresh_f.store(s.produced_a.load(std::memory_order_acquire) + 1ull, std::memory_order_relaxed);
     s.mvec_slot_valid[slot].store(1u, std::memory_order_release);
-    if (mgpu::altngx::wanted() || mgpu::altffx::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
+    if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted()) s.mvec_last_src.store(mvec_handle, std::memory_order_relaxed);   // R382: two relaxed loads when the path is off
     // D2.0 NR step one: record that this slot got its copy. Off: one load.
     if (mgpu::fgmap::on()) mgpu::fgmap::on_mvec_copy(slot);
 }
@@ -26659,7 +26830,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                                  (s.mvec_keep_f != 0ull && f >= s.mvec_keep_f) ? (f - s.mvec_keep_f) : 0ull);
                         mgpu::diag::info(kl);
                     }
-                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted())
+                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
                     {   // R382 (N01950's [R139b], on the contract path only): which buffer wrote the lane last
                         mgpu::calibrator::table r139{};
                         const bool r139_have = mgpu::calibrator::read(r139) && (r139.have & mgpu::calibrator::KEY_MVEC) != 0u;
@@ -26667,11 +26838,12 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                         // [DF-19 2026-11-25] WHICH PROVIDER THIS CAME FROM. Without it, "declared=0x0" could
                         // not be told apart from "the FSR contract declared it and a DLSS table clobbered it",
                         // and that ambiguity cost two wrong conclusions in one evening.
-                        const char *r139_src = (r139.src == 2u) ? "ffx" : (r139.src == 1u) ? "ngx" : "none";
+                        const char *r139_src = (r139.src == 1u) ? "ngx" : (r139.src == 2u) ? "ffx"
+                                             : (r139.src == 3u) ? "pass-hash" : (r139.src == 4u) ? "fsr2-api" : "none";
                         const unsigned long long r139_last = s.mvec_last_src.load(std::memory_order_relaxed);
                         char bl[520];
                         snprintf(bl, sizeof bl,
-                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s | src=%s (1 ngx, 2 ffx, 0 none). NO means "
+                                 "[MGPU][R139b] MVEC SOURCES: last-copy-src=0x%llx | declared contract mvec=0x%llx | SAME=%s | src=%s (1 ngx, 2 ffx, 3 pass-hash, 4 fsr2-api, 0 none). NO means "
                                  "the lane's last writer is not the field the game handed its upscaler: another route copied "
                                  "after the contract copy in the same frame.",
                                  r139_last, r139_decl, (r139_decl == 0ull) ? "no table" : ((r139_decl == r139_last) ? "yes" : "NO"), r139_src);
@@ -27044,7 +27216,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
                 // WHY. 2026-11-30 17:51:45, original binary FC27F4: [SEAL] CONSUMER OVERRUN at
                 // f=2^64-2 and six [SEAL] REORDERED reading "last seen 2^64-3", then the log stopped
                 // for 27.6 s while BOTH chains kept presenting - the picture froze, the process did
-                // not. Full write-up: 40_reports/DEFECT_consumed_lastseen_下溢_20261130_ZH.md.
+                // not. Full write-up: 40_reports/DEFECT_consumed_lastseen_娑撳瀛20261130_ZH.md.
                 //
                 // THE DEFECT THIS CLOSES. This line used to be `s.last_seen = got.frame_index;` with
                 // no bound. A ring slot rewritten between the fence and the read returns a
@@ -28913,7 +29085,7 @@ void stream_poll()
                                  vr.mean_ax, vr.max_ax, vr.mean_ay, vr.max_ay, 100.0 * vr.pos_x, 100.0 * vr.pos_y,
                                  hx[0] ? hx : "-", vr.n ? 100.0 * (double)vr.same_as_first / (double)vr.n : 0.0, vr.verdict);
                         mgpu::diag::info(vl);
-                        if (mgpu::altngx::wanted() || mgpu::altffx::wanted())
+                        if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
                         {   // R382 (N01950's [R257e], on the contract path only): what the model reprojects with
                             const float ax = fabsf(s.mvec_scale_x), ay = fabsf(s.mvec_scale_y);
                             const float adx = fabsf(s.mvec_dx), ady = fabsf(s.mvec_dy);
@@ -30232,7 +30404,7 @@ void stream_poll()
                     if (p2f_here && s.p2f_fresh[fidx]) rst = 1u;           // R215
                     if (tdec.reset) rst = 1u;   // R300a1: TemporalResetK, off unless set
                     if (gate_rst) rst = 1u;     // R323: no history across frames the game's DLSS did not evaluate
-                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted())
+                    if (mgpu::altngx::wanted() || mgpu::altffx::wanted() || mgpu::altfsr2::wanted())
                     {   // R382 (N01950's [R825], on the contract path only): the provider's own "history invalid" for
                         // this frame - a cut, a teleport, a new scene - reaches the neural pass. Not on the stock route.
                         mgpu::calibrator::table rt{};
@@ -30395,6 +30567,57 @@ void stream_poll()
                                           sk == 0u && !p2f && !p1f_here && !vr_c && !vr_wh && !nr16_on &&
                                           ew == s.width && eh == s.height && !s.nrs_on;
                     if (rsd_here) mgpu::residual::before(s.nl, pi, ii, s.nr_params, nr_color);
+
+                    // R845: the tuple the model is HANDED on this evaluate, read back from the
+                    // block (typed Get) rather than from the branch variables. Printed only when it
+                    // CHANGES: a change is the only frame on which the picture can move for an
+                    // input reason, and a per-frame line would bury that frame in thousands.
+                    // Reset / a NULL motion vector / a NULL depth are the three ways the model
+                    // loses its guide or its history, so they are the three fields to line up
+                    // against a frame that looks like the default style.
+                    {
+                        unsigned rb = 0u, wb = 0u, hb = 0u, rmb = 9u, rdb = 9u;
+                        unsigned rpi = 0xFFFFFFFFu, rhn = 0xFFFFFFFFu;
+                        float sb = -1.0f, ibv = -1.0f, tb = -1.0f, stb = -1.0f, skb = -1.0f;
+                        ID3D12Resource *mvb = nullptr;
+                        ID3D12Resource *dpb = nullptr;
+                        (void)s.nr_params->Get("DLSSNR.Reset", &rb);
+                        (void)s.nr_params->Get("DLSSNR.Width", &wb);
+                        (void)s.nr_params->Get("DLSSNR.Height", &hb);
+                        (void)s.nr_params->Get("DLSSNR.Style", &sb);
+                        (void)s.nr_params->Get("DLSSNR.Intensity", &ibv);
+                        (void)s.nr_params->Get("DLSSNR.LocalToneStrength", &tb);
+                        (void)s.nr_params->Get("DLSSNR.LocalStructureStrength", &stb);
+                        (void)s.nr_params->Get("DLSSNR.SkinStructureStrength", &skb);
+                        (void)s.nr_params->Get("DLSSNR.MVec", &mvb);
+                        (void)s.nr_params->Get("DLSSNR.Depth", &dpb);
+                        rmb = (mvb != nullptr) ? 1u : 0u;
+                        rdb = (dpb != nullptr) ? 1u : 0u;
+                        rpi = pi;
+                        rhn = (pi < stream_state::MAX_PASSES) ? (unsigned)s.nr_preset_built[pi] : 0u;
+                        static unsigned p_rst = 0xFFFFFFFFu, p_w = 0u, p_h = 0u, p_mb = 9u, p_db = 9u;
+                        static unsigned p_hn = 0xFFFFFFFFu, p_pi = 0xFFFFFFFFu;
+                        static float p_st = -999.0f, p_in = -999.0f, p_tn = -999.0f, p_str = -999.0f, p_sk = -999.0f;
+                        if (rb != p_rst || wb != p_w || hb != p_h || rmb != p_mb || rdb != p_db ||
+                            rhn != p_hn || rpi != p_pi || sb != p_st || ibv != p_in || tb != p_tn ||
+                            stb != p_str || skb != p_sk)
+                        {
+                            char inl[430];
+                            snprintf(inl, sizeof inl,
+                                     "[MGPU][R845] NR INPUT CHANGED f=%llu pass %u/%u: %ux%u reset=%u "
+                                     "mvec=%u depth=%u style=%.2f intensity=%.2f tone=%.2f structure=%.2f "
+                                     "skin=%.2f built-hint=%u. READ IT AS: the FIRST evaluate that saw "
+                                     "this tuple; a dropped history, or no motion vector, or no depth, "
+                                     "is a frame on which the model loses its guide and the picture can "
+                                     "re-converge over the frames that follow.",
+                                     f, pi + 1u, s.passes, wb, hb, rb, rmb, rdb,
+                                     (double)sb, (double)ibv, (double)tb, (double)stb, (double)skb, rhn);
+                            mgpu::diag::info(inl);
+                            p_rst = rb; p_w = wb; p_h = hb; p_mb = rmb; p_db = rdb;
+                            p_hn = rhn; p_pi = rpi;
+                            p_st = sb; p_in = ibv; p_tn = tb; p_str = stb; p_sk = skb;
+                        }
+                    }
 
                     const NVSDK_NGX_Result er =
                         s.nr_eval(s.nl, ngx_h, s.nr_params, nullptr);
@@ -32007,6 +32230,219 @@ void stream_poll()
         }
         return;
     }
+}
+
+// =====================================================================================
+// M6c (2026-12-06): THE RENDER CARD'S NGX SESSION - the FSR2 replacement point's backend
+// =====================================================================================
+//
+// THE SESSION THIS OPENS IS NOT THE NEURAL ONE, and that is the whole reason it is here rather than
+// in the NR arm. The neural stage's session is bound to this file's private device on GPU 1: it reads
+// textures we carried across the link and writes a texture we present. The replacement point needs
+// the opposite arrangement - it reads the RENDER card's own colour/depth/vectors and writes the
+// game's own display-size output ON THE GAME'S OWN COMMAND LIST, so the resource the game's next pass
+// reads is the very one DLSS wrote. Different device, therefore different session.
+//
+// WHAT IS NOT DUPLICATED. Every line of module resolution and bring-up below is an existing one:
+// ngx_find_core (R240), sr_load_driver_snippet (C2-SR-c), load_private_snippet (V46),
+// ngx_resolve/ngx_resolve_strict (P1.0c), ngx_core_init_ladder (R255/R256/R274), ngx_logging_info,
+// ngx_app_id. This function owns the RESULT CODES and the ORDER, nothing else.
+//
+// THE ORDER IS P1.0c's, deliberately: core Init ladder (no parameters), capability parameters, our
+// own parameter block, the snippet's Init_Ext into that block, PopulateParameters_Impl. C2-SR does
+// the same for its feature and NR does the same for feature 18; a fourth arrangement would be a
+// fourth set of failure modes.
+//
+// FAILURE POLICY. If the core's Init does not return Success the session is NOT opened and the caller
+// must not call CreateFeature: on a session that reported stale/broken, CreateFeature does not return
+// an error, it takes the process with it (V44, and the reason P1.0b exists). The backend then keeps
+// the game's FSR2, which is the specified behaviour.
+namespace
+{
+struct sr_session_state
+{
+    bool tried = false;
+    bool ok = false;
+    ngx_sr_session sess;
+    char why[640] = {};
+};
+sr_session_state &sr_state()
+{
+    static sr_session_state s;
+    return s;
+}
+}   // namespace
+
+bool ngx_sr_open(void *d3d12_device, ngx_sr_session &out, char *why, size_t why_n)
+{
+    sr_session_state &st = sr_state();
+    if (!st.tried)
+    {
+        st.tried = true;
+        ID3D12Device *dev = reinterpret_cast<ID3D12Device *>(d3d12_device);
+        if (dev == nullptr)
+        {
+            snprintf(st.why, sizeof st.why, "no D3D12 device was handed in, so no session was opened");
+        }
+        else
+        {
+            char step[220] = {};
+
+            ngx_modules mods;
+            const char *core_how = "not found";
+            mods.core = ngx_find_core(&core_how);
+
+            char snip_path[MAX_PATH * 2] = {};
+            const char *snip_how = "the driver's NGX model store";
+            mods.snippet = sr_load_driver_snippet(snip_path, sizeof snip_path);
+            if (mods.snippet == nullptr)
+            {
+                mods.snippet = load_private_snippet(L"nvngx_dlss.dll", snip_path, sizeof snip_path);
+                snip_how = "a copy under the add-on's own folder";
+            }
+            if (mods.snippet == nullptr)
+            {
+                // Last rung: the game's own instance. RE4 ships no nvngx_dlss.dll - it has no DLSS of
+                // its own - so on this title this is normally nullptr and the session stays closed.
+                mods.snippet = GetModuleHandleW(L"nvngx_dlss.dll");
+                snip_how = "the game's own instance (already resident)";
+                if (mods.snippet != nullptr) snprintf(snip_path, sizeof snip_path, "nvngx_dlss.dll");
+            }
+
+            if (mods.core == nullptr || mods.snippet == nullptr)
+            {
+                snprintf(st.why, sizeof st.why,
+                         "core (_nvngx.dll)=%s, SR snippet (nvngx_dlss.dll)=%s. The driver's NGX core and the "
+                         "Super Resolution snippet must both be reachable; this add-on installs neither, and it "
+                         "does not fall back to the game's own FSR2 silently - the frame keeps it.",
+                         mods.core != nullptr ? "found" : "NOT FOUND",
+                         mods.snippet != nullptr ? "found" : "NOT FOUND");
+            }
+            else
+            {
+                char w_init[160] = {}, w_iext_core[160] = {}, w_caps[160] = {}, w_alloc[160] = {};
+                char w_iext_snip[160] = {}, w_pop[160] = {}, w_cre[160] = {}, w_eval[160] = {}, w_rel[160] = {};
+
+                ngx_pf_init p_init = (ngx_pf_init)ngx_resolve(mods, "NVSDK_NGX_D3D12_Init",
+                                                              ngx_prefer::core, w_init, sizeof w_init);
+                ngx_pf_init_ext p_init_ext = (ngx_pf_init_ext)ngx_resolve(mods, "NVSDK_NGX_D3D12_Init_Ext",
+                                                                          ngx_prefer::core, w_iext_core, sizeof w_iext_core);
+                ngx_pf_get_cap_params p_caps = (ngx_pf_get_cap_params)ngx_resolve(
+                    mods, "NVSDK_NGX_D3D12_GetCapabilityParameters", ngx_prefer::core, w_caps, sizeof w_caps);
+                typedef NVSDK_NGX_Result(NVSDK_CONV * pf_alloc)(NVSDK_NGX_Parameter **);
+                pf_alloc p_alloc = (pf_alloc)ngx_resolve(mods, "NVSDK_NGX_D3D12_AllocateParameters",
+                                                         ngx_prefer::core, w_alloc, sizeof w_alloc);
+                ngx_pf_init_ext p_iext = (ngx_pf_init_ext)ngx_resolve_strict(
+                    mods.snippet, "NVSDK_NGX_D3D12_Init_Ext", w_iext_snip, sizeof w_iext_snip);
+                ngx_pf_populate_params p_pop = (ngx_pf_populate_params)ngx_resolve_strict(
+                    mods.snippet, "NVSDK_NGX_D3D12_PopulateParameters_Impl", w_pop, sizeof w_pop);
+                // [ARM 2026-12-06] THE STANDARD NGX ENTRY, WITH THE FEATURE DLL WHERE NGX LOOKS FOR IT.
+                // RE4DLSS works because its install includes nvngx_dlss.dll IN THE GAME'S DIRECTORY, so _nvngx.dll
+                // finds and registers the feature; a game then calls the core's CreateFeature/EvaluateFeature and the
+                // bridge's NGX hook (installed on those exports) sees every call. This install had no nvngx_dlss.dll
+                // next to the exe, so the core reported Available=0 / FAIL_FeatureNotFound and its CreateFeature
+                // returned 0xBAD0000B while the bridge loaded the driver store's snippet behind its back
+                // ([R101] creates=0). The file is now deployed (58956912 B, copied from the RE4 install); prefer the
+                // core entry again, exactly as a game does, with the snippet as the fallback only.
+                ngx_pf_create_feature p_cre = (ngx_pf_create_feature)ngx_resolve(
+                    mods, "NVSDK_NGX_D3D12_CreateFeature", ngx_prefer::core, w_cre, sizeof w_cre);
+                ngx_pf_evaluate_feature p_eval = (ngx_pf_evaluate_feature)ngx_resolve(
+                    mods, "NVSDK_NGX_D3D12_EvaluateFeature", ngx_prefer::core, w_eval, sizeof w_eval);
+                ngx_pf_release_feature p_rel = (ngx_pf_release_feature)ngx_resolve(
+                    mods, "NVSDK_NGX_D3D12_ReleaseFeature", ngx_prefer::core, w_rel, sizeof w_rel);
+
+                if (p_cre == nullptr || p_eval == nullptr || p_rel == nullptr || p_alloc == nullptr)
+                {
+                    snprintf(st.why, sizeof st.why,
+                             "the feature entry points did not resolve (create=%s evaluate=%s release=%s alloc=%s). "
+                             "snippet=%s (%s).", w_cre, w_eval, w_rel, w_alloc, snip_path, snip_how);
+                }
+                else
+                {
+                    NVSDK_NGX_FeatureCommonInfo common{};
+                    ngx_logging_info(common.LoggingInfo, "render-card SR");
+
+                    wchar_t data_path[MAX_PATH] = L".";
+                    (void)GetCurrentDirectoryW(MAX_PATH, data_path);
+
+                    char rung[200] = {};
+                    bool callback_installed = false;
+                    const NVSDK_NGX_Result ir = ngx_core_init_ladder(p_init_ext, p_init, ngx_app_id(),
+                                                                    data_path, dev, &common,
+                                                                    rung, sizeof rung, &callback_installed);
+                    snprintf(step, sizeof step, "core Init via %s -> 0x%08X (%s)",
+                             rung[0] ? rung : "no Init entry point", (unsigned)ir, ngx_result_name(ir));
+                    if (ir != NVSDK_NGX_Result_Success)
+                    {
+                        snprintf(st.why, sizeof st.why,
+                                 "%s. THE SESSION IS NOT OPENED AND NO FEATURE IS CREATED: on a session that "
+                                 "reported this, CreateFeature does not return an error, it takes the process down. "
+                                 "The game's FSR2 keeps the frame. core=%s snippet=%s.",
+                                 step, core_how, snip_path);
+                    }
+                    else
+                    {
+                        // Free, and it turns "not supported" into a reason: the core's own answer for why
+                        // SuperSampling is or is not available on THIS adapter.
+                        int avail = -1, needs = -1, major = -1, minor = -1;
+                        unsigned int fir = 0;
+                        NVSDK_NGX_Parameter *cap = nullptr;
+                        const NVSDK_NGX_Result cr = (p_caps != nullptr) ? p_caps(&cap) : NVSDK_NGX_Result_FAIL_NotImplemented;
+                        if (cr == NVSDK_NGX_Result_Success && cap != nullptr)
+                        {
+                            (void)cap->Get(NVSDK_NGX_Parameter_SuperSampling_Available, &avail);
+                            (void)cap->Get(NVSDK_NGX_Parameter_SuperSampling_NeedsUpdatedDriver, &needs);
+                            (void)cap->Get(NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMajor, &major);
+                            (void)cap->Get(NVSDK_NGX_Parameter_SuperSampling_MinDriverVersionMinor, &minor);
+                            (void)cap->Get(NVSDK_NGX_Parameter_SuperSampling_FeatureInitResult, &fir);
+                        }
+
+                        NVSDK_NGX_Parameter *params = nullptr;
+                        const NVSDK_NGX_Result ar = p_alloc(&params);
+                        if (ar != NVSDK_NGX_Result_Success || params == nullptr)
+                        {
+                            snprintf(st.why, sizeof st.why,
+                                     "%s, but AllocateParameters -> 0x%08X (%s). Sharing the neural stage's block "
+                                     "would be DEFECT C (two consumers, one block); the render card gets its own.",
+                                     step, (unsigned)ar, ngx_result_name(ar));
+                        }
+                        else
+                        {
+                            const NVSDK_NGX_Result sr = (p_iext != nullptr)
+                                ? p_iext(ngx_app_id(), data_path, dev, NVSDK_NGX_Version_API, params)
+                                : NVSDK_NGX_Result_FAIL_NotImplemented;
+                            const NVSDK_NGX_Result pr = (p_pop != nullptr) ? p_pop(params)
+                                                                           : NVSDK_NGX_Result_FAIL_NotImplemented;
+
+                            st.sess.create_feature = (FARPROC)p_cre;
+                            st.sess.evaluate_feature = (FARPROC)p_eval;
+                            st.sess.release_feature = (FARPROC)p_rel;
+                            st.sess.params = (void *)params;
+                            st.sess.device = d3d12_device;
+                            st.ok = true;
+
+                            snprintf(st.why, sizeof st.why,
+                                     "%s | modules: core=%s, SR snippet=%s (%s) | capability: Available=%d "
+                                     "NeedsUpdatedDriver=%d MinDriver=%d.%d FeatureInitResult=0x%08X (%s) | "
+                                     "snippet Init_Ext=0x%08X (%s) PopulateParameters=0x%08X (%s) | "
+                                     "resolved Init=%s Init_Ext=%s caps=%s alloc=%s pop=%s "
+                                     "create=%s evaluate=%s release=%s.",
+                                     step, core_how, snip_path, snip_how, avail, needs, major, minor,
+                                     fir, ngx_result_name((NVSDK_NGX_Result)fir),
+                                     (unsigned)sr, ngx_result_name(sr),
+                                     (unsigned)pr, ngx_result_name(pr),
+                                     w_init, w_iext_core, w_caps, w_alloc, w_pop,
+                                     w_cre, w_eval, w_rel);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    out = st.sess;
+    if (why != nullptr && why_n > 0) snprintf(why, why_n, "%s", st.why);
+    return st.ok;
 }
 
 }
