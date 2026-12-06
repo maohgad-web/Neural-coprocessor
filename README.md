@@ -51,8 +51,8 @@ KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，�
 
 ### 包
 
-- 完整包 `FSR2DLSS_pack_20261206_full.zip`（278,089,350 B）：add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLL/模型 + ReShade + VC 运行库。
-- 轻量包 `FSR2DLSS_pack_20261206_lite.zip`（951,081 B）：只有 add-on + ini + 深度 tap + 文档。
+- 完整包 `FSR2DLSS_pack_20261206_full.zip`（≈278 MB）：add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLL/模型 + ReShade + VC 运行库。
+- 轻量包 `FSR2DLSS_pack_20261206_lite.zip`（≈0.95 MB）：只有 add-on + ini + 深度 tap + 文档。
 
 ## 2026-12-05 重要结论（先读这一段）
 
