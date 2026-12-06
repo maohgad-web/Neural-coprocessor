@@ -4,7 +4,7 @@
 
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-hdr--20261205-orange)
+![release](https://img.shields.io/badge/release-fsr2dlss--20261206-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -12,7 +12,44 @@
 
 > **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
 
+> **Latest build:** `2,108,928 B / 7A8CAD52… / 2026-12-06 15:39:07` (FSR2 → DLSS; A/B/C split)
+
 ---
+
+## 2026-12-06 — FSR2 → DLSS (a native FSR2 title upscales with DLSS; the frame generator takes its guides from that evaluate)
+
+**One line:** a native FSR2 title can have its accumulate dispatch replaced by DLSS, and the frame generator's depth/vectors come from the *same* DLSS evaluate (same frame, same handle). Players who do not convert keep the old FSR2-direct path.
+
+### The three modules (this branch's structure)
+
+| Module | Applies to | Does exactly one thing | Evidence |
+|---|---|---|---|
+| A | native FSR2 | FSR2 chain depth/vectors → contract → consumer | `[R381i] CONTRACT from the pass chain` + `[R376] ACTIVE … at the game's FSR upscale call` |
+| B | native FSR2 | replace the accumulate dispatch with DLSS, then it is done | `[R381p] DLSS evaluate … Success`, `[R381o] REPLACE` |
+| C | any DLSS title | take the contract at the NGX evaluate → consumer | `[R101] evaluates==captured`, `[R376] ACTIVE … at the game's DLSS evaluate` |
+
+Only `A→consumer`, `B`, `C→consumer` are legal; `A+C` and `B+C` create two writers for one fact. With `FfxBackend=1` module A stands down automatically (the `b_replaces` gate in `publish_contract`).
+
+### Deployment (one new mandatory file)
+
+`nvngx_dlss.dll` must sit next to the game's exe. Without it: `[R381p] … capability: Available=0 … FeatureInitResult=0xBAD00004`, then `CreateFeature` returns `0xBAD0000B` and no frame is ever replaced. With it, the same build reports `Available=1`. The full package ships it; the lite package does not.
+
+### Measured (2026-12-06, one box; build `2,108,928 B` / `7A8CAD52…`)
+
+| Title | Path | Numbers | Picture |
+|---|---|---|---|
+| Dead Island 2 (FSR2 2.2) | A→B→C | evaluate 2400/2400 Success; `captured 2611/2611`; depth kept **2322/2402 (96.7%)**; vectors 2332/2402; `framesPresented=5 genResult=0`; no TDR | no artifacts, no flicker, no stripes |
+| Resident Evil 4 (FSR2 2.1) | A→B→C | evaluate `#600` Success; `captured == evaluates`; depth kept **1197/1201, stale=0** (state 0xC0); vectors 1202/1201; `framesPresented=5`; no TDR | normal |
+| Kingdom Come 2 (native DLSS) | C only | `captured 1880/1880`; vectors 1802/1801; `framesPresented=2 genResult=0`; no TDR | normal |
+| Dead Island 2 | A only (`FfxBackend=0`) | depth kept 2023/2101; vectors 2031/2101; `framesPresented=5` | flicker gone; FSR2's own stripes remain |
+
+KCD2's declared depth is 24-bit (`R24G8_TYPELESS`) while the lane is `R32_FLOAT`, so the format family refuses it (`refused: format 960`); the ReShade tap carries depth and the picture is normal — a pre-existing coverage gap, not a regression from this build.
+
+### Packages
+
+- Full `FSR2DLSS_pack_20261206_full.zip` (278,089,350 B): add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLLs/models + ReShade + VC runtime.
+- Lite `FSR2DLSS_pack_20261206_lite.zip` (951,081 B): add-on + ini + depth tap + docs only.
+
 
 ## 2026-12-05 — what was actually proven
 
