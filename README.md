@@ -1,10 +1,10 @@
-# Neural Coprocessor / MGPU Bridge（中文维护版：0.6.0 + XeSS-FG + HDR）
+# Neural Coprocessor / MGPU Bridge（中文维护版：0.6.0 + XeSS-FG + HDR + FSR2→DLSS）
 
 **让第二张显卡跑游戏的 DLSS 神经渲染，第一张显卡继续渲染游戏。**
 
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-hdr--20261205-orange)
+![release](https://img.shields.io/badge/release-fsr2dlss--20261206-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,10 +14,45 @@
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：`2,008,064 B / D6BF1987… / 2026-12-05 13:04:16`（含 KCD2 HDR10 quirk；默认关）
+> 最新构建：`2,108,928 B / 7A8CAD52… / 2026-12-06 15:39:07`（含 FSR2→DLSS；A/B/C 三段解耦）
 
 ---
 
+> 本节起**按时间倒序**：最新的更新在最上面，往下是更早的版本记录。
+
+## 2026-12-06 新增：FSR2 → DLSS（原生 FSR2 游戏换超分，帧生成从 DLSS 的 evaluate 取料）
+
+**一句话**：原生 FSR2 游戏可以把 accumulate 换成 DLSS，帧生成的深度/向量从**同一次 DLSS evaluate** 取（同一帧、同一句柄）；不转换的玩家仍走原来的 FSR2 直连。
+
+### 三段模型（本分支现在的结构）
+
+| 段 | 适用 | 只做一件事 | 判据 |
+|---|---|---|---|
+| A | 原生 FSR2 | FSR2 链取深度/向量 → 契约 → 消费者 | `[R381i] CONTRACT from the pass chain` + `[R376] ACTIVE … at the game's FSR upscale call` |
+| B | 原生 FSR2 | 把 FSR2 accumulate 换成 DLSS，换完即结束 | `[R381p] DLSS evaluate … Success`、`[R381o] REPLACE` |
+| C | 任何 DLSS 游戏 | 在 NGX evaluate 处取契约 → 消费者 | `[R101] evaluates==captured`、`[R376] ACTIVE … at the game's DLSS evaluate` |
+
+合法组合只有 `A→消费者`、`B`、`C→消费者`；`A+C`、`B+C` 会产生两个写者。`FfxBackend=1` 时 A 自动让位（`publish_contract` 里的 `b_replaces` 闸）。
+
+### 部署（新增一个必须的文件）
+
+`nvngx_dlss.dll` 必须和游戏 exe 同目录。缺它的表现是 `[R381p] … capability: Available=0 … FeatureInitResult=0xBAD00004`，接着 `CreateFeature` 返回 `0xBAD0000B`，替换一次都不发生。补上后同一构建 `Available=1`。完整包已带；轻量包不带。
+
+### 实测（2026-12-06，单机；构建 `2,108,928 B` / `7A8CAD52…`）
+
+| 游戏 | 路径 | 读数 | 画面 |
+|---|---|---|---|
+| Dead Island 2（FSR2 2.2） | A→B→C | evaluate 2400/2400 Success；`captured 2611/2611`；深度 kept **2322/2402（96.7%）**；向量 2332/2402；`framesPresented=5 genResult=0`；0 崩溃 | 无伪影、无闪烁、无条纹 |
+| Resident Evil 4（FSR2 2.1） | A→B→C | evaluate `#600` Success；`captured == evaluates`；深度 kept **1197/1201，stale=0**（state 0xC0）；向量 1202/1201；`framesPresented=5`；0 崩溃 | 正常 |
+| Kingdom Come 2（原生 DLSS） | 只 C | `captured 1880/1880`；向量 1802/1801；`framesPresented=2 genResult=0`；0 崩溃 | 正常 |
+| Dead Island 2 | 只 A（`FfxBackend=0`） | 深度 kept 2023/2101；向量 2031/2101；`framesPresented=5` | 闪烁无、**条纹在**（FSR2 上采样自带） |
+
+KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，被格式族拒（`refused: format 960`）——深度仍由 ReShade tap 提供，画面正常；这是旧有覆盖缺口，不是本版回归。
+
+### 包
+
+- 完整包 `FSR2DLSS_pack_20261206_full.zip`（278,089,350 B）：add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLL/模型 + ReShade + VC 运行库。
+- 轻量包 `FSR2DLSS_pack_20261206_lite.zip`（951,081 B）：只有 add-on + ini + 深度 tap + 文档。
 ## 2026-12-05 重要结论（先读这一段）
 
 这次更新**只证明了一件事**：
@@ -314,36 +349,3 @@ MIT License，见 [`LICENSE`](LICENSE)。
 
 ---
 
-## 2026-12-06 新增：FSR2 → DLSS（原生 FSR2 游戏换超分，帧生成从 DLSS 的 evaluate 取料）
-
-**一句话**：原生 FSR2 游戏可以把 accumulate 换成 DLSS，帧生成的深度/向量从**同一次 DLSS evaluate** 取（同一帧、同一句柄）；不转换的玩家仍走原来的 FSR2 直连。
-
-### 三段模型（本分支现在的结构）
-
-| 段 | 适用 | 只做一件事 | 判据 |
-|---|---|---|---|
-| A | 原生 FSR2 | FSR2 链取深度/向量 → 契约 → 消费者 | `[R381i] CONTRACT from the pass chain` + `[R376] ACTIVE … at the game's FSR upscale call` |
-| B | 原生 FSR2 | 把 FSR2 accumulate 换成 DLSS，换完即结束 | `[R381p] DLSS evaluate … Success`、`[R381o] REPLACE` |
-| C | 任何 DLSS 游戏 | 在 NGX evaluate 处取契约 → 消费者 | `[R101] evaluates==captured`、`[R376] ACTIVE … at the game's DLSS evaluate` |
-
-合法组合只有 `A→消费者`、`B`、`C→消费者`；`A+C`、`B+C` 会产生两个写者。`FfxBackend=1` 时 A 自动让位（`publish_contract` 里的 `b_replaces` 闸）。
-
-### 部署（新增一个必须的文件）
-
-`nvngx_dlss.dll` 必须和游戏 exe 同目录。缺它的表现是 `[R381p] … capability: Available=0 … FeatureInitResult=0xBAD00004`，接着 `CreateFeature` 返回 `0xBAD0000B`，替换一次都不发生。补上后同一构建 `Available=1`。完整包已带；轻量包不带。
-
-### 实测（2026-12-06，单机；构建 `2,108,928 B` / `7A8CAD52…`）
-
-| 游戏 | 路径 | 读数 | 画面 |
-|---|---|---|---|
-| Dead Island 2（FSR2 2.2） | A→B→C | evaluate 2400/2400 Success；`captured 2611/2611`；深度 kept **2322/2402（96.7%）**；向量 2332/2402；`framesPresented=5 genResult=0`；0 崩溃 | 无伪影、无闪烁、无条纹 |
-| Resident Evil 4（FSR2 2.1） | A→B→C | evaluate `#600` Success；`captured == evaluates`；深度 kept **1197/1201，stale=0**（state 0xC0）；向量 1202/1201；`framesPresented=5`；0 崩溃 | 正常 |
-| Kingdom Come 2（原生 DLSS） | 只 C | `captured 1880/1880`；向量 1802/1801；`framesPresented=2 genResult=0`；0 崩溃 | 正常 |
-| Dead Island 2 | 只 A（`FfxBackend=0`） | 深度 kept 2023/2101；向量 2031/2101；`framesPresented=5` | 闪烁无、**条纹在**（FSR2 上采样自带） |
-
-KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，被格式族拒（`refused: format 960`）——深度仍由 ReShade tap 提供，画面正常；这是旧有覆盖缺口，不是本版回归。
-
-### 包
-
-- 完整包 `FSR2DLSS_pack_20261206_full.zip`（278,089,350 B）：add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLL/模型 + ReShade + VC 运行库。
-- 轻量包 `FSR2DLSS_pack_20261206_lite.zip`（951,081 B）：只有 add-on + ini + 深度 tap + 文档。
