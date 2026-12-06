@@ -66,3 +66,10 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 - 只在 KCD2 与 RE4 上实测；其它 HDR 游戏需自行看 `[P9.0] dxgi=` 并验证。
 - 不要在 scRGB 游戏里期待 XeSS-FG；`XeFgFormatGate=auto` 只保证不崩，画面是 1×。
 - 不要 patch `libxess_fg.dll` 的格式检查。
+
+## 2026-12-06 — FSR2 → DLSS：原生 FSR2 换超分，帧生成改从 DLSS evaluate 取料
+
+- 新增 `fsr2_core`（FSR2 pass 链、cbFSR2 契约、accumulate 替换点）、`fsr2_dlss`（游戏设备上的 NGX SR：create / 每帧参数 / evaluate / release）、`alt_fsr2_hook`（legacy `ffxFsr2ContextDispatch`）、RE4 2.1 与 DI2 2.2 的 profile、camera provider、AOB scan。
+- 结构：A（FSR2 取料）/ B（换 DLSS）/ C（DLSS 取料）三段解耦；`FfxBackend=1` 时 A 让位，C 在自己的 evaluate 处取契约，一事实一写者。
+- 部署：`nvngx_dlss.dll` 必须与 exe 同目录（缺 → `Available=0`、`CreateFeature 0xBAD0000B`）。`Calib` 保持 0，内联钩是唯一入口。
+- 实测：DI2 evaluate 2400/2400、深度 kept 2322/2402；RE4 evaluate 600/600、kept 1197/1201（stale=0）；KCD2 原生 DLSS 只走 C（`captured 1880/1880`）；三款 0 崩溃。不转换路径（`FfxBackend=0`）保留，FSR2 自身的条纹仍在。

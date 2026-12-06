@@ -311,3 +311,39 @@ SHA-256 D6BF198778ADFB674B07E0A667E2DC1A0A482F2EDAAD52E0F0BD64AB77B92DAC
 - 与 NVIDIA / Intel 无隶属关系；DLSS、XeSS 是其各自所有者的商标。
 
 MIT License，见 [`LICENSE`](LICENSE)。
+
+---
+
+## 2026-12-06 新增：FSR2 → DLSS（原生 FSR2 游戏换超分，帧生成从 DLSS 的 evaluate 取料）
+
+**一句话**：原生 FSR2 游戏可以把 accumulate 换成 DLSS，帧生成的深度/向量从**同一次 DLSS evaluate** 取（同一帧、同一句柄）；不转换的玩家仍走原来的 FSR2 直连。
+
+### 三段模型（本分支现在的结构）
+
+| 段 | 适用 | 只做一件事 | 判据 |
+|---|---|---|---|
+| A | 原生 FSR2 | FSR2 链取深度/向量 → 契约 → 消费者 | `[R381i] CONTRACT from the pass chain` + `[R376] ACTIVE … at the game's FSR upscale call` |
+| B | 原生 FSR2 | 把 FSR2 accumulate 换成 DLSS，换完即结束 | `[R381p] DLSS evaluate … Success`、`[R381o] REPLACE` |
+| C | 任何 DLSS 游戏 | 在 NGX evaluate 处取契约 → 消费者 | `[R101] evaluates==captured`、`[R376] ACTIVE … at the game's DLSS evaluate` |
+
+合法组合只有 `A→消费者`、`B`、`C→消费者`；`A+C`、`B+C` 会产生两个写者。`FfxBackend=1` 时 A 自动让位（`publish_contract` 里的 `b_replaces` 闸）。
+
+### 部署（新增一个必须的文件）
+
+`nvngx_dlss.dll` 必须和游戏 exe 同目录。缺它的表现是 `[R381p] … capability: Available=0 … FeatureInitResult=0xBAD00004`，接着 `CreateFeature` 返回 `0xBAD0000B`，替换一次都不发生。补上后同一构建 `Available=1`。完整包已带；轻量包不带。
+
+### 实测（2026-12-06，单机；构建 `2,108,928 B` / `7A8CAD52…`）
+
+| 游戏 | 路径 | 读数 | 画面 |
+|---|---|---|---|
+| Dead Island 2（FSR2 2.2） | A→B→C | evaluate 2400/2400 Success；`captured 2611/2611`；深度 kept **2322/2402（96.7%）**；向量 2332/2402；`framesPresented=5 genResult=0`；0 崩溃 | 无伪影、无闪烁、无条纹 |
+| Resident Evil 4（FSR2 2.1） | A→B→C | evaluate `#600` Success；`captured == evaluates`；深度 kept **1197/1201，stale=0**（state 0xC0）；向量 1202/1201；`framesPresented=5`；0 崩溃 | 正常 |
+| Kingdom Come 2（原生 DLSS） | 只 C | `captured 1880/1880`；向量 1802/1801；`framesPresented=2 genResult=0`；0 崩溃 | 正常 |
+| Dead Island 2 | 只 A（`FfxBackend=0`） | 深度 kept 2023/2101；向量 2031/2101；`framesPresented=5` | 闪烁无、**条纹在**（FSR2 上采样自带） |
+
+KCD2 的声明深度是 24 位（`R24G8_TYPELESS`），车道是 `R32_FLOAT`，被格式族拒（`refused: format 960`）——深度仍由 ReShade tap 提供，画面正常；这是旧有覆盖缺口，不是本版回归。
+
+### 包
+
+- 完整包 `FSR2DLSS_pack_20261206_full.zip`（278,089,350 B）：add-on + `nvngx_dlss.dll` + `nvngx_dlssd.dll` + XeSS DLL/模型 + ReShade + VC 运行库。
+- 轻量包 `FSR2DLSS_pack_20261206_lite.zip`（951,081 B）：只有 add-on + ini + 深度 tap + 文档。
