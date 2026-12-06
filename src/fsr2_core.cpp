@@ -38,6 +38,7 @@
 #include "alt_fsr2_hook.hpp"
 #include "diag.hpp"
 #include "mgpu_ini_parser.hpp"
+#include "probe.hpp"   // G1: the mvec census gives (w,h,fmt) for a handle the init_resource catalogue missed
 
 #include <reshade.hpp>
 #include "descriptor_tracking.hpp"
@@ -50,6 +51,9 @@ namespace
 {
 std::atomic<bool> g_registered{false};
 int g_key = 0;                    // 1 on, 2 off; read once in register_events
+// G1 (2026-12-06): the read-only compute-pass inventory. Default 0; set by FfxDumpOnce=1.
+// It is an INSTRUMENT, not a gate: it writes a file and changes no frame.
+int g_dump_once = 0;
 const profile *g_profile = nullptr;
 
 int ini_int(const char *name, int dflt)
@@ -99,7 +103,10 @@ const pass_entry *find_pass(uint32_t id)
 //  more than one - see chain_slot in fsr2_core.hpp)
 
 // ---- per-command-list compute stage state (RE4DLSS StageState 164-186) ----
-struct root_desc { reshade::api::shader_stage stages; reshade::api::descriptor_type type; reshade::api::buffer_range range; };
+// [G1 2026-12-06] root descriptors can be BUFFERS (range) or VIEWS (texture SRV/UAV). The first
+// version only stored buffer ranges, so `compute_view` could not see a texture bound as a root SRV -
+// which is exactly how many D3D12 engines bind depth/motion vectors. `view` is that missing half.
+struct root_desc { reshade::api::shader_stage stages; reshade::api::descriptor_type type; reshade::api::buffer_range range; reshade::api::resource_view view{}; };
 struct const_block { reshade::api::shader_stage stages; std::vector<uint32_t> values; };
 struct stage_state
 {
@@ -126,6 +133,11 @@ struct stage_state
 struct __declspec(uuid("3b7e2c1a-9d4f-4a6b-8c2e-5f1d0a7b6c3e")) list_state
 {
     uint32_t cs = 0;
+    // G1 v4: the pixel shader of the last graphics pipeline bound to this list. The TAA resolve is a
+    // PS draw in the reference implementations (GRB matches CreatePixelShader("TemporalAA_*")), so the
+    // compute-only scan could never see it. Dump-only; 0 means no graphics pipeline bound.
+    uint32_t ps = 0;
+    stage_state st_ps;
     reshade::api::pipeline pipe{};
     reshade::api::pipeline_stage pipe_stages = reshade::api::pipeline_stage::all;
     stage_state st;
@@ -140,6 +152,7 @@ list_state *state_of(reshade::api::command_list *cl)
 
 std::mutex g_pipe_mutex;                            // pipeline table + one-time pass logs (init only)
 std::unordered_map<uint64_t, uint32_t> g_pipes;     // pipeline handle -> compute shader id
+std::unordered_map<uint64_t, uint32_t> g_pipes_ps;  // G1 v4: pipeline handle -> pixel shader id (dump only)
 std::mutex g_copy_mutex;                            // g_copies (reference: g_copyMutex)
 struct copy_source { uint64_t size = 0; reshade::api::resource src = { 0 }; uint64_t src_offset = 0; };
 std::map<uint64_t, std::map<uint64_t, copy_source>> g_copies;   // dst buffer -> dst offset -> source
@@ -271,6 +284,25 @@ uint64_t compute_view(reshade::api::device *dev, const stage_state &st, uint32_t
             const reshade::api::resource res = dev->get_resource_from_view(view);
             return res.handle;
         }
+    }
+    // [G1 2026-12-06] ROOT SRV/UAV, the half the table walk cannot see. A D3D12 engine may bind the
+    // depth or the motion-vector texture as a root descriptor (SetComputeRootShaderResourceView);
+    // ReShade delivers that as push_descriptors with table.handle == 0, and it was previously dropped
+    // for texture views (only buffer SRV/UAV and CBV were kept). Same register/space rule as tables.
+    // G1 only: the production route keeps the shipped table-only lookup until a profile asks for root
+    // descriptors deliberately (that change comes with its own regression arm).
+    if (g_dump_once != 0)
+    for (const auto &[param, rd] : st.roots)
+    {
+        if (rd.type != reshade::api::descriptor_type::shader_resource_view &&
+            rd.type != reshade::api::descriptor_type::unordered_access_view) continue;
+        if (rd.view.handle == 0) continue;
+        if (is_uav(rd.type) != uav) continue;
+        const reshade::api::pipeline_layout_param p = dt->get_pipeline_layout_param(st.layout, param);
+        if (p.type != reshade::api::pipeline_layout_param_type::push_descriptors) continue;
+        if (p.push_descriptors.dx_register_space != 0 || p.push_descriptors.dx_register_index != reg) continue;
+        const reshade::api::resource res = dev->get_resource_from_view(rd.view);
+        return res.handle;
     }
     return 0;
 }
@@ -987,6 +1019,288 @@ bool read_b0(reshade::api::device *dev, const stage_state &st, uint32_t bytes, v
     return false;
 }
 
+// ---- G1 (2026-12-06): THE READ-ONLY COMPUTE-PASS INVENTORY ----
+//
+// WHAT. One line per distinct compute-shader hash, on its first two dispatches:
+//   G1 cs=<fnv> n=<1|2> groups=<x>x<y>x<z> | t0=0x<handle>/<w>x<h>/f<fmt> ... | u0=... | b0=<16 words>(<source>)
+//
+// WHY. The TAA line needs one datum the census cannot give: WHICH pass reads the depth and a
+// render-size two-channel texture. The pass's own descriptor table is that statement; this dump
+// records it once, to a file, and nothing at run time ranks, scores or decides on it.
+//
+// HOW IT STAYS SAFE. Descriptors come from compute_view() (the same lookup the production chain
+// uses) and sizes/formats from the g_desc catalogue filled at init_resource - NEVER from
+// get_resource_desc at dispatch (the M4a2 hang: full table walk + GetDesc on the render thread,
+// 108 s). b0 goes through read_b0() (root CBV / descriptor-table CBV / root constants), 64 bytes,
+// at most twice per hash. Bounded: 128 hashes, 400 lines, first two dispatches each. Default off
+// (FfxDumpOnce=1); the file is mgpu_g1_dump.txt beside the add-on. Nothing here is a gate.
+std::mutex g_g1_mutex;
+std::map<uint32_t, unsigned> g_g1_seen;
+unsigned g_g1_total = 0;
+FILE *g_g1_file = nullptr;
+int g_dump_skip_ms = 3000;                 // FfxDumpSkipMs: let the game reach gameplay and the census fill
+int g_dump_for_ms = 15000;                 // FfxDumpForMs: the capture window
+unsigned long long g_g1_t0 = 0ull;
+unsigned g_g1_cand_n = 0u;                 // mvec census snapshot taken at open (the fallback desc source)
+mgpu::probe::mvec_candidate_info g_g1_cand[32] = {};
+
+// Native (DXGI) desc for a handle the init_resource catalogue missed. The handle is the game's own
+// ID3D12Resource*: the project casts handles to that everywhere (depth_src, probe). A raw GetDesc is a
+// struct read, not ReShade's get_resource_desc (the M4a2 hang was a full table walk). SEH lives in its
+// own tiny function because MSVC refuses __try in a function with unwinding objects.
+bool g1_native_desc_seh(uint64_t h, res_info &out)
+{
+    bool ok = false;
+    __try
+    {
+        const D3D12_RESOURCE_DESC d = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)h)->GetDesc();
+        if (d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D)
+        {
+            out.w = (uint32_t)d.Width;
+            out.h = d.Height;
+            out.fmt = (uint32_t)d.Format;   // DXGI_FORMAT, the same unit the analysis uses
+            out.mips = d.MipLevels;
+            ok = true;
+        }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+    return ok;
+}
+
+std::mutex g_g1_nd_mutex;
+std::unordered_map<uint64_t, res_info> g_g1_nd;
+
+bool g1_native_desc(uint64_t h, res_info &out)
+{
+    {
+        std::lock_guard<std::mutex> lk(g_g1_nd_mutex);
+        auto it = g_g1_nd.find(h);
+        if (it != g_g1_nd.end())
+        {
+            if (it->second.w == 0u) return false;
+            out = it->second;
+            return true;
+        }
+    }
+    res_info r{};
+    const bool ok = g1_native_desc_seh(h, r);
+    {
+        std::lock_guard<std::mutex> lk(g_g1_nd_mutex);
+        if (g_g1_nd.size() < 2048u) g_g1_nd[h] = ok ? r : res_info{};
+    }
+    if (!ok) return false;
+    out = r;
+    return true;
+}
+
+// Desc for a slot: the NATIVE DXGI desc first (authoritative, and the unit the analysis uses); the
+// init_resource catalogue and the mvec census are fallbacks. Mark: '!' native, '*' census, ' ' init.
+bool g1_desc(uint64_t h, res_info &out, char &mark)
+{
+    mark = ' ';
+    if (g1_native_desc(h, out)) { mark = '!'; return true; }
+    if (desc_of(h, out)) return true;
+    for (unsigned i = 0; i < g_g1_cand_n; ++i)
+    {
+        if (g_g1_cand[i].handle != h) continue;
+        out.w = g_g1_cand[i].w; out.h = g_g1_cand[i].h;
+        out.fmt = g_g1_cand[i].fmt; out.mips = 1u;
+        mark = '*';
+        return true;
+    }
+    return false;
+}
+
+void g1_open_locked()
+{
+    if (g_g1_file != nullptr) return;
+    HMODULE hm = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<LPCWSTR>(&g1_open_locked), &hm)) return;
+    wchar_t mod[MAX_PATH];
+    const DWORD len = GetModuleFileNameW(hm, mod, MAX_PATH);
+    if (len == 0 || len >= MAX_PATH) return;
+    wchar_t *slash = wcsrchr(mod, L'\\');
+    if (slash == nullptr) return;
+    slash[1] = L'\0';
+    wchar_t path[MAX_PATH];
+    _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu_g1_dump.txt", mod);
+    if (_wfopen_s(&g_g1_file, path, L"wb") != 0) { g_g1_file = nullptr; return; }
+    // G1 header: the scene extent the title's own census derives, and the vector candidates as the
+    // probe sees them. A `/?` slot that matches one of these handles is resolved from here (`*`).
+    g_g1_cand_n = mgpu::probe::mvec_census_snapshot(g_g1_cand, 32u);
+    const unsigned sw = g_last_render_w.load(std::memory_order_relaxed);
+    const unsigned sh = g_last_render_h.load(std::memory_order_relaxed);
+    unsigned ew = 0u, eh = 0u;
+    const int rule = mgpu::probe::scene_extent(ew, eh, sw, sh);
+    fprintf(g_g1_file, "# G1 header scene_extent=%ux%u rule=%d ref=%ux%u mvec_candidates=%u\n",
+            ew, eh, rule, sw, sh, g_g1_cand_n);
+    for (unsigned i = 0; i < g_g1_cand_n; ++i)
+        fprintf(g_g1_file, "# candidate 0x%llx/%ux%u/f%u srv=%llu bar=%llu\n",
+                (unsigned long long)g_g1_cand[i].handle, g_g1_cand[i].w, g_g1_cand[i].h, g_g1_cand[i].fmt,
+                (unsigned long long)g_g1_cand[i].srv_created, (unsigned long long)g_g1_cand[i].barrier_hits);
+    fflush(g_g1_file);
+    mgpu::diag::info("[MGPU][R381z] G1 DUMP: one line per compute pass (first two dispatches, max 128 hashes) "
+                     "is being written to mgpu_g1_dump.txt beside the add-on. Read-only; no frame is changed.");
+}
+
+void g1_dump(reshade::api::command_list *cl, const stage_state &st, uint32_t cs, uint32_t gx, uint32_t gy, uint32_t gz)
+{
+    if (g_dump_once == 0) return;
+    // Start gate: the census needs a few seconds of gameplay to carry candidates, and resources
+    // created at startup are only settled by then. The window is bounded; this is a dump, not a trace.
+    const unsigned long long now = GetTickCount64();
+    if (g_g1_t0 == 0ull) g_g1_t0 = now;
+    if (now - g_g1_t0 < (unsigned long long)g_dump_skip_ms) return;
+    if (now - g_g1_t0 > (unsigned long long)(g_dump_skip_ms + g_dump_for_ms)) return;
+    std::lock_guard<std::mutex> lk(g_g1_mutex);
+    if (g_g1_file == nullptr) g1_open_locked();
+    if (g_g1_file == nullptr) return;
+    auto it = g_g1_seen.find(cs);
+    if (it == g_g1_seen.end())
+    {
+        if (g_g1_seen.size() >= 128u) return;      // a dump, not a trace
+        g_g1_seen[cs] = 0u;
+    }
+    const unsigned c = ++g_g1_seen[cs];
+    if (c > 2u) return;                            // first two dispatches of each hash
+    if (++g_g1_total > 400u) return;               // hard ceiling
+    reshade::api::device *dev = cl->get_device();
+    if (dev == nullptr) return;
+    char l[2400];
+    int at = snprintf(l, sizeof l, "G1 cs=%08x n=%u groups=%ux%ux%u |", cs, c, gx, gy, gz);
+    for (uint32_t reg = 0; reg <= 7u && at > 0 && at < (int)sizeof l - 110; ++reg)
+    {
+        const uint64_t h = compute_view(dev, st, reg, false);
+        if (h == 0ull) { at += snprintf(l + at, sizeof l - at, " t%u=0", reg); continue; }
+        res_info r{};
+        char mark = ' ';
+        if (g1_desc(h, r, mark))
+            at += snprintf(l + at, sizeof l - at, " t%u=0x%llx/%ux%u/f%u%c", reg,
+                           (unsigned long long)h, r.w, r.h, r.fmt, mark);
+        else
+            at += snprintf(l + at, sizeof l - at, " t%u=0x%llx/?", reg, (unsigned long long)h);
+    }
+    for (uint32_t reg = 0; reg <= 3u && at > 0 && at < (int)sizeof l - 110; ++reg)
+    {
+        const uint64_t h = compute_view(dev, st, reg, true);
+        if (h == 0ull) continue;
+        res_info r{};
+        char mark = ' ';
+        if (g1_desc(h, r, mark))
+            at += snprintf(l + at, sizeof l - at, " u%u=0x%llx/%ux%u/f%u%c", reg,
+                           (unsigned long long)h, r.w, r.h, r.fmt, mark);
+        else
+            at += snprintf(l + at, sizeof l - at, " u%u=0x%llx/?", reg, (unsigned long long)h);
+    }
+    unsigned char cb[64];
+    memset(cb, 0, sizeof cb);
+    const char *how = "", *from = "";
+    uint32_t param = 0u;
+    if (read_b0(dev, st, (uint32_t)sizeof cb, cb, &how, &from, &param) &&
+        at > 0 && at < (int)sizeof l - 200)
+    {
+        at += snprintf(l + at, sizeof l - at, " b0=");
+        for (unsigned i = 0; i < 16u && at > 0 && at < (int)sizeof l - 12; ++i)
+        {
+            unsigned v = 0u;
+            memcpy(&v, cb + i * 4u, 4u);
+            at += snprintf(l + at, sizeof l - at, "%08x", v);
+        }
+        at += snprintf(l + at, sizeof l - at, "(%s)", from);
+    }
+    fprintf(g_g1_file, "%s\n", l);
+    fflush(g_g1_file);
+    if (g_g1_total == 1u || (g_g1_total % 32u) == 0u)
+    {
+        char gl[200];
+        snprintf(gl, sizeof gl, "[MGPU][R381z] G1 DUMP: %llu hash(es), %u line(s) so far (mgpu_g1_dump.txt).",
+                 (unsigned long long)g_g1_seen.size(), g_g1_total);
+        mgpu::diag::info(gl);
+    }
+}
+
+// G1 v4: the PS/draw half. Same file, same window, same caps; a pixel shader is keyed by its bytecode
+// hash and dumped on its first two draws. The TAA resolve in the reference implementations is a PS
+// draw (GRB CreatePixelShader("TemporalAA_*"), kResolvePS), so a compute-only scan cannot see it.
+std::map<uint32_t, unsigned> g_g1p_seen;
+unsigned g_g1p_total = 0;
+
+void g1_dump_ps(reshade::api::command_list *cl, const stage_state &st, uint32_t ps,
+                uint32_t vertex_count, uint32_t instance_count)
+{
+    if (g_dump_once == 0 || ps == 0) return;
+    const unsigned long long now = GetTickCount64();
+    if (g_g1_t0 == 0ull) g_g1_t0 = now;
+    if (now - g_g1_t0 < (unsigned long long)g_dump_skip_ms) return;
+    if (now - g_g1_t0 > (unsigned long long)(g_dump_skip_ms + g_dump_for_ms)) return;
+    std::lock_guard<std::mutex> lk(g_g1_mutex);
+    if (g_g1_file == nullptr) g1_open_locked();
+    if (g_g1_file == nullptr) return;
+    auto it = g_g1p_seen.find(ps);
+    if (it == g_g1p_seen.end())
+    {
+        if (g_g1p_seen.size() >= 128u) return;
+        g_g1p_seen[ps] = 0u;
+    }
+    const unsigned c = ++g_g1p_seen[ps];
+    if (c > 2u) return;
+    if (++g_g1p_total > 400u) return;
+    reshade::api::device *dev = cl->get_device();
+    if (dev == nullptr) return;
+    char l[2400];
+    int at = snprintf(l, sizeof l, "G1P ps=%08x n=%u verts=%u inst=%u |", ps, c, vertex_count, instance_count);
+    for (uint32_t reg = 0; reg <= 7u && at > 0 && at < (int)sizeof l - 110; ++reg)
+    {
+        const uint64_t h = compute_view(dev, st, reg, false);
+        if (h == 0ull) { at += snprintf(l + at, sizeof l - at, " t%u=0", reg); continue; }
+        res_info r{};
+        char mark = ' ';
+        if (g1_desc(h, r, mark))
+            at += snprintf(l + at, sizeof l - at, " t%u=0x%llx/%ux%u/f%u%c", reg,
+                           (unsigned long long)h, r.w, r.h, r.fmt, mark);
+        else
+            at += snprintf(l + at, sizeof l - at, " t%u=0x%llx/?", reg, (unsigned long long)h);
+    }
+    for (uint32_t reg = 0; reg <= 3u && at > 0 && at < (int)sizeof l - 110; ++reg)
+    {
+        const uint64_t h = compute_view(dev, st, reg, true);
+        if (h == 0ull) continue;
+        res_info r{};
+        char mark = ' ';
+        if (g1_desc(h, r, mark))
+            at += snprintf(l + at, sizeof l - at, " u%u=0x%llx/%ux%u/f%u%c", reg,
+                           (unsigned long long)h, r.w, r.h, r.fmt, mark);
+        else
+            at += snprintf(l + at, sizeof l - at, " u%u=0x%llx/?", reg, (unsigned long long)h);
+    }
+    unsigned char cb[64];
+    memset(cb, 0, sizeof cb);
+    const char *how = "", *from = "";
+    uint32_t param = 0u;
+    if (read_b0(dev, st, (uint32_t)sizeof cb, cb, &how, &from, &param) &&
+        at > 0 && at < (int)sizeof l - 200)
+    {
+        at += snprintf(l + at, sizeof l - at, " b0=");
+        for (unsigned i = 0; i < 16u && at > 0 && at < (int)sizeof l - 12; ++i)
+        {
+            unsigned v = 0u;
+            memcpy(&v, cb + i * 4u, 4u);
+            at += snprintf(l + at, sizeof l - at, "%08x", v);
+        }
+        at += snprintf(l + at, sizeof l - at, "(%s)", from);
+    }
+    fprintf(g_g1_file, "%s\n", l);
+    fflush(g_g1_file);
+    if (g_g1p_total == 1u || (g_g1p_total % 32u) == 0u)
+    {
+        char gl[200];
+        snprintf(gl, sizeof gl, "[MGPU][R381z] G1P DUMP: %llu pixel shader(s), %u line(s) so far (mgpu_g1_dump.txt).",
+                 (unsigned long long)g_g1p_seen.size(), g_g1p_total);
+        mgpu::diag::info(gl);
+    }
+}
+
 bool read_cb0(reshade::api::command_list *cl, cb_view &out)
 {
     list_state *ls = state_of(cl);
@@ -1117,7 +1431,11 @@ void restore_list_state(reshade::api::command_list *cl, list_state &s)
         reshade::api::descriptor_table_update u{};
         u.count = 1;
         u.type = r.type;
-        u.descriptors = &r.range;
+        // A texture root SRV/UAV is a resource_view, not a buffer_range; pushing the wrong union member
+        // would hand the command list a garbage descriptor (G1 captured these for the first time).
+        const bool is_view = (r.type == reshade::api::descriptor_type::shader_resource_view ||
+                              r.type == reshade::api::descriptor_type::unordered_access_view);
+        u.descriptors = is_view ? static_cast<const void *>(&r.view) : static_cast<const void *>(&r.range);
         cl->push_descriptors(r.stages, layout, param, u);
     }
     for (const auto &[param, c] : s.st.constants)
@@ -1203,6 +1521,27 @@ void read_scene_info(reshade::api::command_list *cl)
 }
 
 // ---- events ----
+// G1 v4: a graphics draw. Dump-only, no return value, nothing skipped or replaced.
+bool on_draw(reshade::api::command_list *cl, uint32_t vertex_count, uint32_t instance_count,
+             uint32_t, uint32_t)
+{
+    if (!enabled() || cl == nullptr || g_dump_once == 0) return false;
+    list_state *s = state_of(cl);
+    if (s == nullptr || s->ps == 0) return false;
+    g1_dump_ps(cl, s->st_ps, s->ps, vertex_count, instance_count);
+    return false;
+}
+
+bool on_draw_indexed(reshade::api::command_list *cl, uint32_t index_count, uint32_t instance_count,
+                     uint32_t, int32_t, uint32_t)
+{
+    if (!enabled() || cl == nullptr || g_dump_once == 0) return false;
+    list_state *s = state_of(cl);
+    if (s == nullptr || s->ps == 0) return false;
+    g1_dump_ps(cl, s->st_ps, s->ps, index_count, instance_count);
+    return false;
+}
+
 void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uint32_t count,
                       const reshade::api::pipeline_subobject *subobjects, reshade::api::pipeline pipe)
 {
@@ -1218,9 +1557,25 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
         cs_bytes = d->code_size;
         break;
     }
-    if (cs == 0) return;
+    // G1 v4: the pixel shader, for the graphics-draw half of the dump. Hashing a PS for every graphics
+    // pipeline is only worth doing when the dump is on; with FfxDumpOnce=0 nothing changes here.
+    uint32_t ps = 0;
+    if (g_dump_once != 0)
+    {
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            if (subobjects[i].type != reshade::api::pipeline_subobject_type::pixel_shader) continue;
+            const auto *d = static_cast<const reshade::api::shader_desc *>(subobjects[i].data);
+            if (d == nullptr || d->code == nullptr || d->code_size == 0) continue;
+            ps = fnv1a(d->code, d->code_size);
+            break;
+        }
+    }
+    if (cs == 0 && ps == 0) return;
     std::lock_guard<std::mutex> lock(g_pipe_mutex);
-    g_pipes[pipe.handle] = cs;
+    if (cs != 0) g_pipes[pipe.handle] = cs;
+    if (ps != 0) g_pipes_ps[pipe.handle] = ps;
+    if (cs == 0) return;   // the pass logging below is compute-only
     const pass_entry *e = find_pass(cs);
     if (e != nullptr)
     {
@@ -1250,58 +1605,106 @@ void on_bind_pipeline(reshade::api::command_list *cl, reshade::api::pipeline_sta
     list_state *s = state_of(cl);
     if (s == nullptr) return;
     uint32_t cs = 0;
+    uint32_t ps = 0;
     {
         std::lock_guard<std::mutex> lock(g_pipe_mutex);
         auto it = g_pipes.find(pipe.handle);
         if (it != g_pipes.end()) cs = it->second;
+        if (g_dump_once != 0)
+        {
+            auto ip = g_pipes_ps.find(pipe.handle);
+            if (ip != g_pipes_ps.end()) ps = ip->second;
+        }
     }
     s->pipe = pipe;
     s->pipe_stages = stage;
     s->cs = cs;
+    if (g_dump_once != 0) s->ps = ps;
 }
 
 void on_bind_tables(reshade::api::command_list *cl, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout,
                     uint32_t first, uint32_t count, const reshade::api::descriptor_table *tables, uint32_t, const uint32_t *)
 {
-    if (!enabled() || cl == nullptr ||
-        (stages & reshade::api::shader_stage::compute) == static_cast<reshade::api::shader_stage>(0)) return;
+    if (!enabled() || cl == nullptr) return;
+    const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    if (!comp && !pix) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
-    stage_state &st = s->st;
-    st.use(layout);
-    for (uint32_t i = 0; i < count; ++i) st.tables[first + i] = tables[i];
+    if (comp)
+    {
+        stage_state &st = s->st;
+        st.use(layout);
+        for (uint32_t i = 0; i < count; ++i) st.tables[first + i] = tables[i];
+    }
+    if (pix)
+    {
+        stage_state &st = s->st_ps;
+        st.use(layout);
+        for (uint32_t i = 0; i < count; ++i) st.tables[first + i] = tables[i];
+    }
 }
 
 void on_push_descriptors(reshade::api::command_list *cl, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout,
                          uint32_t param, const reshade::api::descriptor_table_update &u)
 {
-    if (!enabled() || cl == nullptr ||
-        (stages & reshade::api::shader_stage::compute) == static_cast<reshade::api::shader_stage>(0)) return;
+    if (!enabled() || cl == nullptr) return;
+    const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    if (!comp && !pix) return;
     if (u.count != 1u || u.table.handle != 0 || u.descriptors == nullptr) return;
     if (u.type != reshade::api::descriptor_type::constant_buffer &&
         u.type != reshade::api::descriptor_type::buffer_shader_resource_view &&
-        u.type != reshade::api::descriptor_type::buffer_unordered_access_view) return;
+        u.type != reshade::api::descriptor_type::buffer_unordered_access_view &&
+        u.type != reshade::api::descriptor_type::shader_resource_view &&
+        u.type != reshade::api::descriptor_type::unordered_access_view) return;
+    // A texture root SRV/UAV is captured for G1 only: the production route's compute_view() must stay
+    // byte-identical to the shipped behaviour until a profile deliberately consumes root descriptors.
+    const bool is_view = (u.type == reshade::api::descriptor_type::shader_resource_view ||
+                          u.type == reshade::api::descriptor_type::unordered_access_view);
+    if (is_view && g_dump_once == 0) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
-    const auto *r = static_cast<const reshade::api::buffer_range *>(u.descriptors);
-    stage_state &st = s->st;
-    st.use(layout);
-    st.roots[param] = root_desc{ stages, u.type, r[0] };
+    stage_state *stores[2] = { comp ? &s->st : nullptr, pix ? &s->st_ps : nullptr };
+    for (stage_state *sp : stores)
+    {
+        if (sp == nullptr) continue;
+        stage_state &st = *sp;
+        st.use(layout);
+        if (is_view)
+        {
+            const auto *rv = static_cast<const reshade::api::resource_view *>(u.descriptors);
+            root_desc rd{ stages, u.type, reshade::api::buffer_range{}, rv[0] };
+            st.roots[param] = rd;
+        }
+        else
+        {
+            const auto *r = static_cast<const reshade::api::buffer_range *>(u.descriptors);
+            st.roots[param] = root_desc{ stages, u.type, r[0] };
+        }
+    }
 }
 
 void on_push_constants(reshade::api::command_list *cl, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout,
                        uint32_t param, uint32_t first, uint32_t count, const void *values)
 {
-    if (!enabled() || cl == nullptr || values == nullptr ||
-        (stages & reshade::api::shader_stage::compute) == static_cast<reshade::api::shader_stage>(0)) return;
+    if (!enabled() || cl == nullptr || values == nullptr) return;
+    const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    if (!comp && !pix) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
-    stage_state &st = s->st;
-    st.use(layout);
-    const_block &c = st.constants[param];
-    c.stages = stages;
-    if (c.values.size() < first + count) c.values.resize(first + count);
-    memcpy(c.values.data() + first, values, count * 4u);
+    stage_state *stores[2] = { comp ? &s->st : nullptr, pix ? &s->st_ps : nullptr };
+    for (stage_state *sp : stores)
+    {
+        if (sp == nullptr) continue;
+        stage_state &st = *sp;
+        st.use(layout);
+        const_block &c = st.constants[param];
+        c.stages = stages;
+        if (c.values.size() < first + count) c.values.resize(first + count);
+        memcpy(c.values.data() + first, values, count * 4u);
+    }
 }
 
 void on_init_list(reshade::api::command_list *cl)
@@ -1344,6 +1747,7 @@ bool on_dispatch(reshade::api::command_list *cl, uint32_t x, uint32_t y, uint32_
     list_state *s = state_of(cl);
     if (s == nullptr || s->cs == 0) return false;
     const uint32_t cs = s->cs;
+    g1_dump(cl, s->st, cs, x, y, z);   // G1: read-only inventory; no-op unless FfxDumpOnce=1
     // The camera pass is an engine pass, not an FSR2 pass: it has its own id and its own b0 layout.
     if (g_profile->camera.pass_id != 0u && cs == g_profile->camera.pass_id)
     {
@@ -1519,6 +1923,18 @@ void register_events(const profile &p)
     // M4a4: its own switch, default off. A diagnostic slot probe must be removable at run time
     // without touching the production contract/camera route (FfxPassProbe).
     g_slot_probe.store(ini_int("FfxSlotProbe", 0) == 1, std::memory_order_relaxed);
+    // G1 (2026-12-06): the read-only compute-pass inventory, its own key, default off. It needs the
+    // dispatch/bind events and the g_desc catalogue, so it is OR-ed into the route below.
+    g_dump_once = (ini_int("FfxDumpOnce", 0) == 1) ? 1 : 0;
+    if (g_dump_once != 0)
+    {
+        g_dump_skip_ms = ini_int("FfxDumpSkipMs", 3000);
+        g_dump_for_ms  = ini_int("FfxDumpForMs", 15000);
+        if (g_dump_skip_ms < 0) g_dump_skip_ms = 0;
+        if (g_dump_skip_ms > 60000) g_dump_skip_ms = 60000;
+        if (g_dump_for_ms < 1000) g_dump_for_ms = 1000;
+        if (g_dump_for_ms > 120000) g_dump_for_ms = 120000;
+    }
     // M6c: the replacement point's backend. FfxBackend=1 names DLSS; FfxReplace=2 is the same thing
     // spelled in M6a's key (its 1 keeps the empty run). Default 0 = the game's FSR2, untouched.
     // Nothing here names a vendor: the backend is selected by number and resolved in fsr2_dlss.cpp.
@@ -1538,7 +1954,7 @@ void register_events(const profile &p)
     // replacement rode on it; that made a session with FfxBackend=1 and no FfxPassProbe do NOTHING and SAY
     // NOTHING - not even the ANCHOR line. Naming a backend is a request for the route, so it arms it too. The
     // probe-only dumps keep their own key (FfxSlotProbe), so this adds no diagnostic work.
-    g_key = ((ini_int("FfxPassProbe", 0) == 1) || backend != kBackendNone) ? 1 : 2;
+    g_key = ((ini_int("FfxPassProbe", 0) == 1) || backend != kBackendNone || g_dump_once != 0) ? 1 : 2;
     if (g_key != 1) return;   // off: no event registered at all, no overhead
 
     reshade::register_event<reshade::addon_event::init_command_list>(on_init_list);
@@ -1552,10 +1968,16 @@ void register_events(const profile &p)
     reshade::register_event<reshade::addon_event::copy_buffer_region>(on_copy_buffer);
     reshade::register_event<reshade::addon_event::barrier>(on_barrier);   // M5b: depth state for on_declared
     reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
-    if (g_slot_probe.load(std::memory_order_relaxed))
+    if (g_dump_once != 0)
     {
-        // The (w,h,fmt) catalogue behind [R381q]. Only with the slot probe, and only at a resource's
-        // lifetime boundary, so the render thread never asks the device a question (the M4a2 hang).
+        reshade::register_event<reshade::addon_event::draw>(on_draw);                   // G1 v4: PS half
+        reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    }
+    if (g_slot_probe.load(std::memory_order_relaxed) || g_dump_once != 0)
+    {
+        // The (w,h,fmt) catalogue behind [R381q]. Only with the slot probe (or the G1 dump), and only
+        // at a resource's lifetime boundary, so the render thread never asks the device a question
+        // (the M4a2 hang).
         reshade::register_event<reshade::addon_event::init_resource>(on_init_resource);
         reshade::register_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
     }
@@ -1574,6 +1996,13 @@ void register_events(const profile &p)
              (int)g_slot_probe.load(std::memory_order_relaxed),
              (backend == kBackendEmpty) ? 1 : 0, backend, g_dlss_preset, g_dlss_hdr, g_dlss_mask);
     mgpu::diag::info(l);
+    if (g_dump_once != 0)
+        mgpu::diag::info("[MGPU][R381z] G1 DUMP ENABLED (FfxDumpOnce=1): compute dispatches AND pixel-shader draws "
+                         "each get one line (first two of each hash, max 128 hashes / 400 lines per stage) in "
+                         "mgpu_g1_dump.txt beside the add-on: pass FNV, groups or vertex count, t0..t7 and u0..u3 "
+                         "with (w,h,fmt) from the init_resource catalogue (a `*` means the mvec census supplied it), "
+                         "and 16 words of b0. Window: skip N ms then capture M ms (FfxDumpSkipMs=3000, FfxDumpForMs=15000). "
+                         "Read-only: no frame is changed, no source is published.");
 }
 
 void shutdown()
@@ -1593,7 +2022,12 @@ void shutdown()
     reshade::unregister_event<reshade::addon_event::copy_buffer_region>(on_copy_buffer);
     reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
     reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
-    if (g_slot_probe.load(std::memory_order_relaxed))
+    if (g_dump_once != 0)
+    {
+        reshade::unregister_event<reshade::addon_event::draw>(on_draw);
+        reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
+    }
+    if (g_slot_probe.load(std::memory_order_relaxed) || g_dump_once != 0)
     {
         reshade::unregister_event<reshade::addon_event::init_resource>(on_init_resource);
         reshade::unregister_event<reshade::addon_event::destroy_resource>(on_destroy_resource);
@@ -1601,4 +2035,6 @@ void shutdown()
 }
 }   // namespace fsr2core
 }   // namespace mgpu
+
+
 
