@@ -2,6 +2,34 @@
 
 > `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
 
+## 2026-12-08 — FSR 全系适用性（A1–A3）
+
+### 一句话
+
+FSR 4 与 FSR 3.1 **共用 FFX API 与同一个 432 字节 dispatch 布局**（编译 AMD v1.1.3 / v2.1.0 / v2.4.0 三个头核对），变的是**创建期版本协商**；所以适用性只取决于"走不走 FFX API"，与 FSR 大版本号无关。本轮把这条从"推断"变成"编译期 + 运行期双重自证"，并把描述符读错从静默变成点名失败。
+
+### 新增
+
+- **A1**：SDK 钉 `7539ae8b`（v2.4.0 / `FFX_UPSCALER_VERSION=4.1.2`）；新增 12 条 `static_assert`（dispatch 的 `exposure@168`、`enableSharpening@392`、`sharpness@396`、`frameTimeDelta@400`、`preExposure@404`、`cameraNear@412`、`cameraFar@416`、`cameraFov@420`、`flags@428`；create 的 `maxRenderSize@20`、`maxUpscaleSize@28`、`sizeof==48`；版本 desc `version@16` 与类型 `0x0001000B`）。启动行打印 `FFX_UPSCALER_VERSION` 与 `sizeof(resource)`（取自头文件，不再写字面 48）。
+- **A2**：`ffxCreateContext` 钩子有界遍历 pNext（≤8 跳 / 16 B/跳 / SEH），识别 `0x0001000B` 并把 `version` 解成 `major.minor.patch`；三行一次性日志：`UPSCALER VERSION:`（含"标题没发版本 desc"的诚实缺席分支）、`version table:`、`UPSCALE CREATE:`（flags + 两个 max 尺寸 + backend desc 是否在链上）。首帧契约行末尾追加与 create 尺寸的对账结论。
+- **A3**：`src/ffx_desc_guard.hpp`（新，纯头，纯函数）九条具名检查 + 注入项；`on_upscale` 在发布前调用，失败帧不发布契约、不喂向量/深度车道，游戏的 FSR 照画；每条检查一生一条 `[R381] UNKNOWN FSR DESCRIPTOR VERSION (… check=<名>)`；计数 `desc-bad=`。故障注入键 **`FfxDescTest=1`**。
+- **`RESOURCE FORMATS` 行**：把描述符里的 `FfxApiSurfaceFormat` 与资源自身的 `DXGI_FORMAT` 同帧并列（本条是本轮抓到静默错读的产物）。
+- `tests/ffx_desc_guard_test.cpp`：九条检查各构造一次失败、基线必须通过、AMD 格式名表钉住；不依赖游戏/D3D12。
+
+### 修复
+
+- **向量格式白名单用错了编号体系**：`FfxApiResourceDescription::format` 是 AMD 的 `FfxApiSurfaceFormat`（`ffxApiGetSurfaceFormatDX12` 映射而来），不是 DXGI。旧写法（DXGI 编号）既会拒绝真的 `R16G16_FLOAT`（AMD 叫 18、DXGI 叫 34），又会把 `R8G8B8A8_UNORM`（AMD 编号 10）当向量接受。已改为 AMD 编号 `{4, 6, 18}`，并在离线测试里把"旧编号必须被拒"写成断言。
+
+### 实测（同一构建 `CB1E1ACC` / 2,148,352 B）
+
+| 标题 | 读数 |
+|---|---|
+| KCD2（FFX API，正常局） | `UPSCALER VERSION: … sends no version descriptor … (1 pNext link)`、`UPSCALE CREATE: flags=0x9 maxRender=2560x1416 maxUpscale=3840x2124`、`dispatch=710 upscale=710 published=710 desc-bad=0`、`[R63] f=901 valid=902`、`[R78] copies=902`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` |
+| KCD2（`FfxDescTest=1`） | 恰好 1 条 `check=injected`、`published=0`、`desc-bad=2276`、`[R63] 1801`、`[R78] copies=1802`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` |
+| RE4（pass 链） | `[R381o] REPLACE accumulate #600`、`[R63] f=601 valid=601`、`[R78] copies=601 missing=0`、`[XFG] presents=600 framesPresented=5 genResult=0`、0 条 UNKNOWN |
+
+`DEVICE_HUNG: 0` 三局。DI2 本轮**未跑**（改动范围只在 FFX 路线，见 RUN 报告 §10 第 3 条）。
+
 ## 2026-12-07 — REFramework 整合（A 段识别者；RE Engine 全系）
 
 ### 一句话

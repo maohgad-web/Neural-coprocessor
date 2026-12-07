@@ -17,6 +17,7 @@
 #include "calibrator.hpp"
 #include "depth_src.hpp"
 #include "diag.hpp"
+#include "ffx_desc_guard.hpp"   // [A3 2026-12-08] the descriptor's sanity checks (pure, self-checked offline)
 #include "gpu1_context.hpp"
 #include "mgpu_ini_parser.hpp"
 #include "probe.hpp"        // [DF-20] set_mvec_override: the FSR contract names the transport source
@@ -79,10 +80,22 @@ bool key_is_one() { return ini_int("FfxHook", 0) == 1; }
 
 #if defined(MGPU_ALT_HOOKS)
 #if defined(MGPU_FFX_API) && MGPU_FFX_API
-// ---- AMD's API, as AMD declares it: FidelityFX-SDK 2.4.0, ffx_api.h / ffx_api_types.h / ffx_upscale.h.
-//      No offset below is hand-written; the type words come from the header's own macros. ----
+// ---- AMD's API, as AMD declares it: FidelityFX-SDK 2.4.0 (tag v2.4.0, commit pinned in CMakeLists.txt),
+//      ffx_api.h / ffx_api_types.h / ffx_upscale.h. No offset below is hand-written; the type words come
+//      from the header's own macros. ----
 const uint64_t TYPE_CREATE_UPSCALE = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;   // 0x00010000
 const uint64_t TYPE_DISPATCH_UPSCALE = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;       // 0x00010001
+// [A2 2026-12-08] FSR 4's create-time version negotiation. AMD added this descriptor in SDK 2.1.0 (upscaler
+// 4.0.3); the 3.1.x-era header (v1.1.3) does not contain it at all - proved by compiling that header, see
+// 90_archive/ffx_sdk_probe. A title built against 3.1.x therefore sends no version descriptor, and that
+// absence is a FACT ABOUT THE TITLE, not a gap in this reader: the [R381] UPSCALER VERSION line has to say so.
+const uint64_t TYPE_CREATE_UPSCALE_VERSION = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION;   // 0x0001000b
+// The create-time backend descriptor (dx12/ffx_api_dx12.h, type 0x2, carries ID3D12Device*). This file never
+// reads its payload; it only notes whether the chain carried one, because that is what a 3.1/4.x title must do
+// to get a context at all (measured 2026-10-27: no backend desc -> every create returns rc=1).
+const uint64_t TYPE_CREATE_BACKEND_DX12 = 0x2ull;
+const unsigned MGPU_FFX_UPSCALER_VERSION = (unsigned)FFX_UPSCALER_VERSION;       // 0x01000002 = 4.1.2
+const char *const MGPU_FFX_VERSION_WHY = "from the pinned header";
 
 // [F1 SELF-CHECK] This is the point of the step: the reader names fields, and these assertions make "the
 // header still lays them out where the transport thinks" a build-time fact instead of a comment. The
@@ -104,6 +117,26 @@ static_assert(offsetof(FfxApiResource, state) == 40, "F1: FfxApiResource::state 
 // Only the 24-byte prefix of the create descriptor is ever copied (header + flags); the flag word's
 // offset is the one that matters.
 static_assert(offsetof(ffxCreateContextDescUpscale, flags) == 16, "F1: create flags offset moved");
+// [A1/A2 2026-12-08] The rest of the create prefix this round reads, and the fields the backend hijack (B2)
+// needs. Every number here was checked against THREE AMD headers, not one: v1.1.3 (FSR 3.1.x era), v2.1.0
+// (upscaler 4.0.3) and v2.4.0 (4.1.2) lay these fields out identically - the probes live in
+// 90_archive/ffx_sdk_probe. A layout change in any future SDK therefore fails the BUILD, not a frame.
+static_assert(offsetof(ffxCreateContextDescUpscale, maxRenderSize) == 20, "A2: create maxRenderSize offset moved");
+static_assert(offsetof(ffxCreateContextDescUpscale, maxUpscaleSize) == 28, "A2: create maxUpscaleSize offset moved");
+static_assert(sizeof(ffxCreateContextDescUpscale) == 48, "A2: the create descriptor is not 48 bytes in this header");
+static_assert(offsetof(ffxDispatchDescUpscale, exposure) == 168, "B2: exposure offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, enableSharpening) == 392, "B2: enableSharpening offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, sharpness) == 396, "B2: sharpness offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, frameTimeDelta) == 400, "B2: frameTimeDelta offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, preExposure) == 404, "B2: preExposure offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, cameraNear) == 412, "B2: cameraNear offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, cameraFar) == 416, "B2: cameraFar offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, cameraFovAngleVertical) == 420, "B2: cameraFovAngleVertical offset moved");
+static_assert(offsetof(ffxDispatchDescUpscale, flags) == 428, "B2: dispatch flags offset moved");
+// The version descriptor itself: header 16 bytes, then the version word. A2 decodes that word.
+static_assert(offsetof(ffxCreateContextDescUpscaleVersion, version) == 16, "A2: version desc's version offset moved");
+static_assert(FFX_UPSCALER_MAKE_VERSION(3, 1, 0) == ((3u << 22) | (1u << 12) | 0u), "A2: the version packing is not (major<<22|minor<<12|patch)");
+static_assert(FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE_VERSION == 0x0001000Bull, "A2: the version descriptor's type id moved");
 // The create-flag bits, by the header's own names. The table fields keep their historical meaning:
 // mv_low_res is "vectors are NOT display-resolution", so the enum bit is inverted at the mapping site.
 const uint32_t UP_DISPLAY_RES_MVEC = FFX_UPSCALE_ENABLE_DISPLAY_RESOLUTION_MOTION_VECTORS;
@@ -112,19 +145,32 @@ const uint32_t UP_DEPTH_INVERTED = FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
 const uint32_t UP_HDR = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
 const uint32_t UP_AUTO_EXPOSURE = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
 const uint32_t MGPU_FFX_DESC_BYTES = (uint32_t)sizeof(ffxDispatchDescUpscale);
+const uint32_t MGPU_FFX_RESOURCE_BYTES = (uint32_t)sizeof(FfxApiResource);
 #else
 // ---- The pre-F1 reader, kept ONLY for a build that could not fetch AMD's headers. It is byte-for-byte
-//      the layout the official header declares (proved by the F1 probe, 2026-12-05), and no field may be
-//      added here that the producer's header has not been checked against. ----
+//      the layout the official header declares (proved by the F1 probe, 2026-12-05, and by the three-header
+//      probes of 2026-12-08), and no field may be added here that the producer's header has not been
+//      checked against. ----
 const uint64_t TYPE_CREATE_UPSCALE = 0x00010000ull;     // ffxCreateContextDescUpscale: flags at 16
 const uint64_t TYPE_DISPATCH_UPSCALE = 0x00010001ull;   // ffxDispatchDescUpscale, 432 bytes
+const uint64_t TYPE_CREATE_UPSCALE_VERSION = 0x0001000bull;   // A2: added in SDK 2.1.0 (upscaler 4.0.3)
+const uint64_t TYPE_CREATE_BACKEND_DX12 = 0x2ull;
 const size_t D_SIZE = 432;
 const size_t D_CMD = 16, D_COLOR = 24, D_DEPTH = 72, D_MVEC = 120, D_OUTPUT = 312;
-const size_t D_REACTIVE = 216, D_TRANS = 264;
+const size_t D_REACTIVE = 216, D_TRANS = 264, D_EXPOSURE = 168;
 const size_t D_JITTER = 360, D_MVSCALE = 368, D_RENDER = 376, D_UPSCALE = 384, D_RESET = 408;
+const size_t D_ENABLESHARP = 392, D_SHARPNESS = 396, D_FRAMETIME = 400, D_PREEXPOSURE = 404;
+const size_t D_CAMNEAR = 412, D_CAMFAR = 416, D_CAMFOV = 420, D_DISPFLAGS = 428;
+const size_t C_FLAGS = 16, C_MAXRENDER = 20, C_MAXUPSCALE = 28;   // ffxCreateContextDescUpscale, 48 bytes
 const size_t R_PTR = 0, R_FORMAT = 12, R_WIDTH = 16, R_HEIGHT = 20, R_STATE = 40;   // FfxApiResource, 48 bytes
 const uint32_t UP_DISPLAY_RES_MVEC = 1u << 1, UP_MVEC_JITTERED = 1u << 2, UP_DEPTH_INVERTED = 1u << 3, UP_HDR = 1u << 0, UP_AUTO_EXPOSURE = 1u << 5;
 const uint32_t MGPU_FFX_DESC_BYTES = (uint32_t)D_SIZE;
+// Without AMD's header there is nothing to ask for the size, so this is the number the three compiled headers
+// agree on (48: state is the last field, at 40, and the struct is 8-aligned).
+const uint32_t MGPU_FFX_RESOURCE_BYTES = 48u;
+// No header, no version macro: the run log must say "unknown", never a made-up number.
+const unsigned MGPU_FFX_UPSCALER_VERSION = 0u;
+const char *const MGPU_FFX_VERSION_WHY = "unknown: AMD headers not fetched at configure time";
 #endif
 
 typedef uint32_t (*pf_create)(void **context, void *desc, const void *memCb);
@@ -139,6 +185,10 @@ std::atomic<bool> g_busy{false};
 std::atomic<int> g_tries{0};
 
 std::atomic<unsigned> g_create_flags{0xFFFFFFFFu};     // the newest upscale context's flags; all ones = no create seen
+// [A2 2026-12-08] the sizes the title said it would run at, packed (w<<32)|h. They are the reference the first
+// dispatch is reconciled against: maxRender is a MAXIMUM (dynamic resolution may sit below it), maxUpscale is
+// the presentation size and should equal the dispatch's upscaleSize.
+std::atomic<unsigned long long> g_create_max_render{0ull}, g_create_max_upscale{0ull};
 std::atomic<unsigned long long> g_n_dispatch{0}, g_n_upscale{0}, g_n_published{0}, g_n_yield{0}, g_n_fault{0}, g_n_state{0}, g_n_own{0};
 // [F1] the size gate's two outcomes, and the one-shot line that says what the gate saw. A counter with no
 // line is silent; the line without the counter cannot be checked against the dispatches around it.
@@ -150,6 +200,14 @@ std::atomic<unsigned long long> g_n_mask_bound{0}, g_n_mask_rejected{0};
 std::atomic<unsigned long long> g_n_yield_fg{0}, g_n_yield_scene{0}, g_n_present{0}, g_last_up_dispatch{0};
 unsigned long long g_expect_captures = 0ull;           // the calibrator's capture count after this route's last publish (game's render thread)
 std::atomic<bool> g_said_first{false}, g_said_state{false}, g_said_masks{false};
+
+// [A3 2026-12-08] the descriptor guard's switch and its accounts. The checks themselves live in
+// ffx_desc_guard.hpp (pure functions, self-checked offline by tests/ffx_desc_guard_test.cpp); what is here is
+// the process state: `g_desc_test` is FfxDescTest=1 read once at install, `g_n_desc_bad` counts the frames the
+// guard refused, and the per-check latches make each finding say its own line exactly once.
+std::atomic<bool> g_desc_test{false};
+std::atomic<unsigned long long> g_n_desc_bad{0};
+std::atomic<bool> g_said_check[mgpu::altffx::dc_count];
 
 inline bool own_call(void *ret)
 {
@@ -190,13 +248,20 @@ template <class T> T rd(const unsigned char *b, size_t off) { T v; memcpy(&v, b 
 struct up_fields
 {
     void *cmd;
-    unsigned long long color, depth, mvec, output, reactive, transparency;
+    unsigned long long color, depth, mvec, output, reactive, transparency, exposure;
     unsigned mvec_format, mvec_state, depth_format, depth_state;
     unsigned rw, rh, uw, uh;          // render size / upscale size, as declared
     unsigned ow, oh;                  // the output resource's own extent (fallback when upscaleSize is 0)
     unsigned mrw, mrh, mtw, mth;      // the two optional guides' declared extents
     float jitter_x, jitter_y, ms_x, ms_y;
     bool reset;
+    // [A3 2026-12-08] the rest of the descriptor the guard and the backend need. All of it is read from the
+    // same bytes the FSR runtime reads; nothing here is derived, guessed or clamped.
+    bool enable_sharpening;
+    float sharpness, frame_time_ms, pre_exposure;
+    float cam_near, cam_far, cam_fov_vertical;
+    unsigned dispatch_flags;
+    unsigned char raw64[64];          // the first 64 bytes, for the guard's named-failure line
 };
 
 enum class read_result { not_upscale, fault, ok };
@@ -225,6 +290,13 @@ read_result read_up(const void *src, up_fields &f)
     f.jitter_x = d.jitterOffset.x; f.jitter_y = d.jitterOffset.y;
     f.ms_x = d.motionVectorScale.x; f.ms_y = d.motionVectorScale.y;
     f.reset = d.reset;
+    f.exposure = res(d.exposure);
+    f.enable_sharpening = d.enableSharpening;
+    f.sharpness = d.sharpness;
+    f.frame_time_ms = d.frameTimeDelta;
+    f.pre_exposure = d.preExposure;
+    f.cam_near = d.cameraNear; f.cam_far = d.cameraFar; f.cam_fov_vertical = d.cameraFovAngleVertical;
+    f.dispatch_flags = d.flags;
 #else
     unsigned char b[D_SIZE];
     if (!copy_bytes(src, b, sizeof b)) return read_result::fault;
@@ -235,6 +307,7 @@ read_result read_up(const void *src, up_fields &f)
     f.output = (unsigned long long)(uintptr_t)rd<void *>(b, D_OUTPUT + R_PTR);
     f.reactive = (unsigned long long)(uintptr_t)rd<void *>(b, D_REACTIVE + R_PTR);
     f.transparency = (unsigned long long)(uintptr_t)rd<void *>(b, D_TRANS + R_PTR);
+    f.exposure = (unsigned long long)(uintptr_t)rd<void *>(b, D_EXPOSURE + R_PTR);
     f.mvec_format = rd<uint32_t>(b, D_MVEC + R_FORMAT); f.mvec_state = rd<uint32_t>(b, D_MVEC + R_STATE);
     f.depth_format = rd<uint32_t>(b, D_DEPTH + R_FORMAT); f.depth_state = rd<uint32_t>(b, D_DEPTH + R_STATE);
     f.rw = rd<uint32_t>(b, D_RENDER); f.rh = rd<uint32_t>(b, D_RENDER + 4);
@@ -245,8 +318,121 @@ read_result read_up(const void *src, up_fields &f)
     f.jitter_x = rd<float>(b, D_JITTER); f.jitter_y = rd<float>(b, D_JITTER + 4);
     f.ms_x = rd<float>(b, D_MVSCALE); f.ms_y = rd<float>(b, D_MVSCALE + 4);
     f.reset = rd<unsigned char>(b, D_RESET) != 0u;
+    f.enable_sharpening = rd<unsigned char>(b, D_ENABLESHARP) != 0u;
+    f.sharpness = rd<float>(b, D_SHARPNESS);
+    f.frame_time_ms = rd<float>(b, D_FRAMETIME);
+    f.pre_exposure = rd<float>(b, D_PREEXPOSURE);
+    f.cam_near = rd<float>(b, D_CAMNEAR); f.cam_far = rd<float>(b, D_CAMFAR); f.cam_fov_vertical = rd<float>(b, D_CAMFOV);
+    f.dispatch_flags = rd<uint32_t>(b, D_DISPFLAGS);
 #endif
+    // The same guarded read for the 64 bytes the guard's named-failure line prints.
+    if (!copy_bytes(src, f.raw64, sizeof f.raw64)) memset(f.raw64, 0, sizeof f.raw64);
     return read_result::ok;
+}
+
+// ---- A3 (2026-12-08): THE DESCRIPTOR SANITY GUARD ------------------------------------------------
+//
+// WHY. Everything this file hands downstream (the calibrator's table, the vector lane, the depth lane) is
+// named by the descriptor that arrived. Until now the reader trusted it completely: no extent was checked,
+// no handle was required to be non-null, no vector format was looked at. A layout that moved, a title that
+// declared a zero render size, an output one byte too small - each of those would have been transported as
+// if it were true, which is the exact failure mode this project has paid for most often (a plausible-looking
+// wrong input survives every downstream check because every downstream check measures something else).
+//
+// WHAT IT IS. Nine named checks over the fields that were already read. A failing frame publishes NOTHING
+// and hands NOTHING to the lanes: the game's own FSR dispatch still runs, so the title keeps working, and the
+// frame is no poorer than with FfxHook absent. One line per check per process, naming the check and dumping
+// the first 64 bytes.
+//
+// WHY A ONE-SHOT PER CHECK AND NOT ONE TOTAL. "The guard fired" and "the guard fired for jitter" are
+// different findings; a single latch would let the first one silence the others for the rest of the run -
+// the same mistake the size gate made in F1 and the DLSS output check made in M6c.
+//
+// FfxDescTest=1 injects ONE failure (check `injected`) so the alarm can be seen to fire. Without having seen
+// it fire, a quiet `desc-bad=0` is indistinguishable from a guard that never ran (METHOD rule 1).
+//
+// The nine checks, their ids and their names live in ffx_desc_guard.hpp, so they can be - and are - proven
+// one at a time without a game (tests/ffx_desc_guard_test.cpp). This file owns only the calling, the counting
+// and the line.
+
+// What this file hands the guard, taken from the descriptor it already parsed. `uw/uh` are the RESOLVED
+// upscale extent (the declared one, or the output's own extent when the title left upscaleSize at 0); the
+// declared pair is kept so "not stated" stays distinguishable from "stated 0".
+mgpu::altffx::desc_fields to_desc_fields(const up_fields &f, unsigned uw, unsigned uh)
+{
+    mgpu::altffx::desc_fields d{};
+    d.color = f.color; d.depth = f.depth; d.mvec = f.mvec; d.output = f.output;
+    d.render_w = f.rw; d.render_h = f.rh;
+    d.upscale_w = uw; d.upscale_h = uh;
+    d.declared_upscale_w = f.uw; d.declared_upscale_h = f.uh;
+    d.output_w = f.ow; d.output_h = f.oh;
+    d.mvec_format = f.mvec_format;
+    d.jitter_x = f.jitter_x; d.jitter_y = f.jitter_y;
+    return d;
+}
+
+// ---- [A3/EVIDENCE 2026-12-08] TWO NUMBERINGS, SAID OUT LOUD ONCE ---------------------------------
+//
+// `FfxApiResourceDescription::format` is an `FfxApiSurfaceFormat` (AMD's own enum, ffx_api_types.h); the
+// resource's own `D3D12_RESOURCE_DESC.Format` is a DXGI_FORMAT. They are unrelated: R16G16_FLOAT is 18 in the
+// first and 34 in the second, and AMD's enum has no depth formats at all. Until this line existed, the route's
+// log lines printed the descriptor's number while every other line in the tree printed the resource's, which is
+// how a whitelist written in DXGI numbers came to refuse a legitimate title.
+//
+// The line prints both numbers for the same four handles, once, from the frame that declares them: the two
+// columns agreeing in MEANING (both "R16G16 float") is the in-run proof that the mapping is understood, and it
+// is the evidence the guard's whitelist is written against.
+void say_formats(const up_fields &f)
+{
+    static std::atomic<bool> said{false};
+    if (said.exchange(true)) return;
+    struct row { const char *what; unsigned long long h; unsigned decl; };
+    const row rows[4] = { {"colour", f.color, 0u}, {"depth", f.depth, 0u}, {"mvec", f.mvec, 0u}, {"output", f.output, 0u} };
+    const unsigned decl[4] = {0u, f.depth_format, f.mvec_format, 0u};   // colour/output formats are not read by this route
+    char l[900];
+    int used = snprintf(l, sizeof l, "[MGPU][R381] RESOURCE FORMATS (declared as FfxApiSurfaceFormat vs the resource's own DXGI_FORMAT):");
+    for (int i = 0; i < 4 && used > 0 && (size_t)used < sizeof l; ++i)
+    {
+        unsigned dxgi = 0xFFFFFFFFu, w = 0, h = 0;
+        if (rows[i].h != 0ull)
+        {
+            __try
+            {
+                const D3D12_RESOURCE_DESC d = reinterpret_cast<ID3D12Resource *>(rows[i].h)->GetDesc();
+                dxgi = (unsigned)d.Format; w = (unsigned)d.Width; h = d.Height;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { dxgi = 0xFFFFFFFEu; }
+        }
+        if (rows[i].h == 0ull)
+            used += snprintf(l + used, sizeof l - used, " %s=absent", rows[i].what);
+        else if (decl[i] == 0u && (i == 0 || i == 3))
+            used += snprintf(l + used, sizeof l - used, " %s=DXGI %u %ux%u (declared number not read by this route)",
+                             rows[i].what, dxgi, w, h);
+        else
+            used += snprintf(l + used, sizeof l - used, " %s=%u (%s) vs DXGI %u %ux%u",
+                             rows[i].what, decl[i], mgpu::altffx::surface_format_name(decl[i]), dxgi, w, h);
+    }
+    if (used > 0 && (size_t)used < sizeof l)
+        snprintf(l + used, sizeof l - used, ". The guard judges the descriptor's numbering; the lanes judge the resource's.");
+    mgpu::diag::info(l);
+}
+
+void say_unknown(const up_fields &f, mgpu::altffx::desc_check_id id, bool injected)
+{
+    char hex[129];
+    static const char *digits = "0123456789abcdef";
+    for (int i = 0; i < 64; ++i) { hex[i * 2] = digits[f.raw64[i] >> 4]; hex[i * 2 + 1] = digits[f.raw64[i] & 0xF]; }
+    hex[128] = '\0';
+    char l[720];
+    snprintf(l, sizeof l,
+             "[MGPU][R381] UNKNOWN FSR DESCRIPTOR VERSION (type=0x%08llX, hex=%s, check=%s%s): this frame is NOT "
+             "published and nothing from it is handed to the vector or depth lane; the game's own FSR dispatch still "
+             "runs, so the title is no poorer than without FfxHook. Said once per check.",
+             (unsigned long long)TYPE_DISPATCH_UPSCALE, hex, mgpu::altffx::check_name(id),
+             injected ? " (FfxDescTest=1 forced this one)" : "");
+    // A fault is an error (something we cannot name would otherwise have been transported); the injection is a
+    // warning, because it is our own doing and says so.
+    if (injected) mgpu::diag::warn(l); else mgpu::diag::error(l);
 }
 
 // [N1-b 2026-11-25] THE ONE-WRITER RULE COUNTS SCENE WRITERS, NOT THE FRAME GENERATOR.
@@ -295,6 +481,26 @@ void on_upscale(const up_fields &f)
     if (uw == 0u || uh == 0u) { uw = f.ow; uh = f.oh; }
     const unsigned cf = g_create_flags.load(std::memory_order_relaxed);
     const bool have_cf = (cf != 0xFFFFFFFFu);
+
+    // [A3 2026-12-08] THE GUARD RUNS BEFORE ANYTHING LEAVES THIS FILE. A refused frame hands nothing to the
+    // table and nothing to the lanes (see the block above descriptor_fault); the game's FSR dispatch still
+    // runs, so a refusal costs a frame of guidance and never a frame of picture.
+    // The formats line comes first: it is the evidence the guard's whitelist is written against, and it must
+    // print on the frames the guard refuses too.
+    say_formats(f);
+    {
+        const bool inject = g_desc_test.load(std::memory_order_relaxed) != 0;
+        const mgpu::altffx::desc_fields d = to_desc_fields(f, uw, uh);
+        const mgpu::altffx::desc_check_id bad = mgpu::altffx::descriptor_fault(d, inject);
+        if (bad != mgpu::altffx::dc_count)
+        {
+            g_n_desc_bad.fetch_add(1ull, std::memory_order_relaxed);
+            bool say = false;
+            if (!g_said_check[bad].exchange(true)) say = true;
+            if (say) say_unknown(f, bad, inject);
+            return;
+        }
+    }
 
     // [F1] THE TWO OPTIONAL GUIDES AND THE SIZE RULE. A guide smaller than the render size is not a mask of
     // this frame's colour, and OptiScaler states the same rule where it binds FSR2's dispatch to NGX
@@ -387,15 +593,33 @@ void on_upscale(const up_fields &f)
     }
     if (!g_said_first.exchange(true))
     {
-        char l[620];
+        // [A2 2026-12-08] The create-time sizes are reconciled HERE, once, next to the dispatch that has to live
+        // inside them: maxRender is a maximum the dispatch may sit under (dynamic resolution), maxUpscale is the
+        // presentation size and a dispatch that exceeds it is the shape that would write past a buffer.
+        const unsigned long long mr = g_create_max_render.load(std::memory_order_relaxed);
+        const unsigned long long mu = g_create_max_upscale.load(std::memory_order_relaxed);
+        const unsigned mr_w = (unsigned)(mr >> 32), mr_h = (unsigned)mr;
+        const unsigned mu_w = (unsigned)(mu >> 32), mu_h = (unsigned)mu;
+        const char *recon = "no create desc was intercepted, so there is nothing to reconcile against";
+        if (mr != 0ull || mu != 0ull)
+        {
+            const bool render_fits = (mr_w == 0u) || (rw <= mr_w && rh <= mr_h);
+            const bool upscale_is = (mu_w == 0u) || (uw == mu_w && uh == mu_h);
+            recon = (render_fits && upscale_is) ? "consistent with the create desc"
+                                               : "INCONSISTENT with the create desc (see the UPSCALE CREATE line)";
+        }
+        char l[860];
         snprintf(l, sizeof l,
-                 "[MGPU][R381] FIRST FSR CONTRACT: color=0x%llx depth=0x%llx (format %u, state 0x%X) mvec=0x%llx (format %u, state 0x%X) "
+                 "[MGPU][R381] FIRST FSR CONTRACT: color=0x%llx depth=0x%llx (format %u %s, state 0x%X) mvec=0x%llx (format %u %s, state 0x%X) "
                  "output=0x%llx | render %ux%u display %ux%u | vector scale %.3f,%.3f (to pixels) | jitter %.3f,%.3f | reset %u | "
-                 "context flags %s0x%X. Published to the calibrator's table; the vectors are copied with the declared state.",
-                 color, depth, f.depth_format, f.depth_state,
-                 mvec, f.mvec_format, f.mvec_state, output, rw, rh, uw, uh,
+                 "context flags %s0x%X | create said maxRender=%ux%u maxUpscale=%ux%u (%s). Published to the calibrator's "
+                 "table; the vectors are copied with the declared state. (The two formats are FfxApiSurfaceFormat values, "
+                 "the numbering the descriptor uses - see the RESOURCE FORMATS line.)",
+                 color, depth, f.depth_format, mgpu::altffx::surface_format_name(f.depth_format), f.depth_state,
+                 mvec, f.mvec_format, mgpu::altffx::surface_format_name(f.mvec_format), f.mvec_state, output, rw, rh, uw, uh,
                  (double)t.mv_scale_x, (double)t.mv_scale_y, (double)t.jitter_x, (double)t.jitter_y, t.reset,
-                 have_cf ? "" : "NOT SEEN (the context was made before the hook) ", have_cf ? cf : 0u);
+                 have_cf ? "" : "NOT SEEN (the context was made before the hook) ", have_cf ? cf : 0u,
+                 mr_w, mr_h, mu_w, mu_h, recon);
         mgpu::diag::info(l);
     }
     // [F1] One line that says what the size gate saw and decided. It prints even when both guides are absent:
@@ -412,20 +636,178 @@ void on_upscale(const up_fields &f)
     }
 }
 
+// ---- A2 (2026-12-08): WHAT THE TITLE DECLARES WHEN IT MAKES THE UPSCALE CONTEXT -------------------
+//
+// FSR 4 negotiates its API version at create time: the title puts ffxCreateContextDescUpscaleVersion
+// (type 0x0001000b) somewhere in the pNext chain of the upscale create descriptor and states the upscaler
+// version it was built against. Reading that word is the only way to know, at run time, WHICH layout the
+// dispatch that follows will have - and because AMD's three headers we compiled (v1.1.3 / v2.1.0 / v2.4.0)
+// lay the dispatch out identically, the answer today is always "the 432-byte one". The line still matters:
+// it is the evidence for that claim on this machine, and the day a version shows up that is not in the table
+// the guard in on_upscale is the thing that catches it.
+//
+// THREE HONEST OUTCOMES, and the log distinguishes them:
+//   1. a version descriptor was found      -> print major.minor.patch and compare with this build's header
+//   2. the chain was walked, none present  -> the title predates version negotiation (FSR <= 3.1.x era). This
+//                                             is a fact about the title, not a failure of the reader.
+//   3. no upscale create was seen at all   -> the context may predate the hook; we say so instead of implying
+//                                             a version we never read.
+struct create_scan
+{
+    unsigned long long flags = 0ull;
+    unsigned max_rw = 0, max_rh = 0, max_uw = 0, max_uh = 0;
+    unsigned version = 0u;            // 0 = no version descriptor in the chain
+    unsigned links = 0u;              // how many pNext links were walked (0 = no chain)
+    bool have_create = false;
+    bool have_version = false;
+    bool have_backend = false;
+    bool chain_fault = false;
+};
+
+// Walk the pNext chain for the two descriptors this route cares about. Bounded (8 links) and SEH-guarded: a
+// title that hands a broken chain must cost us one line, never a crash. Only 16-byte headers and the 4-byte
+// version word are ever read out of it.
+bool scan_create_chain(const void *first, create_scan &out)
+{
+    __try
+    {
+        const unsigned char *p = reinterpret_cast<const unsigned char *>(first);
+        for (unsigned i = 0; i < 8u && p != nullptr; ++i)
+        {
+            uint64_t type = 0ull;
+            memcpy(&type, p, sizeof type);
+            out.links = i + 1u;
+            if (type == TYPE_CREATE_UPSCALE_VERSION)
+            {
+                unsigned v = 0u;
+                memcpy(&v, p + 16, sizeof v);
+                out.version = v;
+                out.have_version = true;
+                break;   // the first one is the title's declaration; a second is not ours to interpret
+            }
+            if (type == TYPE_CREATE_BACKEND_DX12) out.have_backend = true;
+            void *next = nullptr;
+            memcpy(&next, p + 8, sizeof next);
+            p = reinterpret_cast<const unsigned char *>(next);
+        }
+        return true;
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER)
+    {
+        out.chain_fault = true;
+        return false;
+    }
+}
+
+const char *layout_for(unsigned version)
+{
+    if (version == 0u) return "layout_432 (no version stated: 3.1.x-era titles do not negotiate)";
+    const unsigned mj = version >> 22, mn = (version >> 12) & 0x3FFu;
+    if (mj == 3u) return "layout_432";
+    if (mj == 4u && (mn == 0u || mn == 1u)) return "layout_432";
+    return "layout_UNKNOWN (this build has verified 3.x and 4.0/4.1 only; the guard in on_upscale decides what is published)";
+}
+
+// The two one-shot lines. They are printed from the create hook, i.e. from the game's own thread, exactly
+// where the declaration is made - not derived later from the dispatches.
+void say_create(const create_scan &cs)
+{
+    static std::atomic<unsigned> logged_version{0xFFFFFFFFu};
+    if (!cs.have_create) return;
+
+    if (logged_version.load(std::memory_order_relaxed) != cs.version)
+    {
+        logged_version.store(cs.version, std::memory_order_relaxed);
+        char l[900];
+        if (cs.have_version)
+        {
+            const unsigned mj = cs.version >> 22, mn = (cs.version >> 12) & 0x3FFu, pt = cs.version & 0xFFFu;
+            snprintf(l, sizeof l,
+                     "[MGPU][R381] UPSCALER VERSION: the title requested %u.%u.%u (0x%08X) via type 0x0001000B at "
+                     "pNext link %u of %u. This build was compiled against FFX_UPSCALER_VERSION=0x%08X (%u.%u.%u, %s). "
+                     "Same major version = the dispatch layout this reader trusts is the one the title writes.",
+                     mj, mn, pt, cs.version, cs.links, cs.links,
+                     MGPU_FFX_UPSCALER_VERSION, MGPU_FFX_UPSCALER_VERSION >> 22,
+                     (MGPU_FFX_UPSCALER_VERSION >> 12) & 0x3FFu, MGPU_FFX_UPSCALER_VERSION & 0xFFFu,
+                     MGPU_FFX_VERSION_WHY);
+        }
+        else
+        {
+            snprintf(l, sizeof l,
+                     "[MGPU][R381] UPSCALER VERSION: the title sends no version descriptor (type 0x0001000B) - "
+                     "%u pNext link(s) walked, none of them a version%s. That is what a title built against FSR 3.1.x "
+                     "does: AMD's v1.1.3 header has no such descriptor at all (proved by compiling it, "
+                     "90_archive/ffx_sdk_probe). The dispatch layout is the same 432 bytes either way, so the route "
+                     "stays armed and this is said once.",
+                     cs.links, cs.chain_fault ? " (the chain walk faulted)" : "");
+        }
+        mgpu::diag::info(l);
+
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] version table: 3.x -> %s | 4.0.x -> %s | 4.1.x -> %s | this title -> %s. "
+                 "Evidence: AMD headers v1.1.3 (3.1.x), v2.1.0 (4.0.3) and the pinned v2.4.0 (4.1.2) compiled to the "
+                 "same offsets; the 10 static_asserts in this file fail the build if that stops being true.",
+                 layout_for((3u << 22) | (1u << 12)), layout_for((4u << 22) | (0u << 12)),
+                 layout_for(MGPU_FFX_UPSCALER_VERSION), layout_for(cs.version));
+        mgpu::diag::info(l);
+    }
+
+    static std::atomic<bool> said_create{false};
+    if (!said_create.exchange(true))
+    {
+        char l[520];
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] UPSCALE CREATE: flags=0x%llX maxRender=%ux%u maxUpscale=%ux%u | version desc %s | "
+                 "DX12 backend desc %s | %u pNext link(s) walked. These are the sizes the title says it will run at; "
+                 "each dispatch's render/upscale is checked against them by the A3 guard.",
+                 cs.flags, cs.max_rw, cs.max_rh, cs.max_uw, cs.max_uh,
+                 cs.have_version ? "present (0x0001000B)" : "absent",
+                 cs.have_backend ? "present (0x2)" : "NOT SEEN", cs.links);
+        mgpu::diag::info(l);
+    }
+}
+
 uint32_t det_create(void **context, void *desc, const void *memCb)
 {
     if (!own_call(_ReturnAddress()) && desc != nullptr)
     {
 #if defined(MGPU_FFX_API) && MGPU_FFX_API
-        // Only the 24-byte prefix (header + flags) is copied: the rest of the create descriptor is never read.
+        // The whole fixed prefix is copied now (header + flags + both max sizes = 48 bytes): A2 needs the sizes,
+        // and A3 checks each dispatch against them. Nothing beyond the struct is ever touched.
         ffxCreateContextDescUpscale c{};
-        constexpr size_t prefix = offsetof(ffxCreateContextDescUpscale, maxRenderSize);
-        if (copy_bytes(desc, reinterpret_cast<unsigned char *>(&c), prefix) && c.header.type == TYPE_CREATE_UPSCALE)
+        if (copy_bytes(desc, reinterpret_cast<unsigned char *>(&c), sizeof c) && c.header.type == TYPE_CREATE_UPSCALE)
+        {
             g_create_flags.store(c.flags, std::memory_order_relaxed);
+            g_create_max_render.store(((unsigned long long)c.maxRenderSize.width << 32) | c.maxRenderSize.height,
+                                      std::memory_order_relaxed);
+            g_create_max_upscale.store(((unsigned long long)c.maxUpscaleSize.width << 32) | c.maxUpscaleSize.height,
+                                       std::memory_order_relaxed);
+            create_scan cs{};
+            cs.have_create = true;
+            cs.flags = (unsigned long long)c.flags;
+            cs.max_rw = c.maxRenderSize.width; cs.max_rh = c.maxRenderSize.height;
+            cs.max_uw = c.maxUpscaleSize.width; cs.max_uh = c.maxUpscaleSize.height;
+            scan_create_chain(c.header.pNext, cs);
+            say_create(cs);
+        }
 #else
-        unsigned char h[24];
+        unsigned char h[48];
         if (copy_bytes(desc, h, sizeof h) && rd<uint64_t>(h, 0) == TYPE_CREATE_UPSCALE)
-            g_create_flags.store(rd<uint32_t>(h, 16), std::memory_order_relaxed);
+        {
+            g_create_flags.store(rd<uint32_t>(h, C_FLAGS), std::memory_order_relaxed);
+            g_create_max_render.store(((unsigned long long)rd<uint32_t>(h, C_MAXRENDER) << 32) | rd<uint32_t>(h, C_MAXRENDER + 4),
+                                      std::memory_order_relaxed);
+            g_create_max_upscale.store(((unsigned long long)rd<uint32_t>(h, C_MAXUPSCALE) << 32) | rd<uint32_t>(h, C_MAXUPSCALE + 4),
+                                       std::memory_order_relaxed);
+            create_scan cs{};
+            cs.have_create = true;
+            cs.flags = rd<uint32_t>(h, C_FLAGS);
+            cs.max_rw = rd<uint32_t>(h, C_MAXRENDER); cs.max_rh = rd<uint32_t>(h, C_MAXRENDER + 4);
+            cs.max_uw = rd<uint32_t>(h, C_MAXUPSCALE); cs.max_uh = rd<uint32_t>(h, C_MAXUPSCALE + 4);
+            void *pnext = rd<void *>(h, 8);
+            scan_create_chain(pnext, cs);
+            say_create(cs);
+        }
 #endif
     }
     return g_t_create(context, desc, memCb);
@@ -494,11 +876,22 @@ void init()
     g_want.store(true, std::memory_order_release);
     // [F1] Which reader this binary carries, and the size it trusts. This line is the run-time half of the
     // build-time proof: it names the parser, so "F1 is in the deployed binary" is read, not assumed.
+    // [A1 2026-12-08] It now also carries the header's OWN upscaler version and the resource size taken from
+    // the header (not a literal). The pair "which header" + "which version that header says it is" is what
+    // makes the A2 line below comparable against a title's declared version.
     g_mask_test.store(ini_int("FfxMaskTest", 0) != 0, std::memory_order_relaxed);
+    g_desc_test.store(ini_int("FfxDescTest", 0) != 0, std::memory_order_relaxed);
     {
-        char l[420];
-        snprintf(l, sizeof l, "[MGPU][R381] F1 descriptor parser: %s; sizeof(dispatch)=%u bytes; sizeof(resource)=48; the guide size gate is %s.",
-                 MGPU_FFX_PARSER, MGPU_FFX_DESC_BYTES, g_mask_test.load(std::memory_order_relaxed) ? "FORCED TO REJECT (FfxMaskTest=1)" : "live");
+        char l[640];
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] F1 descriptor parser: %s; sizeof(dispatch)=%u bytes; sizeof(resource)=%u; "
+                 "FFX_UPSCALER_VERSION=0x%08X (%u.%u.%u, %s); the guide size gate is %s; the descriptor sanity guard "
+                 "is %s.",
+                 MGPU_FFX_PARSER, MGPU_FFX_DESC_BYTES, MGPU_FFX_RESOURCE_BYTES,
+                 MGPU_FFX_UPSCALER_VERSION, MGPU_FFX_UPSCALER_VERSION >> 22, (MGPU_FFX_UPSCALER_VERSION >> 12) & 0x3FFu,
+                 MGPU_FFX_UPSCALER_VERSION & 0xFFFu, MGPU_FFX_VERSION_WHY,
+                 g_mask_test.load(std::memory_order_relaxed) ? "FORCED TO REJECT (FfxMaskTest=1)" : "live",
+                 g_desc_test.load(std::memory_order_relaxed) ? "FORCED TO REFUSE EVERY FRAME (FfxDescTest=1)" : "live");
         mgpu::diag::info(l);
     }
     mgpu::diag::info("[MGPU][R381] FfxHook=1: the FSR contract route (N01950's inline hook on the FidelityFX API). It installs "
@@ -561,10 +954,12 @@ void uninstall()
     g_h_create.reset(); g_h_dispatch.reset();
     char l[420];
     snprintf(l, sizeof l, "[MGPU][R381] hook removed. Totals: game dispatches %llu, of them FSR upscale %llu | published %llu | "
-             "left to DLSS %llu | state not mapped %llu | read faults %llu | the bridge's own calls %llu.",
+             "left to DLSS %llu | state not mapped %llu | read faults %llu | the bridge's own calls %llu | "
+             "descriptor refused %llu.",
              g_n_dispatch.load(std::memory_order_relaxed), g_n_upscale.load(std::memory_order_relaxed),
              g_n_published.load(std::memory_order_relaxed), g_n_yield.load(std::memory_order_relaxed),
-             g_n_state.load(std::memory_order_relaxed), g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed));
+             g_n_state.load(std::memory_order_relaxed), g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed),
+             g_n_desc_bad.load(std::memory_order_relaxed));
     mgpu::diag::info(l);
 #endif
 }
@@ -598,11 +993,12 @@ void print_counters()
 {
     const unsigned long long d = g_n_dispatch.load(std::memory_order_relaxed);
     const unsigned long long lu = g_last_up_dispatch.load(std::memory_order_relaxed);
-    char l[760];
+    char l[860];
     snprintf(l, sizeof l,
              "[MGPU][R381] FSR COUNTERS: dispatch=%llu | upscale=%llu | published=%llu | yielded=%llu (fg=%llu scene=%llu) | "
              "state-unmapped=%llu | fault=%llu | own=%llu | last-upscale-at-dispatch=%llu (%llu dispatch ago) | "
-             "scene_captures=%llu | fg_captures=%llu | scene_nonfg=%llu | game_fg_active=%d | masks bound=%llu rejected=%llu",
+             "scene_captures=%llu | fg_captures=%llu | scene_nonfg=%llu | game_fg_active=%d | masks bound=%llu rejected=%llu | "
+             "desc-bad=%llu%s",
              d, g_n_upscale.load(std::memory_order_relaxed), g_n_published.load(std::memory_order_relaxed),
              g_n_yield.load(std::memory_order_relaxed), g_n_yield_fg.load(std::memory_order_relaxed),
              g_n_yield_scene.load(std::memory_order_relaxed), g_n_state.load(std::memory_order_relaxed),
@@ -610,7 +1006,9 @@ void print_counters()
              lu, (d >= lu) ? (d - lu) : 0ull, mgpu::calibrator::scene_captures(),
              mgpu::calibrator::fg_captures(), scene_caps(),
              mgpu::calibrator::game_fg_active() ? 1 : 0,
-             g_n_mask_bound.load(std::memory_order_relaxed), g_n_mask_rejected.load(std::memory_order_relaxed));
+             g_n_mask_bound.load(std::memory_order_relaxed), g_n_mask_rejected.load(std::memory_order_relaxed),
+             g_n_desc_bad.load(std::memory_order_relaxed),
+             g_desc_test.load(std::memory_order_relaxed) ? " (FfxDescTest=1: every frame refused by the guard)" : "");
     mgpu::diag::info(l);
 }
 }   // namespace

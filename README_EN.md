@@ -12,9 +12,39 @@
 
 > **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
 
-> **Latest build:** `2,141,184 B / 520A1D3E… / 2026-12-07 01:01:39` (REFramework integrated: RE Engine provides the `src=5` identification; deterministic arm; the framework's panel retired)
+> **Latest build:** `2,148,352 B / CB1E1ACC… / 2026-12-08` (FSR family coverage: version negotiation + descriptor guard)
 
 ---
+
+## 2026-12-08 — FSR 3.1 / 4.x coverage becomes provable instead of guessed
+
+**One line:** FSR 4 and FSR 3.1 **share the FFX API and the same 432-byte upscale dispatch layout** (checked field by field by compiling AMD's v1.1.3, v2.1.0 and v2.4.0 headers); what actually changed between them is the **create-time version negotiation**. So "can this FSR game be picked up" depends only on **whether it goes through the FFX API**, not on the FSR major version.
+
+### Three new pieces
+
+| Piece | What it does | Evidence (log) |
+|---|---|---|
+| **A1 pinned at build time** | SDK pinned to `7539ae8b` (tag v2.4.0, `FFX_UPSCALER_VERSION=4.1.2`); 12 new `static_assert`s cover the dispatch's exposure/sharpness/camera/flags and both create-time max sizes — **a layout change fails the build** | startup line `FFX_UPSCALER_VERSION=0x01001002 (4.1.2 …)`, `sizeof(dispatch)=432`, `sizeof(resource)=48` |
+| **A2 reads the version at run time** | walks the create descriptor's pNext chain (≤8 links, bounded + SEH) for `0x0001000B` and decodes `major.minor.patch`; **3.1.x-era titles never send it**, so "not seen" is reported as "the title does not negotiate" | `UPSCALER VERSION: the title requested …` or `… sends no version descriptor … (1 pNext link walked)`; `version table: 3.x/4.0.x/4.1.x -> layout_432` |
+| **A3 descriptor guard** | nine named checks before `publish_external` (four resources non-null / render>0 / upscale≥render / output extent / \|jitter\|≤1 / vector-format whitelist). Any failure ⇒ **nothing leaves this route for that frame**; the title's own FSR still draws | `UNKNOWN FSR DESCRIPTOR VERSION (type=0x00010001, hex=…, check=<name>)`; `desc-bad=` counter |
+
+**Fault injection:** `FfxDescTest=1` makes the guard refuse every frame, printing **exactly one** `check=injected` alarm and freezing `published` — the switch that proves the alarm can fire (off by default).
+
+**Offline self-check:** `tests/ffx_desc_guard_test.cpp` drives each of the nine checks into its own failure and proves a sane descriptor passes.
+
+### A silent misread caught on the spot (the most valuable find this round)
+
+`FfxApiResourceDescription::format` is **not** a `DXGI_FORMAT`: AMD maps the resource's DXGI format through `ffxApiGetSurfaceFormatDX12()` into its own `FfxApiSurfaceFormat` enum (which has no depth formats at all). Two independent sides of the same frame pin it down: the descriptor says `mvec=18` (AMD `R16G16_FLOAT`) while the resource itself reads `DXGI 34` (`R16G16_FLOAT`); the descriptor says `depth=8` (`R32_UINT`) while the resource reads `DXGI 44` (`D24_UNORM_S8_UINT`). A new `RESOURCE FORMATS` line prints both numberings side by side for the same four handles.
+
+### Measured (same build `CB1E1ACC` / 2,148,352 B)
+
+| Title | Reading | Verdict |
+|---|---|---|
+| KCD2 (FFX API) | `dispatch=710 upscale=710 published=710 desc-bad=0`, `[R63] 902/901`, `[R78] copies=902`, `[XFG] framesPresented=2 genResult=0`, `DEVICE_HUNG 0` | ✅ zero UNKNOWN lines |
+| KCD2 (`FfxDescTest=1`) | one `check=injected` line, `published=0`, `desc-bad=2276`, consumers still 100%, `DEVICE_HUNG 0` | ✅ injection proven |
+| RE4 (pass chain) | `[R381o] REPLACE accumulate #600`, `[R63] f=601 valid=601`, `[R78] copies=601`, `[XFG] framesPresented=5 genResult=0` | ✅ unaffected |
+
+> Full detail: `40_reports/RUN_20261208_FSR_universality_ZH.md` (version table, coverage matrix, corrections log).
 
 ## 2026-12-07 — REFramework integrated (works for the RE Engine family)
 

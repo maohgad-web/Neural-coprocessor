@@ -14,11 +14,41 @@
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：`2,141,184 B / 520A1D3E… / 2026-12-07 01:01:39`（整合 REFramework：RE Engine 提供 `src=5` 识别；确定性 arm；框架面板退休）
+> 最新构建：`2,148,352 B / CB1E1ACC… / 2026-12-08`（FSR 全系适用性：版本协商 + 描述符守卫）
 
 ---
 
 > 本节起**按时间倒序**：最新的更新在最上面，往下是更早的版本记录。
+
+## 2026-12-08 新增：FSR 全系（3.1 / 4.x）的适用性从"猜"变成"自证"
+
+**一句话**：FSR 4 与 FSR 3.1 **共用 FFX API、共用同一个 432 字节的 upscale dispatch 布局**（编译 AMD 的 v1.1.3 / v2.1.0 / v2.4.0 三个头文件逐字段核对）；真正变的是**创建期的版本协商**。所以"这个 FSR 游戏能不能接"只取决于**它走不走 FFX API**，与 FSR 大版本号无关。
+
+### 三件新东西
+
+| 件 | 做什么 | 判据（日志） |
+|---|---|---|
+| **A1 编译期钉版** | SDK 钉 `7539ae8b`（tag v2.4.0，`FFX_UPSCALER_VERSION=4.1.2`）；12 条新 `static_assert` 覆盖 dispatch 的 exposure/sharpness/camera/flags 与 create 的两个 max 尺寸——**布局一变就编译失败** | 启动行 `FFX_UPSCALER_VERSION=0x01001002 (4.1.2 …)`、`sizeof(dispatch)=432`、`sizeof(resource)=48` |
+| **A2 运行期读版本** | 沿 create 的 pNext 链（≤8 跳，有界 + SEH）找 `0x0001000B`，解成 `major.minor.patch`；**3.1.x 时代的标题不会发它**，所以"没看到"必须被说成"标题没发" | `UPSCALER VERSION: the title requested 4.1.2 (0x…)` 或 `… sends no version descriptor … (1 pNext link walked)`；`version table: 3.x/4.0.x/4.1.x -> layout_432` |
+| **A3 描述符守卫** | `publish_external` 前跑九条具名检查（四件非空 / render>0 / upscale≥render / output 尺寸对账 / \|jitter\|≤1 / 向量格式白名单）。任一不过 ⇒ **该帧什么都不上交**，游戏自己的 FSR 照画 | `UNKNOWN FSR DESCRIPTOR VERSION (type=0x00010001, hex=…, check=<名>)`；`desc-bad=` 计数 |
+
+**故障注入**：`FfxDescTest=1` ⇒ 每帧被守卫拒绝，**恰好一条** `check=injected` 报警，`published` 不再增长（这是"量具必须被看到报警"的自证开关；默认关）。
+
+**离线自证**：`tests/ffx_desc_guard_test.cpp` 把九条检查各构造一次失败逐条跑通（不依赖游戏/D3D12）。
+
+### 现场抓到的一处**静默错读**（本轮最值钱的一条）
+
+`FfxApiResourceDescription::format` **不是 DXGI_FORMAT**，而是 AMD 自己的 `FfxApiSurfaceFormat`（两套编号毫无关系，且 AMD 的枚举里连深度格式都没有）。同一帧的双源证据钉死了它：描述符 `mvec=18`（=AMD `R16G16_FLOAT`）而资源本身是 `DXGI 34`（=`R16G16_FLOAT`）；描述符 `depth=8`（`R32_UINT`）而资源是 `DXGI 44`（`D24_UNORM_S8_UINT`）。新增的 `RESOURCE FORMATS` 一行把两套编号同帧并列，供以后核对。
+
+### 实测（同一构建 `CB1E1ACC` / 2,148,352 B）
+
+| 标题 | 读数 | 判定 |
+|---|---|---|
+| KCD2（FFX API） | `dispatch=710 upscale=710 published=710 desc-bad=0`、`[R63] 902/901`、`[R78] copies=902`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` | ✅ 0 条 UNKNOWN |
+| KCD2（`FfxDescTest=1`） | 1 条 `check=injected`、`published=0`、`desc-bad=2276`、其余消费端 100%、`DEVICE_HUNG 0` | ✅ 注入自证 |
+| RE4（pass 链） | `[R381o] REPLACE accumulate #600`、`[R63] f=601 valid=601`、`[R78] copies=601`、`[XFG] framesPresented=5 genResult=0` | ✅ 未受影响 |
+
+> 详版：`40_reports/RUN_20261208_FSR_universality_ZH.md`（含版本表、覆盖矩阵、更正记录）。
 
 ## 2026-12-07 新增：整合 REFramework（RE Engine 全系可用）
 
