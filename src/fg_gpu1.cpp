@@ -2,6 +2,7 @@
 // fg_gpu1.hpp. Design: Dave (davidm71), DGP1/DLSSG1.
 
 #include "fg_gpu1.hpp"
+#include "fg_hud.hpp"   // [HUD 2026-11-28] the same layered GDI readout fg_ours has
 
 #include <atomic>
 #include <cmath>
@@ -71,6 +72,10 @@ struct set_t
 };
 
 std::atomic<bool> g_on{false};
+// [HUD 2026-11-28] during-play readout (fg_hud.hpp), same switch as fg_ours: FgHud=0 turns it off.
+std::atomic<bool> g_hud{true};
+// [HOT 2026-11-28] live generation switch, the author's module's counterpart of fg_ours::ui_set_enabled.
+std::atomic<bool> g_hot{true};
 bool g_armed = false;
 arm_info g_i{};
 float g_fov = 90.0f, g_near = 0.1f, g_far = 10000.0f;
@@ -108,6 +113,12 @@ unsigned long long g_fill_pairs = 0ull, g_fill_shown = 0ull, g_fill_alone = 0ull
 unsigned long long g_fill_cut = 0ull;      // R391b, bridge thread: in-between frames not shown so the real frame is not held longer than the landed rule holds it
 // R395 (FGDisplayCheck=1): frame generation only while the display can show its frames. Key absent: one relaxed load.
 std::atomic<int> g_dcheck{0};
+// [GUIDE A1 2026-12-03] FgCutReset=1: the title's own history reset (calibrator table::reset) is merged into
+// DLSSG.Reset. All three are bridge-thread state; the atomic is the key, read once per evaluated frame.
+std::atomic<int> g_cut_reset{0};
+bool g_cut_prev = false;       // the title's Reset on the previous call (rising-edge detector)
+bool g_cut_pending = false;    // a rising edge was seen and has not been spent on a DLSS-G evaluate yet
+unsigned long long g_cut_taken = 0ull;   // resets actually sent because of it
 mgpu::fgpace::display_gate g_dgate;        // bridge thread (record)
 LARGE_INTEGER g_dgate_t{};                 // bridge thread: the previous evaluated frame's time
 unsigned long long g_dgate_real_only = 0ull;   // bridge thread: evaluated frames shown as the real frame alone because of it
@@ -248,6 +259,7 @@ bool read_keys(int &framegen, unsigned long long &app_id)
     g_far  = fkey("FGFar", 10000.0f, 1.0f, 1.0e7f);
     const char *inv = mgpu::config::find(buf.data(), got, "FGInvertMV"); g_invert = inv != nullptr && atoi(inv) == 1;
     const char *pc = mgpu::config::find(buf.data(), got, "FGPace");      g_pace = !(pc != nullptr && atoi(pc) == 0);
+    const char *hd = mgpu::config::find(buf.data(), got, "FgHud");       g_hud.store(!(hd != nullptr && atoi(hd) == 0), std::memory_order_relaxed);
     {   // R371 / R372 / R373: absent = the 0.5.1 values (FGPace 1, FGMulti 2, no live re-read, no instruments)
         int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
         g_pace_mode.store(pm, std::memory_order_relaxed);
@@ -269,6 +281,8 @@ bool read_keys(int &framegen, unsigned long long &app_id)
         g_panel_own.store(0, std::memory_order_relaxed);   // R392: a new arm reads the file again
         const char *dc = mgpu::config::find(buf.data(), got, "FGDisplayCheck");   // R395
         g_dcheck.store((dc != nullptr && atoi(dc) == 1) ? 1 : 0, std::memory_order_relaxed);
+        const char *cr = mgpu::config::find(buf.data(), got, "FgCutReset");      // [GUIDE A1 2026-12-03]
+        g_cut_reset.store((cr != nullptr && atoi(cr) == 1) ? 1 : 0, std::memory_order_relaxed);
         const char *wf = mgpu::config::find(buf.data(), got, "FGWarpFill");   // R396: absent = 1
         { const int wv = (wf != nullptr) ? atoi(wf) : 2; g_warp_fill.store((wv == 0 || wv == 1) ? wv : 2, std::memory_order_relaxed); }
         const char *sn = mgpu::config::find(buf.data(), got, "FGMvScaleNow");   // R397
@@ -481,6 +495,24 @@ bool ensure_feature(ID3D12GraphicsCommandList *cl)
             mgpu::diag::info(line);
         }
     }
+    // [GUIDE 1.0 L46/L972 2026-12-03] DLSS-G *requires* Hardware-accelerated GPU Scheduling, and nothing in this tree
+    // ever said whether it is on: a machine with it off would run (the snippet does not refuse) and behave oddly, with
+    // no line anywhere to point at. Read once per arm, log-only, no state. HwSchMode is the same key the Settings page
+    // writes: 2 = on, anything else = off (0/1 are the "off" values, absence = never set).
+    {
+        DWORD hws = 0u, hws_bytes = sizeof hws;
+        const LSTATUS ls = RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\GraphicsDrivers",
+                                        L"HwSchMode", RRF_RT_REG_DWORD, nullptr, &hws, &hws_bytes);
+        char hw[400];
+        if (ls == ERROR_SUCCESS && hws_bytes == sizeof hws)
+            snprintf(hw, sizeof hw, "[MGPU][R341] HWS (hardware-accelerated GPU scheduling) = %s (HwSchMode=%lu). "
+                     "DLSS-G requires it on (guide 1.0); with it off the feature still runs but its pacing has no "
+                     "hardware queue to lean on.", (hws == 2ul) ? "ON" : "OFF", (unsigned long)hws);
+        else
+            snprintf(hw, sizeof hw, "[MGPU][R341] HWS (hardware-accelerated GPU scheduling): HwSchMode could not be "
+                     "read (status %ld). DLSS-G requires it on (guide 1.0).", (long)ls);
+        mgpu::diag::info(hw);
+    }
     NVSDK_NGX_Parameter *p = g_params;
     p->Set("CreationNodeMask", 1u);
     p->Set("VisibilityNodeMask", 1u);
@@ -653,25 +685,85 @@ void transition(ID3D12GraphicsCommandList *cl, ID3D12Resource *r, D3D12_RESOURCE
 }
 
 // ---- the pacing thread ----
+// [R414 2026-11-30] THE WAIT'S OWN GAUGE.
+//
+// WHY. The visible stream (the bridge chain) shows about one hole per second, each hole about
+// one tick (6.37 ms) wide, and they arrive in clusters 26-27 ms apart - and NOT periodically
+// (inter-hole sd/mean = 2.26; hole times uniform modulo 1 s; no log tag runs at ~1 Hz, the
+// closest being [SEAL] at 1.53 s, which is only its 61-frame sampling stride). So the shape to
+// explain is "a tick is missed at random", and THIS function is where a tick can be missed:
+//   * SetWaitableTimer fails  -> Sleep(wait_ms), and nothing in this project calls
+//     timeBeginPeriod, so Sleep's granularity is the system default (~15.6 ms = 2-3 ticks);
+//   * the high-resolution timer is unavailable -> CreateWaitableTimerW, same granularity;
+//   * the wake-up itself is late.
+// This measures the actual wake against the requested target instead of arguing either way.
+// Log-only, one line per 1200 waits; the pacing thread is the only caller.
+static unsigned long long g_w_n = 0ull, g_w_setfail = 0ull, g_w_sleepfb = 0ull,
+                          g_w_late2 = 0ull, g_w_late5 = 0ull;
+static double g_w_late_sum = 0.0, g_w_late_max = 0.0;
+static int g_w_kind = -1;   // 1 high-resolution, 2 plain, 0 none
+
 void wait_until(const LARGE_INTEGER &t0, double ms)
 {
     LARGE_INTEGER now{}, fq{};
     QueryPerformanceCounter(&now); QueryPerformanceFrequency(&fq);
     if (fq.QuadPart == 0) return;
-    double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart;
+    const double k = 1000.0 / (double)fq.QuadPart;
+    double wait_ms = ms - (double)(now.QuadPart - t0.QuadPart) * k;
     if (wait_ms <= 0.2) return;
     if (wait_ms > 30.0) wait_ms = 30.0;
     if (g_timer == nullptr)
     {
         g_timer = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
-        if (g_timer == nullptr) g_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+        g_w_kind = (g_timer != nullptr) ? 1 : 0;
+        if (g_timer == nullptr)
+        {
+            g_timer = CreateWaitableTimerW(nullptr, TRUE, nullptr);
+            g_w_kind = (g_timer != nullptr) ? 2 : 0;
+        }
+        char tl[260];
+        snprintf(tl, sizeof tl,
+                 "[MGPU][R414] WAIT timer: %s (high-resolution %s). A plain waitable timer and the Sleep() "
+                 "fallback both run at the system's default granularity, and this project never calls "
+                 "timeBeginPeriod(1) - so that granularity is whatever the rest of the machine set. If this "
+                 "line says PLAIN or NONE, every wait can overshoot by a whole timer tick.",
+                 (g_w_kind == 1) ? "HIGH-RESOLUTION" : ((g_w_kind == 2) ? "PLAIN" : "NONE"),
+                 (g_w_kind == 1) ? "obtained" : "NOT obtained");
+        mgpu::diag::info(tl);
     }
+    bool used_sleep = false;
     if (g_timer != nullptr)
     {
         LARGE_INTEGER due{}; due.QuadPart = -(LONGLONG)(wait_ms * 10000.0);
-        if (SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE)) { (void)WaitForSingleObject(g_timer, 40); return; }
+        if (SetWaitableTimer(g_timer, &due, 0, nullptr, nullptr, FALSE))
+            (void)WaitForSingleObject(g_timer, 40);
+        else { ++g_w_setfail; used_sleep = true; }
     }
-    Sleep((DWORD)wait_ms);
+    else used_sleep = true;
+    if (used_sleep) { ++g_w_sleepfb; Sleep((DWORD)wait_ms); }
+
+    // How late did this wait actually wake, against the instant it was asked for? The target is
+    // t0 + ms in QPC ticks, which is the same expression for the absolute and the relative caller.
+    LARGE_INTEGER after{}; QueryPerformanceCounter(&after);
+    const double late = (double)after.QuadPart * k - ((double)t0.QuadPart * k + ms);
+    ++g_w_n;
+    if (late > 0.0) g_w_late_sum += late;
+    if (late > g_w_late_max) g_w_late_max = late;
+    if (late >= 2.0) ++g_w_late2;
+    if (late >= 5.0) ++g_w_late5;
+    if ((g_w_n % 1200ull) == 0ull)
+    {
+        char l[520];
+        snprintf(l, sizeof l,
+                 "[MGPU][R414] WAIT gauge: %llu waits | timer=%s setfail=%llu sleep_fallback=%llu | wake LATE "
+                 "against target: mean %.3f max %.3f ms | >=2 ms late %llu (%.1f%%), >=5 ms late %llu (%.1f%%). "
+                 "A tick here is ~6.4 ms, so the >=5 ms column is the one that can lose a whole tick.",
+                 g_w_n, (g_w_kind == 1) ? "high-res" : ((g_w_kind == 2) ? "plain" : "none"),
+                 g_w_setfail, g_w_sleepfb, g_w_late_sum / (double)g_w_n, g_w_late_max,
+                 g_w_late2, 100.0 * (double)g_w_late2 / (double)g_w_n,
+                 g_w_late5, 100.0 * (double)g_w_late5 / (double)g_w_n);
+        mgpu::diag::info(l);
+    }
 }
 
 // R372 / R373 (0.5.1 discovery): present one pair by a rule other than the 0.5.1 one. Called by the pacing
@@ -743,7 +835,8 @@ void r372_read_live()
     int pm = (pc != nullptr) ? atoi(pc) : 1; if (pm < 0 || pm > 3) pm = 1;
     const char *fm = mgpu::config::find(buf.data(), got, "FGMulti");
     int mu = (fm != nullptr) ? atoi(fm) : 2; if (mu < 2 || mu > 4) mu = 2;
-    if ((unsigned)mu > g_mult_armed) mu = (int)g_mult_armed;
+    // [GROW 2026-11-28] no clamp to g_mult_armed here: a live increase is allowed; record()
+    // allocates the missing in-between textures on demand before the next pair.
     {   // R378: FGMvUnit live, so one session compares the two units
         const char *mu1 = mgpu::config::find(buf.data(), got, "FGMvUnit");
         const int nu = (mu1 != nullptr && atoi(mu1) == 1) ? 1 : 0;
@@ -936,6 +1029,17 @@ void thread_main()
         if (ok && job.ahead != 0u) ok = r399_ahead_job(job, fv);   // R399 (FGAhead): never with the key absent
         job.set->fence = fv;   // the set is reusable once the present fence passes this (record() checks)
         job.set->busy.store(false, std::memory_order_release);
+        // [HUD 2026-11-28] the during-play readout fg_ours already had: source hand-overs vs frames
+        // presented, plus the current hand-over interval. Drawn by the layered GDI window in
+        // fg_hud.hpp, which lives outside the render path; it cannot touch the chain or the sets.
+        {
+            wchar_t hx[96];
+            _snwprintf_s(hx, 96, _TRUNCATE, L"| %.2f ms", g_ema_ms);
+            mgpu::fghud::tick(g_hud.load(std::memory_order_relaxed),
+                              g_handoffs.load(std::memory_order_relaxed),
+                              g_pres_gen.load(std::memory_order_relaxed) + g_pres_real.load(std::memory_order_relaxed),
+                              hx);
+        }
         if (!ok)
         {
             mgpu::diag::error("[MGPU][R341] the pacing thread could not present a frame - FrameGen=4 stops for this arm; "
@@ -993,6 +1097,7 @@ bool arm(const arm_info &i)
     g_r378_said.store(false, std::memory_order_relaxed);   // R378
     g_r379_prev_f = 0ull;   // R379
     g_carry_el = 0.0f; g_carried = 0ull;   // R384
+    g_cut_prev = false; g_cut_pending = false; g_cut_taken = 0ull;   // [GUIDE A1] FgCutReset
     g_ah_mode_was = 0; g_ah_hist_game = 0ull; g_ah_said_cq = g_ah_said_ext = g_ah_said_up = false;   // R399
     g_jump_pairs = 0ull; g_gc_marks.store(0ull); g_gc_free.store(0ull);   // R400
     g_ph_pairs = g_ph_nofit = 0ull; g_ph_said = false; g_ph_refused = false;   // R401
@@ -1060,12 +1165,33 @@ bool arm(const arm_info &i)
              (double)g_fov, (double)g_near, (double)g_far, g_invert ? 1 : 0, g_pace ? 1 : 0,
              g_gen == 3 ? "FSR frame-generation context" : (g_gen == 5 ? "forward warp pass" : "DLSS-G feature"));   // R380 / R396: the last argument; "DLSS-G feature" with FrameGen=4, as before
     mgpu::diag::info(l);
+    if (g_cut_reset.load(std::memory_order_relaxed) != 0)
+    {   // [GUIDE A1 2026-12-03] stated at arm, so a run says which rule decides DLSSG.Reset instead of leaving it in code
+        mgpu::diag::info("[MGPU][R341] FgCutReset=1: the title's own history reset (its scene feature's DLSS.Reset) is merged into "
+                         "DLSSG.Reset - one reset per rising edge. The frame-number gap rule stays as well. Absent: only the gap rule.");
+    }
     return true;
 }
 
 bool on()
 {
     return g_on.load(std::memory_order_relaxed);
+}
+
+// [GUIDE A1 2026-12-03] FgCutReset. See fg_gpu1.hpp. Both are bridge-thread calls.
+bool cut_reset_on()
+{
+    return g_cut_reset.load(std::memory_order_relaxed) != 0;
+}
+
+void cut_declared(bool reset_declared)
+{
+    if (reset_declared)
+    {
+        if (!g_cut_prev) g_cut_pending = true;   // a rising edge: ONE reset, however long the title holds it high
+        g_cut_prev = true;
+    }
+    else g_cut_prev = false;
 }
 
 // R395, bridge thread, once per evaluated neural frame. Returns 0 (no say yet / display period not known),
@@ -1150,11 +1276,160 @@ static void r399_seat(ID3D12GraphicsCommandList *cl, set_t &st, ID3D12Resource *
     st.seated = true; st.ah_plan = n; ++g_ah_seats;
 }
 
+// [GROW 2026-11-28] ON-DEMAND MULTIPLIER GROWTH.
+//
+// Arm stays at the requested FGMulti (2x costs ~190 MB). When the panel/live key asks for 3x/4x,
+// this allocates the missing in-between textures (one per extra generated frame, per set) at the
+// next pair boundary, then lets record() use them. It never re-creates the feature or the chain.
+//
+// The sets must be outside the pacing thread's hands: a set is safe to extend only when it is not
+// busy and its last present fence has passed. If any set is still in flight, growth returns false
+// and record() skips that frame; the next one retries. That is the visible pause the operator asked
+// for (a cue that the multiplier changed), bounded by one or two pair intervals.
+//
+// Allocation failure falls back to the current armed count and says so; it never leaves the module
+// asking for textures that do not exist.
+static bool grow_mult(unsigned want)
+{
+    if (g_gen != 4) return true;   // only DLSS-G holds per-set genx textures
+    if (want <= g_mult_armed) return true;
+    const unsigned requested = want;
+    if (want > 4u) want = 4u;
+    if (g_mfc_max != 0u && want > g_mfc_max + 1u) want = g_mfc_max + 1u;   // provider ceiling (max generated frames)
+    if (want > 4u) want = 4u;
+    if (want != requested) g_mult.store(want, std::memory_order_relaxed);   // the provider capped the request
+    if (want <= g_mult_armed) return true;
+    if (g_i.ndev == nullptr || g_i.w == 0u || g_i.h == 0u) return false;
+    if (g_pfence == nullptr) g_pfence = mgpu::gpu1::present_fence_addref();
+    for (unsigned k = 0; k < SETS; ++k)
+    {
+        if (g_set[k].busy.load(std::memory_order_acquire)) return false;
+        if (g_pfence != nullptr && g_set[k].fence != 0ull &&
+            g_pfence->GetCompletedValue() < g_set[k].fence) return false;
+    }
+
+    D3D12_HEAP_PROPERTIES hp{};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC d{};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    d.Width = g_i.w; d.Height = g_i.h; d.DepthOrArraySize = 1; d.MipLevels = 1;
+    d.Format = g_i.fmt; d.SampleDesc.Count = 1; d.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
+    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+
+    const unsigned first = g_mult_armed - 2u;   // first missing genx index (genx[0] is generated frame 2)
+    const unsigned last  = want - 2u;           // exclusive
+    // genx[] holds the in-between frames AFTER the first one (gen is frame 1), so a 4x arm needs at
+    // most the two slots genx[2]. `add` is sized from that bound and BOTH loops below use it: the
+    // 0.5.1 tree's failure path scanned x < 4u over an ID3D12Resource*[SETS][2] (an overrun that only
+    // ran when an allocation failed). The port keeps the bound at the array's own size.
+    const unsigned nadd = last - first;          // 1 or 2
+    ID3D12Resource *add[SETS][2] = {};
+    HRESULT h = S_OK;
+    for (unsigned k = 0; k < SETS && SUCCEEDED(h); ++k)
+        for (unsigned x = first; x < last && SUCCEEDED(h); ++x)
+            h = g_i.ndev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
+                                                  D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
+                                                  IID_PPV_ARGS(&add[k][x - first]));
+    if (FAILED(h))
+    {
+        for (unsigned k = 0; k < SETS; ++k)
+            for (unsigned x = 0; x < nadd; ++x)
+                if (add[k][x] != nullptr) { add[k][x]->Release(); add[k][x] = nullptr; }
+        char e[280];
+        snprintf(e, sizeof e,
+                 "[MGPU][R341] growth to %ux FAILED (0x%08X): staying at %ux. Nothing was re-armed; the "
+                 "panel's request is ignored this session until it is lowered.",
+                 want, (unsigned)h, g_mult_armed);
+        mgpu::diag::error(e);
+        g_mult.store(g_mult_armed, std::memory_order_relaxed);
+        return false;
+    }
+    for (unsigned k = 0; k < SETS; ++k)
+        for (unsigned x = first; x < last; ++x)
+        {
+            // x is the ABSOLUTE genx index (genx[0] is generated frame 2, genx[1] frame 3).
+            // The old code wrote genx[x - first], so a 3x -> 4x growth overwrote genx[0] and
+            // left genx[1] null: FGMulti=4 evaluated only two in-between frames and presented a
+            // stale texture, which is exactly the X4 "background overlap, X4 not effective" bug.
+            g_set[k].genx[x] = add[k][x - first];
+            add[k][x - first] = nullptr;
+        }
+    const unsigned was = g_mult_armed;
+    g_mult_armed = want;
+    const double mb = (double)((unsigned long long)(want - was) * SETS * (unsigned long long)g_i.w * g_i.h *
+                               (g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0);
+    char l[320];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] growth: %ux -> %ux, allocated %u in-between texture(s) per set (+%.0f MB). "
+             "The feature and the chain were NOT re-created; the next pair uses them. A short pause here is "
+             "the cue that the multiplier changed.",
+             was, want, want - was, mb);
+    mgpu::diag::info(l);
+    return true;
+}
+
+// [SHRINK 2026-11-28] DOWNGRADE RELEASE. Raising the multiplier allocates on demand; lowering it
+// used to keep the peak forever. This frees the now-unused genx textures once every set is outside
+// the pacing thread's hands (not busy, present fence passed). If a set is still in flight this
+// frame does nothing and tries again on the next record(); generation itself already uses the
+// lower count, so the wait costs no frames.
+static void shrink_mult(unsigned want)
+{
+    if (g_gen != 4) return;
+    if (want < 2u) want = 2u;
+    if (want >= g_mult_armed) return;
+    if (g_i.ndev == nullptr) return;
+    if (g_pfence == nullptr) g_pfence = mgpu::gpu1::present_fence_addref();
+    if (g_pfence == nullptr) return;
+    for (unsigned k = 0; k < SETS; ++k)
+    {
+        if (g_set[k].busy.load(std::memory_order_acquire)) return;
+        if (g_set[k].fence != 0ull && g_pfence->GetCompletedValue() < g_set[k].fence) return;
+    }
+    // genx[] holds generated frames 2..armed-1. Keeping `want` frames keeps genx[0..want-3];
+    // release the tail from want-2 to armed-3.
+    unsigned released = 0u;
+    for (unsigned k = 0; k < SETS; ++k)
+        for (unsigned x = want - 2u; x + 1u < g_mult_armed - 1u; ++x)
+            if (g_set[k].genx[x] != nullptr)
+            {
+                g_set[k].genx[x]->Release();
+                g_set[k].genx[x] = nullptr;
+                ++released;
+            }
+    const unsigned was = g_mult_armed;
+    g_mult_armed = want;
+    const double mb = (double)((unsigned long long)released * (unsigned long long)g_i.w * g_i.h *
+                               (g_i.fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8ull : 4ull)) / (1024.0 * 1024.0);
+    char l[280];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] shrink: %ux -> %ux, released %u in-between texture(s) (-%.0f MB). No feature or "
+             "chain re-creation; raising again grows them on demand.",
+             was, want, released, mb);
+    mgpu::diag::info(l);
+}
+
 void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resource *mvec, ID3D12Resource *depth,
             float mv_el, unsigned long long f)
 {
     if (!on() || cl == nullptr || nr_final == nullptr) return;
     if (g_thread_failed.load(std::memory_order_acquire)) { g_on.store(false); return; }
+    // [GROW 2026-11-28] a live FGMulti increase first allocates the missing textures. If a set is
+    // still in flight this frame is skipped; the next one retries. Same counter as a busy set, so
+    // the existing "dropped" reading stays comparable.
+    {
+        const unsigned want_mult = g_mult.load(std::memory_order_relaxed);
+        if (want_mult < g_mult_armed) shrink_mult(want_mult);
+        else if (want_mult > g_mult_armed && !grow_mult(want_mult))
+        {
+            ++g_busy_skips;
+            return;
+        }
+        // grow_mult() may have capped the request to the provider ceiling; never let the
+        // evaluation below ask for a genx[] entry that was not allocated.
+        if (g_mult.load(std::memory_order_relaxed) > g_mult_armed)
+            g_mult.store(g_mult_armed, std::memory_order_relaxed);
+    }
     // R395 (FGDisplayCheck=1): counted here, before the busy-set skip, so every evaluated neural frame is seen.
     unsigned r395_m = 0u;   // 0 = no say, 1 = this frame is shown alone (no generator call), 2.. = in-between count ceiling + 1
     if (g_dcheck.load(std::memory_order_relaxed) != 0) r395_m = r395_step();
@@ -1261,6 +1536,13 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         ++g_nomv;   // no vectors (or depth) this frame: the real frame alone; the next pair resets
         g_last_fid = 0ull;
     }
+    else if (!g_hot.load(std::memory_order_relaxed))
+    {
+        // [HOT 2026-11-28] live OFF: the real frame is already copied above, so the pacing thread
+        // presents it normally; no Evaluate, no generated frame. The pair history is dropped, so
+        // switching back on starts a fresh pair. Same contract as fg_ours' ui_set_enabled.
+        g_last_fid = 0ull;
+    }
     else
     {
         const unsigned long long fid = ++g_fid;
@@ -1271,6 +1553,17 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         if (r400_jump) ++g_jump_pairs;
         const bool reset = (g_last_fid == 0ull) || (fid != g_last_fid + 1ull) || r400_jump;
         g_last_fid = fid;
+        // [GUIDE A1 2026-12-03] FgCutReset=1: the title declared a history reset (a cut, a teleport, a resolution
+        // change) and we have not spent it yet. Merge it into this evaluate's DLSSG.Reset, so the generator drops the
+        // motion history across the cut instead of interpolating through it. Absent key: one relaxed load, and
+        // g_cut_pending is never set (cut_declared() is not called), i.e. the line above is the whole rule, as before.
+        bool reset_now = reset;
+        if (g_cut_reset.load(std::memory_order_relaxed) != 0 && g_cut_pending)
+        {
+            g_cut_pending = false;
+            reset_now = true;
+            ++g_cut_taken;
+        }
         // R373: in-between frames wanted for this pair. 1 (FGMulti absent) = the 0.5.1 call, 1 of 1.
         unsigned r373_n = g_mult.load(std::memory_order_relaxed) - 1u;
         if (g_mfc_max != 0u && r373_n > g_mfc_max) r373_n = g_mfc_max;   // the driver's ceiling when it reports one (0 = not reported: try)
@@ -1298,9 +1591,10 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             r373_n = (st.fill_n < 1u) ? 1u : st.fill_n;
         }
         // R379: the game's camera across this pair (previous evaluated frame -> this one). FGCamera absent: one
-        // relaxed load and the null pointer, i.e. the 0.5.1 call.
+        // relaxed load and the null pointer, i.e. the 0.5.1 call. [GUIDE A1] A cut frame is a reset in every sense
+        // above (the pair's camera means nothing across it), so reset_now is the test here, not reset.
         mgpu::slcam::camera r379_cam;
-        const bool r379_have = mgpu::slcam::on() && !reset && mgpu::slcam::pair(g_r379_prev_f, f, r379_cam);
+        const bool r379_have = mgpu::slcam::on() && !reset_now && mgpu::slcam::pair(g_r379_prev_f, f, r379_cam);
         const mgpu::slcam::camera *const r379_p = r379_have ? &r379_cam : nullptr;
         g_r379_prev_f = f;
         if (g_gen == 3)
@@ -1309,7 +1603,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             unsigned fn = r373_n > 3u ? 3u : r373_n;
             while (fn > 1u && st.genx[fn - 2u] == nullptr) --fn;   // only as many as the arm made textures for
             ID3D12Resource *const outs[3] = { st.gen, st.genx[0], st.genx[1] };
-            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset, r379_p);
+            const unsigned rc = mgpu::fgfsr::evaluate(cl, st.real, mvec, depth, outs, fn, mv_el, reset_now, r379_p);
             ++g_evals;
             if (rc != 0u)
             {
@@ -1320,7 +1614,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
                 mgpu::diag::error(l);
                 if (g_errors >= 3ull) { g_on.store(false, std::memory_order_release); g_failed = true; }
             }
-            else if (!reset) { st.has_gen = true; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
+            else if (!reset_now) { st.has_gen = true; st.gen_n = fn; g_made += fn; }   // a reset frame has no history: real only
         }
         else
         {   // ---- FrameGen=4: the DLSS-G evaluates, unchanged ----
@@ -1328,10 +1622,10 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
         // N of N. Only for the plain 2x pair (FGMulti 2, no FGFill, not a reset). Key absent: one relaxed load and the
         // 0.5.1 call, 1 of r373_n.
         unsigned r401_c = r373_n, r401_i = 1u;
-        bool r401_reset = reset;
+        bool r401_reset = reset_now;
         {
             const int r401_ph = g_phase.load(std::memory_order_relaxed);
-            if (r401_ph != 0 && r373_n == 1u && r391_mode == 0 && !reset && !g_ph_refused)
+            if (r401_ph != 0 && r373_n == 1u && r391_mode == 0 && !reset_now && !g_ph_refused)
             {
                 const unsigned want = (r401_ph == 67) ? 2u : 3u;
                 if (g_mfc_max != 0u && want > g_mfc_max)
@@ -1378,7 +1672,7 @@ void record(ID3D12GraphicsCommandList *cl, ID3D12Resource *nr_final, ID3D12Resou
             mgpu::diag::error(l);
             if (g_errors >= 3ull) { g_on.store(false, std::memory_order_release); g_failed = true; }
         }
-        else if (!reset)   // a reset frame has no history: real only
+        else if (!reset_now)   // a reset frame has no history: real only
         {
             st.has_gen = true; ++g_made; st.gen_n = 1u;
             if (r401_i != 1u) { st.phase = (float)r401_i / (float)(r401_c + 1u); ++g_ph_pairs; }   // R401
@@ -1527,6 +1821,14 @@ bool handoff(float r, float g, float b)
                  g_gen, n, g_made, g_pres_gen.load(), g_pres_real.load(), g_dropped.load(), g_busy_skips, g_nomv, g_errors,
                  g_half_n ? g_half_sum / g_half_n : 0.0, g_ema_ms);
         mgpu::diag::info(l);
+        if (g_cut_reset.load(std::memory_order_relaxed) != 0)
+        {   // [GUIDE A1 2026-12-03] its own line (schema is added to, never renamed): how many of the resets the
+            // generator saw came from the title's own declaration rather than from a gap in our frame numbering.
+            char lc[300];
+            snprintf(lc, sizeof lc, "[MGPU][R341] FgCutReset=1 after %llu handoffs: the title declared a history reset and it was "
+                     "sent as DLSSG.Reset %llu time(s).", n, g_cut_taken);
+            mgpu::diag::info(lc);
+        }
         if (g_ah_seats != 0ull) r399_line("after", n);   // R399
         if (g_phase.load(std::memory_order_relaxed) != 0 || g_ph_pairs != 0ull)
         {   // R401
@@ -1887,6 +2189,64 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
 
 // R392: the panel's live switches (any thread; atomics only). what: 0 FGMvUnit, 1 FGSkipCarry, 2 FGLimit, 3 FGFill,
 // 4 FGDisplayCheck.
+// [HUD 2026-11-28] the frame-rate overlay's live switch, the same pair fg_ours exposes. The panel
+// writes FgHud as well, so the choice survives a restart; this is only the live path.
+void ui_set_hud(bool on)
+{
+    g_hud.store(on, std::memory_order_relaxed);
+    mgpu::fghud::force_refresh();
+}
+bool ui_hud()
+{
+    return g_hud.load(std::memory_order_relaxed);
+}
+
+// [HOT 2026-11-28] live generation switch. Turning it off does not release the feature or re-arm:
+// record() keeps copying the real frame and the pacing thread keeps presenting, so the picture
+// continues at 1 frame per source with no stall. Turning it on again resets the pair history.
+void ui_set_enabled(bool on)
+{
+    const bool was = g_hot.exchange(on, std::memory_order_acq_rel);
+    if (was == on) return;
+    char l[260];
+    if (on && !g_on.load(std::memory_order_relaxed))
+        snprintf(l, sizeof l,
+                 "[MGPU][R341] hot switch: frame generation ON requested, but the feature is not armed in this "
+                 "session (FrameGen was not 4 at arm). It takes effect on the NEXT launch; nothing was re-armed.");
+    else
+        snprintf(l, sizeof l, "[MGPU][R341] hot switch: frame generation %s (live; no re-arm, no chain change).",
+                 on ? "ON" : "OFF");
+    mgpu::diag::info(l);
+}
+bool ui_enabled()
+{
+    return g_hot.load(std::memory_order_relaxed) && g_on.load(std::memory_order_relaxed);
+}
+
+// [GROW 2026-11-28] live multiplier request, the panel's 2x/3x/4x rows. It only sets the request;
+// record() grows the missing textures on demand before the next pair. Values are clamped to the
+// provider ceiling and to this module's four-frame bound; if growth fails, record() falls back.
+void ui_set_mult(unsigned n)
+{
+    if (n < 2u) n = 2u;
+    if (n > 4u) n = 4u;
+    if (g_mfc_max != 0u && n > g_mfc_max + 1u) n = g_mfc_max + 1u;
+    const unsigned was = g_mult.exchange(n, std::memory_order_relaxed);
+    if (was == n) return;
+    char l[240];
+    snprintf(l, sizeof l,
+             "[MGPU][R341] live multiplier: FGMulti %ux -> %ux. The next pair asks record() to grow "
+             "the missing textures if needed; no feature or chain re-creation.",
+             was, n);
+    mgpu::diag::info(l);
+}
+
+// [LIVEMULT 2026-11-28] the multiplier in use, for the panel's selected row.
+int ui_mult()
+{
+    return (int)g_mult.load(std::memory_order_relaxed);
+}
+
 int ui_get(int what)
 {
     switch (what)

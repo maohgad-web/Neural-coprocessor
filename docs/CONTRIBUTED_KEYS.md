@@ -56,6 +56,72 @@ the bridge thread spun on a frame that had already arrived. No new key: it is pa
 | `NRSetAtCreate` | `1` | Applies the `Set.*` lines of `mgpu.ini` to DLSS-NR before its CreateFeature as well as at each evaluate (P6.2c), for keys that size the network. Does nothing without `Set.*` lines. Separate from `NRScale` | Only through the `Set.*` keys |
 | `PanelSimple` | `1` | Shows the simple panel (Chinese labels, layout in `panel_simple.txt` beside the add-on) instead of the full panel. CTRL+ALT+F4 flips this key in game. Without `panel_simple.txt` the simple panel shows nothing and the full panel stays (R330) | Panel only |
 
+### The 0.6.0 port (2026-11-29)
+
+The same work as [PR #84](https://github.com/maohgad-web/Neural-coprocessor/pull/84), re-derived on 0.6.0.
+The keys below are the ones the port adds; `FrameGen`, `FGMulti`, `FGLive`, `FgBackend`, `FgMvUnit`,
+`FGSkipCarry` and `NRScaleResolveDepth` already exist and are read as they were. Every new path is off (or
+at the value that changes nothing) with its key absent, except `DepthFunnel` / `DispHitThrough`, which are
+read-only gauges and the hit-test arm respectively - both say so below.
+
+**Depth lane.** The game declares its depth as an 8-byte depth+stencil family (`19`/`20`/`21`) while the
+lane is `41`: the plane that can be copied is the 4-byte depth plane, which `GetCopyableFootprints`
+reports as `39`. The lane now accepts that family, and the four-layer net decides *which declared handle*
+fills it.
+
+| Key | Values | What it does | Changes the picture |
+|---|---|---|---|
+| `DepthFunnel` | absent or `1`: on. `0`: off | The four-layer depth net runs at every declaring call and reports one line per change (`[R801]`). It decides which DECLARED handle is copied; it never copies, binds or rebinds anything | No (with `DepthFollowContract` at its default) |
+| `DepthFollowContract` | absent or `1`: follow. `0`: the net may hold a different handle | With `1` every branch returns this call's own declaration. With `0` a substitution is refused and counted, and the frame takes the tap | Yes |
+| `DepthCarry` | `1`: on. Absent or `0`: off | On a frame whose depth did not come from the declaration, substitutes the last DECLARED depth for the tap's, bounded by the frame-generation reuse window. `[R809c]` counts kept/used/stale | Yes: one depth convention per stream |
+| `DepthProbeEvery` | default `301`. `0`: off | Cadence of the `[R811b]` readback: 256x256 of the depth texture the consumer is about to get, bucketed by the convention that frame carried. Odd on purpose (an even period lands on the same half of a generated pair) | No |
+
+**Vector lane.** The vector table now records which provider filled it (`src=ngx` / `src=ffx`), merges
+instead of clobbering when two providers publish the same frame, and counts the two halves of the keep.
+
+| Key | Values | What it does | Changes the picture |
+|---|---|---|---|
+| `MVecFunnel` | absent or `1`: on. `0`: off | The sieve runs as a read-only classifier: every declared handle is measured and classified PIX / FRAC / DEAD / UNKNOWN, and one line per change is printed (`[R486d]`) | No |
+| `MVecFunnelPick` | `0` (default) | Would let the sieve substitute a different handle. Substitution is refused by transport-only, and the key warns when set | No: it is refused |
+| `MVecContract` | absent or `1`: on. `0`: off | Ablation. `0` disables the contract's evaluate copy, so the barrier/census route is the lane's last writer. `[R139b]` then reads `SAME=no` by design | Yes |
+| `MVecProbeEvery` | default `301`. `0`: off | Cadence of the `[R486]` 256x256 vector window | No |
+| `FreshFrac`, `KeepFrac` | `-2.0` to `2.0`, default `1.0` | Multiply the vector scale on a frame with a fresh field / on the kept field. `1.0` is byte-identical to the shipped path; a negative value tests the other side of the interval | Yes |
+| `KeepBind` | `1` (default). `0`: a carried frame gets no vectors | Whether the last good field is bound on a frame with no fresh one | Yes |
+| `KeepCarry` | `0` (default). `1`: on | Lets the keep fire even when our own frame generation is off, i.e. the carry is exactly "this frame has no fresh field, hand it the last good one". Diagnostic | Yes |
+| `VecLive` | `0` (default). `1`: on | Re-reads the keep keys while running | Yes |
+
+**The game's own frame generation.** `SignalAt=3` is new: the gate opens at effects time while the game's
+own DLSS-G feature is evaluating, and at `finish_present` while it is not. On a title with frame generation
+on, that is the difference between a gate that opens on the frame the data belongs to and one that opens a
+frame late.
+
+| Key | Values | What it does | Changes the picture |
+|---|---|---|---|
+| `SignalAt` | `0`: effects time. `1`: present. `2`: finish_present. `3`: conditional | `3` is new; `0`/`1`/`2` unchanged | Yes: which event carries the frame |
+| `StopReset` | `1`: on. Absent or `0`: off | Arms one `DLSSNR.Reset` on the first evaluate after the lane goes still, pass 0 only (`[R826]`). Diagnostic | Yes |
+| `NREvalAll` | `1`: on. Absent or `0`: off | Evaluates every seal, including one that is not the newest. Tests whether the newest-only gate is a path for a defect (`[R141i]`) | Yes |
+| `FgSkipTapDepth` | `1`: on. Absent or `0`: off | The frame-generation record gets depth only when it came from the game's declaration; a tap/carry frame passes nullptr and the module skips it (`[R141j]`). This is 0.5.1's rule | Yes |
+
+**Mode 0 (`DcompOverlay=0`): mouse, focus and visibility.** On our machine the composed chain
+(`DcompOverlay=1`) costs the display's own variable refresh and reads visibly less smooth, so mode 0 is the
+mode we play in - and in mode 0 the bridge's window is what covers the game, which is why all of the
+following is mode 0 only.
+
+| Key | Values | What it does | Changes the picture |
+|---|---|---|---|
+| `DispHitThrough` | absent or `1`: hit-through. `0`: the PostMessage pump | The window is created `WS_EX_LAYERED` + `WS_EX_NOREDIRECTIONBITMAP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` + `WS_EX_TRANSPARENT` and made opaque with `LWA_ALPHA=255`, so hit testing skips it and the GAME window under the pointer receives the real mouse - no synthesised messages, its own cursor, raw input intact. `WS_EX_TRANSPARENT` on a non-layered top-level window does nothing; the layered style is the half that was missing | No |
+| `DispClickThrough` | `0` (default). `1`: the old pass-through arm | Only read when `DispHitThrough=0`: no pump, no forwarding, the game underneath is never reached | No |
+| `DispFollow` | absent or `0`: off. `1`: follow | Shown and topmost while the game owns the foreground; hidden after 250 ms without it, never during the first 120 presents. Makes Alt+Tab and the window underneath work again (`[R454]`) | No |
+| `NgxProbe` | absent or `0`: off (this is a change: it used to run). `1`: on | The NGX probe no longer runs unless asked. With a stale previous instance alive it made `Init_Ext`/`CreateFeature`/`Evaluate`/`Release` on the game's device, and that crashed the game's render thread about two seconds later | No (may cost fps) |
+
+**The readout and the live frame-generation switches.** `FgHud` turns on the during-play readout from our
+0.5.1 module: a layered GDI window outside the render path, so it cannot touch the chain. The live on/off
+and the live multiplier do not add a key - they use `FrameGen`, `FGMulti` and `FGLive`, which already exist.
+
+| Key | Values | What it does | Changes the picture |
+|---|---|---|---|
+| `FgHud` | absent or `1`: on. `0`: off | The during-play frame-rate readout: source hand-overs, frames presented, current hand-over interval | No |
+
 | `NgxHook` | `1` (use with `Calib=0`) | The alternative route to the game's DLSS call: an inline hook on NGX (R377). Off by default | No |
 | `FfxHook` | `1` | The FSR contract route: an inline hook on the game's FidelityFX API (R381). Off by default | No |
 | `FGPace` | `3` | A free-running clock for frame generation, NO1950's display-paced shape (R372). For comparison | Frame timing only |

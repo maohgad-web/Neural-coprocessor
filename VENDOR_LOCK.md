@@ -56,6 +56,7 @@ can be reconfigured*, not a property of the design.
 | ReShade add-on API | 20 |
 | NGX headers (P1.0) | `NVIDIA/DLSS` @ `a291cc7d2cc642a51566f3dfd5376f635cd1b284` — fetched by CI to `ext/ngx/`, never committed. `nvsdk_ngx_d3d12.h` **does not exist** in this tree; the D3D12 entry points are declared in `nvsdk_ngx.h`. Licence in `THIRD_PARTY.md`. |
 | NGX header pin verified | build **#94**, green in 2 m 01 s — the fetch step ran in 45 s and the `NVSDK_NGX_Feature_Reserved18` check passed. Committed and validated before any NGX code existed. |
+| FFX API headers (F1, 2026-12-05) | `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` @ `7539ae8b6568ad29ed78a753404351daf3b5cca7` (AMD FSR SDK **2.4.0**, 2026-10-28) — `ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h`, fetched by CMake into `build/ext/ffx_api/`, never committed. Each file is checked against its SHA-256 in `CMakeLists.txt`; the licence is in `THIRD_PARTY.md`. The layout these headers declare (dispatch 432 B, ten field offsets, resource 48 B) was printed by an independent probe on 2026-12-05 and is pinned by `static_assert`s in `src/alt_ffx_hook.cpp`. |
 | CI runner | `windows-latest` → Visual Studio 18 2026, MSVC 19.51.36256.0 |
 | Build command | `cmake -B build -A x64` — **no hardcoded generator**; the runner image has moved twice during P0 |
 | Link libraries | `dxgi`, `d3d12` only — unchanged through P3. Every Win32 and NGX entry point outside those two is resolved by `LoadLibraryW` + `GetProcAddress`. |

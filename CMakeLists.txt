@@ -55,6 +55,13 @@ add_library(mgpu_bridge SHARED
     # gpu1_context hands it D3D12 objects. OFF unless NRInput16=4 is in
     # mgpu.ini: no texture, no kernel, no extra pass.
     src/nr16.cpp
+    # 2026-12-05: the scRGB/linear-HDR colour bridge around DLSS-NR. No
+    # gpu1_context type; gpu1_context hands it D3D12 objects. OFF unless
+    # NrHdrScrgb=1 is in mgpu.ini: no texture, no kernel, no extra pass.
+    src/nrhdr.cpp
+    # 2026-12-05: the operator-approved KCD2 HDR10 one-byte quirk. Off unless
+    # Kcd2Hdr10=1; exact WHGame.dll signature only; in-memory, never on disk.
+    src/kcd2hdr.cpp
     # R316: the residual pass module (private test). No gpu1_context type;
     # gpu1_context hands it D3D12 objects and the NGX parameter block. OFF
     # unless ResidualPass=1|2 is in mgpu.ini: no texture, no kernel, no extra pass.
@@ -63,10 +70,21 @@ add_library(mgpu_bridge SHARED
     src/chain_colour_space.cpp
     src/fg_gpu1.cpp
     src/fg_instr.cpp
-    src/present_wait.cpp          # R375: waitable present chain, frame latency 1 (PresentLatency1; off by default)
     src/depth_src.cpp             # R376: the game's own depth as a lane source (DepthSource; off by default)
     src/alt_ngx_hook.cpp          # R377: N01950's inline NGX hook as an alternative route (NgxHook; off by default). A stub unless SafetyHook was fetched (below)
     src/alt_ffx_hook.cpp          # R381: N01950's FidelityFX hook as the FSR contract route (FfxHook; off by default). A stub unless SafetyHook was fetched
+    src/alt_fsr2_hook.cpp         # F2 (2026-12-05): the LEGACY FSR2 API anchor (FfxFsr2Hook; off by default, UNTESTED). A stub unless SafetyHook was fetched
+    src/aob_scan.cpp              # M3 (2026-12-05): the AOB rung's hex+wildcard scanner (used by alt_fsr2_hook.cpp)
+    src/fsr2_core.cpp             # M1 (2026-12-05): the generic FSR2 pass anchor / contract publisher (FfxPassProbe; off by default)
+    src/taa_profile.cpp           # A2 (2026-12-06): the TAA-line data/selector (TaaProfile; off by default)
+    src/re_provider.cpp           # A3 (2026-12-06): the RE Engine provider contract adapter (src=5; exported)
+src/re_dlss.cpp               # TAA B (2026-12-06): the DLSS backend the TAA->DLSS adapter calls (exported; no caller yet)
+    src/fsr2_dlss.cpp             # M6c (2026-12-06): DLSS SR behind the accumulate replacement point (FfxBackend=1; off by default). Vendor code, no vendor logic in fsr2_core.
+    src/re4_profile.cpp           # M1: RE4's profile, PURE DATA (pass ids, cbFSR2 layout, chain slots, camera pass)
+src/di2_profile.cpp           # S3 (2026-12-06): DI2's profile, PURE DATA (one pass row; the title's API declares the frame)
+src/fsr2_profile.cpp          # S3: the FfxProfile selector (FfxProfile=re4|di2; absent = re4, bit-for-bit the old behaviour)
+    src/camera_provider.cpp       # M2: a pass's SceneInfo -> the camera channel (read-only; off with FfxPassProbe)
+    ext/reshade_utils/descriptor_tracking.cpp   # ReShade examples/utils (BSD-3-Clause OR MIT), F3b's b0 lookup
     src/sl_camera.cpp             # R379: the game's camera block for frame generation, from slSetConstants (FGCamera; off by default)
     src/fg_fsr.cpp                # R380: AMD FSR frame generation as the generator (FrameGen=3); the DLL is the game's own
     src/fg_forward.cpp            # R396: the forward warp as the generator (FrameGen=5): the newest neural frame pushed along the next game frame's vectors
@@ -114,6 +132,11 @@ add_library(mgpu_bridge SHARED
     src/feature_diag.cpp          # R300f1: scene-feature silence detector (FeatureDiag)
     src/producer_diag.cpp         # R300g1-R300g6: producer (GPU 0) cost bookkeeping (ProducerDiag)
     src/producer_gpu_timers.cpp   # R300h: GPU 0 timestamps (Gpu0Timers)
+    # XeSS-FG on the second card: the swapchain-handover path ported from the 0.5.1
+    # reference tree. Everything is OFF unless XeFG=1 AND XeFGHandover=1 AND the
+    # five-step gate passed; without a chain to take over this file only logs.
+    # Intel's libxess_fg.dll / libxell.dll are NOT vendored (runtime files under mgpu\).
+    src/xess_fg.cpp
 )
 
 target_include_directories(mgpu_bridge PRIVATE
@@ -252,12 +275,72 @@ if(_mgpu_sh_ok)
     target_include_directories(mgpu_bridge PRIVATE "${_mgpu_sh_inc}" "${_mgpu_sh_zinc}")
     target_compile_definitions(mgpu_bridge PRIVATE MGPU_ALT_HOOKS=1 ZYDIS_STATIC_BUILD)
     if (MSVC)
-        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp
+        set_source_files_properties("${_mgpu_sh_safetyhook_cpp}" src/alt_ngx_hook.cpp src/alt_ffx_hook.cpp src/alt_fsr2_hook.cpp
             PROPERTIES COMPILE_OPTIONS "/std:c++latest")
     endif()
     message(STATUS "MGPU: alternative NGX route ENABLED - SafetyHook ${MGPU_SAFETYHOOK_TAG} at ${_mgpu_sh_inc} (the pinned official release; R389)")
 else()
     message(STATUS "MGPU: alternative NGX route DISABLED - ${_mgpu_sh_why}. NgxHook=1 will be refused at run time; everything else is unchanged.")
+endif()
+
+# ---------------------------------------------------------------------------
+# F1 (2026-12-05): AMD's FFX API headers for src/alt_ffx_hook.cpp.
+#
+# F1 stops interpreting the game's upscale dispatch by hand-written offsets: it reads AMD's own
+# ffxDispatchDescUpscale, and static_asserts in the source pin every offset the transport uses. The
+# headers are NOT COMMITTED (THIRD_PARTY.md, the same rule as ReShade/NGX/SafetyHook/ImGui); they are
+# fetched into the BUILD tree from the FidelityFX-SDK commit pinned below, each file checked against
+# its SHA-256. The licence is recorded in THIRD_PARTY.md.
+#
+# IF THE FETCH FAILS THE BUILD STILL SUCCEEDS: alt_ffx_hook.cpp falls back to the pre-F1 byte table
+# (byte-for-byte the same layout, proved by a probe compiled against these headers on 2026-12-05),
+# logs parser=byte-offsets at run time, and every other part of the add-on is unchanged.
+set(MGPU_FFX_SDK_COMMIT "7539ae8b6568ad29ed78a753404351daf3b5cca7")
+set(MGPU_FFX_SDK_BASE "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/${MGPU_FFX_SDK_COMMIT}/Kits/FidelityFX")
+set(MGPU_FFX_DIR "${CMAKE_BINARY_DIR}/ext/ffx_api")
+set(_mgpu_ffx_ok TRUE)
+set(_mgpu_ffx_why "not needed")
+set(_mgpu_ffx_files
+    "api/include/ffx_api.h|4D9DCF243EF5EFBF03340A02F16B51A22053243A22E8A9A0B3CE91C26982B4BF"
+    "api/include/ffx_api_types.h|53F07C113A9BA493F297656E4481B6539AED0AFC9F3CC8DA682AA477D270C46C"
+    "upscalers/include/ffx_upscale.h|13091E7FE5FD9C82B1FB7C044B9F08F664D9653F599D2EA500738709236FCA4D")
+if(_mgpu_sh_ok)
+    foreach(_spec IN LISTS _mgpu_ffx_files)
+        string(REPLACE "|" ";" _pair "${_spec}")
+        list(GET _pair 0 _rel)
+        list(GET _pair 1 _want)
+        set(_dst "${MGPU_FFX_DIR}/${_rel}")
+        get_filename_component(_dir "${_dst}" DIRECTORY)
+        file(MAKE_DIRECTORY "${_dir}")
+        if(NOT EXISTS "${_dst}")
+            file(DOWNLOAD "${MGPU_FFX_SDK_BASE}/${_rel}" "${_dst}" STATUS _st TLS_VERIFY ON)
+            list(GET _st 0 _code)
+            if(NOT _code EQUAL 0)
+                file(REMOVE "${_dst}")
+                set(_mgpu_ffx_ok FALSE)
+                set(_mgpu_ffx_why "could not fetch ${_rel}")
+                continue()
+            endif()
+        endif()
+        file(SHA256 "${_dst}" _got)
+        string(TOUPPER "${_got}" _got)          # file(SHA256) prints lowercase; the pins above are uppercase
+        if(NOT _got STREQUAL _want)
+            file(REMOVE "${_dst}")
+            set(_mgpu_ffx_ok FALSE)
+            set(_mgpu_ffx_why "${_rel} has SHA-256 ${_got}, not the pinned ${_want}")
+            continue()
+        endif()
+    endforeach()
+else()
+    set(_mgpu_ffx_ok FALSE)
+    set(_mgpu_ffx_why "the SafetyHook route is disabled, so the FFX route is a stub")
+endif()
+if(_mgpu_ffx_ok)
+    target_include_directories(mgpu_bridge PRIVATE "${MGPU_FFX_DIR}/api/include" "${MGPU_FFX_DIR}/upscalers/include")
+    target_compile_definitions(mgpu_bridge PRIVATE MGPU_FFX_API=1 "MGPU_FFX_API_PIN=\"${MGPU_FFX_SDK_COMMIT}\"")
+    message(STATUS "MGPU: F1 descriptor parser ENABLED - official FFX API headers, FidelityFX-SDK ${MGPU_FFX_SDK_COMMIT}")
+else()
+    message(STATUS "MGPU: F1 descriptor parser FALLBACK - ${_mgpu_ffx_why}. alt_ffx_hook.cpp keeps its byte offsets; the run log says parser=byte-offsets.")
 endif()
 # ---------------------------------------------------------------------------
 
@@ -278,6 +361,8 @@ target_include_directories(mgpu_bridge PRIVATE
     # CI creates ext/reshade/ from crosire/reshade at the pinned SHA
     # (see .github/workflows/build.yml and VENDOR_LOCK.md).
     ${CMAKE_CURRENT_SOURCE_DIR}/ext/reshade
+    # F3b: ReShade's examples/utils/descriptor_tracking (not committed; see THIRD_PARTY.md).
+    ${CMAKE_CURRENT_SOURCE_DIR}/ext/reshade_utils
 )
 
 target_compile_definitions(mgpu_bridge PRIVATE
@@ -339,4 +424,14 @@ if(MGPU_BUILD_TESTS)
     add_test(NAME mgpu_feature_diag_test COMMAND mgpu_feature_diag_test)
     add_executable(mgpu_producer_diag_test tests/producer_diag_test.cpp src/producer_diag.cpp)
     add_test(NAME mgpu_producer_diag_test COMMAND mgpu_producer_diag_test)
+    # M2 (2026-12-05): the SceneInfo camera math and its named rejections, CPU only.
+    add_executable(mgpu_camera_provider_test tests/camera_provider_test.cpp src/camera_provider.cpp)
+    target_include_directories(mgpu_camera_provider_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_camera_provider_test COMMAND mgpu_camera_provider_test)
+    # M3 (2026-12-05): the AOB hex+wildcard scanner, CPU only.
+    add_executable(mgpu_aob_scan_test tests/aob_scan_test.cpp src/aob_scan.cpp)
+    target_include_directories(mgpu_aob_scan_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
+    add_test(NAME mgpu_aob_scan_test COMMAND mgpu_aob_scan_test)
 endif()
+
+

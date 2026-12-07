@@ -17,9 +17,10 @@
 //   4           (R381) the depth the game hands its FSR upscale call, copied at that call with the state the
 //               game declared in the descriptor (needs FfxHook=1).
 // A frame whose copy lands is sealed with that depth and the tap's copy is skipped for that frame;
-// any other frame takes the tap exactly as before. So the pick is live: no re-arm, and a refused
-// source falls back to the tap on its own. Refusals (format family, size, multisampling, state not
-// declared) are counted and each reason is said once.
+// any other frame takes the tap when the tap's NUMERIC CLASS matches the lane's (see depth_fmt.hpp),
+// and a tap of another class is refused by name with the frame sealed without depth. So the pick is
+// live: no re-arm, and a refused source falls back to a same-class tap on its own. Refusals (format
+// class, size, multisampling, state not declared) are counted and each reason is said once.
 //
 // WHERE THE COPY RUNS. On the game's own command list, inside the call the game is already making
 // (its DLSS evaluate or its slSetTag call), like the two vector routes. No wait, no new queue.
@@ -41,6 +42,9 @@ int  mode();          // one relaxed load: 0 tap, 1 DLSS evaluate, 2 / 3 Streaml
 // of whichever contract call arrives. It is honoured as DepthSource 1 at a DLSS evaluate and 4 at an FSR dispatch.
 bool wants_dlss();    // mode 1, or DepthContract=1
 bool wants_fsr();     // mode 4, or DepthContract=1
+// [GAUGE 2026-12-06] how many times the lane was ASKED for the depth. A caller can print this before and after
+// its call, which turns "the call is wired" from a claim about source code into a measurement.
+unsigned long long attempts();
 void read_live();     // bridge thread: the key again (only when it was present at init)
 
 // calibrator hook_evaluate (game's render thread), scene feature, once per frame; mode 1 only.
@@ -50,6 +54,8 @@ void on_dlss_evaluate(void *cmd_list, unsigned long long depth, unsigned render_
 void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_state, int lifecycle);
 // alt_ffx_hook (game's render thread, inside its FSR upscale call); mode 4 only. `state` is D3D12 states.
 void on_declared(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h);
+// 2026-12-06: the RE Engine provider (src=5) declares depth without the FSR chain; bypasses wants_fsr().
+void on_declared_external(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h);
 // gpu1 stream_on_finish_effects: a frame was sealed with the game's depth.
 void note_sealed();
 }   // namespace depthsrc

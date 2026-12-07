@@ -112,6 +112,10 @@ int calib_mode();
 // so a title where the calibrator never resolved keeps the ranked pick with
 // no special case anywhere.
 void set_mvec_override(unsigned long long handle);
+// [R71b 2026-11-23] Drop the live contract, so the census may publish again from the next dump.
+// R103 calls this when its table no longer carries KEY_MVEC; withdraw/destroy clear it with the
+// resource. Until then the census ranks and logs but cannot overwrite the contract.
+void clear_mvec_override();
 
 // R104. JitterComp (0 off, 1 on) and InvertJitter (1 flips the sign).
 // Returns 0, 1 or -1 already combined, so no caller repeats the logic.
@@ -292,6 +296,37 @@ struct readout
 };
 
 void read(readout &out);
+
+// ---- [SIEVE-L1 2026-11-25] THE CENSUS AS DATA, FOR THE VECTOR SIEVE ----
+//
+// On a title with no vector contract (TSR/TAA) the sieve's L3 candidate pool has never had a source:
+// mvec_sel built its rows from DECLARED handles only, so with no declaration the funnel was never called
+// at all (g_n == 0, early return). The census has carried the candidates all along - [R71] prints their
+// count and sizes - but had no accessor. These two are that accessor and the one derived fact the sieve
+// needs to filter them: the scene's RENDER extent, taken from the depth census (the most-bound non-square
+// depth resource), never from a title constant. On this rig that is 2880x1620 while the swapchain is
+// 3840x2160; the velocity field lives at the render extent, so 1920x1080 and 3840x2160 fall out of L1
+// without anyone having to remember they are wrong.
+struct mvec_candidate_info
+{
+    unsigned long long handle;
+    unsigned w, h, fmt;
+    unsigned long long srv_created;    // SRVs created for it (lifetime)
+    unsigned long long barrier_hits;   // appearances in a barrier (per-frame activity)
+};
+unsigned mvec_census_snapshot(mvec_candidate_info *out, unsigned max);
+// The scene's RENDER extent. Two rules, in this order, and the caller logs which one fired:
+//   1 = depth census: same aspect family as the swapchain (ref, or the game's swapchain when ref is 0),
+//       non-square, >= 640x360; most-bound wins, largest wins when the bind path is blind in the title.
+//   2 = census mode: NO usable depth entry (this title: the depth census is empty because OMSetRenderTargets
+//       never reaches the hook), so the extent shared by the most vector-format candidates wins, constrained
+//       to be smaller than the swapchain. Weaker evidence than the depth tap and labelled as such.
+//   0 = neither rule found anything.
+// [SIEVE-L1 2026-11-25]
+int scene_extent(unsigned &w, unsigned &h, unsigned ref_w, unsigned ref_h);
+// How many depth resources the census holds. Printed beside a failed scene_extent() so "NO" can be told
+// apart from "the depth census is empty", which are different problems. [SIEVE-L1 2026-11-25]
+unsigned depth_census_count();
 
 } // namespace probe
 } // namespace mgpu

@@ -33,8 +33,10 @@ namespace altffx
 {
 void init();          // the one-shot in dllmain: reads FfxHook, first attempt
 bool wanted();        // FfxHook=1 in a build that carries the route (false again after a refusal)
+bool live();          // the route is installed and owns the FSR dispatch (S1 one-writer gate)
 bool pending();       // wanted and not live yet (one relaxed load): call try_install() once per present
 void try_install();   // the FSR DLL loads when the game selects FSR, which can be long after us
+void tick();          // [N1-a] one present-driven tick: prints the route's counters even when nothing arrives
 void uninstall();
 }   // namespace altffx
 }   // namespace mgpu

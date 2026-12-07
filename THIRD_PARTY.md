@@ -184,6 +184,40 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## AMD FidelityFX API headers (F1)
+
+`src/alt_ffx_hook.cpp` reads the game's FSR upscale dispatch. Since F1 (2026-12-05) it does that
+through AMD's own descriptor types (`ffxDispatchDescUpscale`, `ffxCreateContextDescUpscale`,
+`FfxApiResource`) instead of a hand-written offset table. Three headers —
+`ffx_api.h`, `ffx_api_types.h`, `ffx_upscale.h` — are **not committed**: CMake fetches them into the
+build tree from `GPUOpen-LibrariesAndSDKs/FidelityFX-SDK` at commit
+`7539ae8b6568ad29ed78a753404351daf3b5cca7` (AMD FSR SDK **2.4.0**, 2026-10-28), each file checked
+against its SHA-256 in `CMakeLists.txt`. If the fetch fails the build still succeeds and the route
+falls back to the pre-F1 byte table; the run log says which reader the binary carries.
+
+Only declarations are used: no AMD source is compiled into the add-on and no AMD binary is fetched,
+built, committed or redistributed. `FfxApiResource` and the dispatch descriptor cross the boundary as
+raw bytes, which is how the game itself hands them to the FidelityFX runtime.
+
+### MIT License (FidelityFX SDK headers)
+
+Copyright (C) 2026 Advanced Micro Devices, Inc.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy of this software and
+associated documentation files (the "Software"), to deal in the Software without restriction,
+including without limitation the rights to use, copy, modify, merge, publish, distribute, sublicense,
+and /or sell copies of the Software, and to permit persons to whom the Software is furnished to do so,
+subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all copies or substantial
+portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT
+LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT.
+IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
+
 ## NVIDIA NGX headers
 
 `ext/ngx/` is **not committed to this repository**. It is fetched at build time

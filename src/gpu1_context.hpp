@@ -439,6 +439,8 @@ int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
+// [P4 2026-12-02] route 2 (the game's own depth, copied by depth_src) reports the image size it copied.
+void stream_note_depth_frame_size(unsigned slot, unsigned w, unsigned h);
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
 bool ngx_probe_scene_hold_decide(char *why, size_t n);   // R282: once; true = hold the probe for the game's scene
@@ -547,6 +549,9 @@ struct ui_state
     unsigned nrs_work_w = 0, nrs_work_h = 0, nrs_native_w = 0, nrs_native_h = 0;
     float  nrs_gain = 1.0f, nrs_sharpness = 0.0f, nrs_color = 1.0f;
     unsigned nrs_mode = 1;
+    // 2026-12-05: the scRGB colour bridge's white point (NrHdrScrgb=1 only).
+    bool   nr_hdr_on = false;
+    float  nr_hdr_white_nits = 203.0f;
     double nrs_probe_d = -1.0;                            // last mean|composite-native|
     unsigned long long nrs_rebuilds = 0;
     double since_rebuild_ms = -1.0;
@@ -656,6 +661,9 @@ void ui_nrs_stage(float scale);
 // These are read by the very next dispatch, so they need no rebuild; they are written back
 // to the ini so a panel change survives the next launch.
 void ui_nrs_set(int which, float v);
+// 2026-12-05: the scRGB colour bridge's white point, live. Clamped 80..1000 nits;
+// writes NrHdrWhiteNits so the next launch keeps it. No feature rebuild.
+void ui_set_nr_hdr_white_nits(float v);
 // Pass count, live. Every NGX feature handle is created at arm time, so this is
 // only a count change - nothing is created or destroyed, and it takes effect on
 // the next consumed frame. Clamped to 1..max_passes.
@@ -797,6 +805,14 @@ bool ui_ini_write(const char *key, int value);
 // the two disagree until the next launch, and that difference is the whole
 // point of showing it.
 int ui_ini_read(const char *key, int dflt);
+
+// [TAA B 2026-12-06] The one switch that separates the two consumer-feed modes:
+//   0 (default) = A publishes the external provider's table and the finish-effects block feeds depth/vectors.
+//   1           = B is on: A only identifies (its table publish and the finish-effects feed are skipped),
+//                 the TAA->DLSS adapter (TemporalUpscaler) produces the image, and C feeds the consumers
+//                 from the DLSS evaluate it sees. ONE source at a time - never A and C together.
+// Read once at the first call; a relaunch is needed to change it. Logs one [MGPU][TAA] line.
+int taa_backend_bridge();
 // R309: MVecStepAside as the file has it - 0 (absent or 0), 1 (forced zero field), 2 (auto, the
 // judge). Read from the file itself, never through ui_ini_read's mirror. mvec_extract uses it.
 int mvec_step_aside_mode();
@@ -1015,7 +1031,11 @@ struct depth_lane_t
     unsigned width, height, format, row_pitch;
     unsigned slot;
 };
-bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx);
+// [S1d 2026-11-25] `why` (optional) names WHICH door refused: 1 not armed, 2 lock busy, 3 lane torn
+// down, 4 lane empty, 5 slot already filled this frame, 6 the callback refused. It exists because the
+// lump "stream not live, lane busy or slot already filled" could not be attributed, and 10% of a run's
+// depth attempts land there. Log-only; passing nullptr changes nothing.
+bool stream_depth_from_game(bool (*fn)(void *ctx, const depth_lane_t &lane), void *ctx, int *why = nullptr);
 
 // Bridge thread, once per present. Consumes whatever the fence says has
 // arrived, checks each seal, and prints the summary once the producer has
@@ -1038,4 +1058,78 @@ void stream_poll();
 // the cycling clear colour - T5's liveness proof - keeps running as it always
 // has.
 bool stream_present_gate(unsigned long timeout_ms);
+
+// ---------------------------------------------------------------------------
+// R440 (PaceInstr=1) - THE PRESENT'S OWN TIME, PARTITIONED.
+// ---------------------------------------------------------------------------
+//
+// WHY. The log can already say how old a frame is when the bridge takes it ([R394]) and how
+// long the gate waited ([R167]). It cannot say WHERE the 12 ms between two presents went, and
+// a window mean cannot: the effect is ~1 s apart and the windows are 17-32 s wide. So this
+// instrument partitions ONE present, on the thread that has to deliver it every 6.4 ms:
+//
+//   post     the work of the loop AFTER the previous present (capture_poll, hit test, title)
+//   poll     stream_poll (the lock, the fence read, the consumes, the neural submit)
+//   gate     stream_present_gate (the wait for the next frame; its timeout is GateMs)
+//   present  present_frame, itself split into internal slot fence | tag | Present | HUD
+//
+// The four phases are disjoint and exhaustive for the loop body, so a hole is attributable
+// instead of ranked. Read-only: every QPC pair is ~20 ns and nothing is gated on the result.
+//
+// TWO LINES.
+//   [R440] PRESENT HOLE - one line per present whose interval since the previous present is at
+//     least HoleMs (default 9), carrying that present's partition AND the previous one's, because
+//     the gap between two presents can be caused by either of them.
+//   [R440] PRESENT WINDOW - every 120 presents: the distribution of the interval, the phases, and
+//     what the chain's frame statistics say was displayed meanwhile.
+//
+// Keys (all optional; absent = the shipped behaviour):
+//   PaceInstr=1    this instrument. Absent: two relaxed loads per iteration.
+//   GateMs=<n>     stream_present_gate's timeout, default 4. Clamped 0..50.
+//   HoleMs=<n>     the hole threshold, default 9. Clamped 4..100.
+bool pace_instr_on();
+unsigned gate_timeout_ms();
+// Called by the worker loop once per iteration, with QPC marks taken around stream_poll and
+// stream_present_gate. `t_end` is after present_frame (or == t_gate when the gate said no).
+// `consumed` is the stream's consumed counter at this moment (the same thread owns it), so the
+// analyst can tell "the game was slow" (1 source frame per present) from "we skipped one" (2+).
+void pace_cycle(long long t_iter, long long t_poll, long long t_gate, long long t_end,
+                bool gate_ok, bool presented);
+// R440: the loop's own tail, 1 = after capture_poll, 2 = after the hit-test, 3 = after the
+// title/device-removed pair, 4 = at the end of the body. `post` was one opaque bucket in the first
+// version, and the first run's long presents were inside it with every other bracket at zero.
+void pace_mark_post(int which);
+
+// ===========================================================================
+// M6c (2026-12-06) - THE RENDER CARD'S NGX SESSION
+// ===========================================================================
+//
+// WHY A SECOND SESSION EXISTS. The neural stage's session is bound to this file's private device on
+// GPU 1: it reads textures carried across the link and writes a texture we present. The FSR2
+// replacement point needs the opposite arrangement - it reads the RENDER card's own colour, depth and
+// vectors and writes the game's own display-size output ON THE GAME'S OWN COMMAND LIST, so the
+// resource the game's next pass reads is the very one DLSS wrote. A different device means a
+// different NGX session. It is not a second backend and not a second loader.
+//
+// WHAT IS SHARED, and this is the point of it living here: every line of module resolution and
+// session bring-up. ngx_find_core (R240), sr_load_driver_snippet (C2-SR-c), load_private_snippet
+// (V46), ngx_resolve / ngx_resolve_strict (P1.0c), ngx_core_init_ladder (R255/R256/R274),
+// ngx_logging_info, ngx_app_id. The caller owns the FEATURE and its per-frame parameter block only.
+//
+// THE `why` STRING IS FILLED ON EVERY OUTCOME, success included. A session that did not open has to
+// say which rung answered what, or the next run is another guess.
+struct ngx_sr_session
+{
+    FARPROC create_feature   = nullptr;   // NVSDK_NGX_D3D12_CreateFeature    (the snippet's)
+    FARPROC evaluate_feature = nullptr;   // NVSDK_NGX_D3D12_EvaluateFeature  (the snippet's)
+    FARPROC release_feature  = nullptr;   // NVSDK_NGX_D3D12_ReleaseFeature   (the snippet's)
+    void *params             = nullptr;   // NVSDK_NGX_Parameter*, populated by the SR snippet itself
+    void *device             = nullptr;   // the ID3D12Device this session is bound to
+};
+
+// `d3d12_device` is the GAME's device. The session is opened once and cached; a later call - including
+// one with device == nullptr, which is how the backend releases a feature - returns the cached one.
+// FALSE MEANS: DO NOT CALL CreateFeature ON IT. On a session that reported a failure, CreateFeature
+// does not return an error, it takes the process with it (V44), and the caller keeps the game's FSR2.
+bool ngx_sr_open(void *d3d12_device, ngx_sr_session &out, char *why, size_t why_n);
 }

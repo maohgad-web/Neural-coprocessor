@@ -34,6 +34,9 @@ void init(int calib_packed);   // the one-shot in dllmain, before calibrator::in
 bool wanted();                 // NgxHook=1 in a build that carries the route: the caller skips calibrator::install
 bool pending();                // wanted and not live yet (one relaxed load): call try_install() once per present
 void try_install();            // _nvngx.dll loads with the game's DLSS, which can be after us
+// [ARM 2026-12-06] make ONE call of ours reach the capture as if the game had made it. Set around the replacement
+// point's CreateFeature/EvaluateFeature (fsr2_dlss.cpp), cleared right after; thread-local.
+void set_own_as_game(bool on);
 void uninstall();              // puts the three entries back; before calibrator::uninstall
 }   // namespace altngx
 }   // namespace mgpu

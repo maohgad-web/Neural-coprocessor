@@ -57,6 +57,21 @@
 // system co-operation, and a timestamp cannot be stale in the way a version
 // constant that somebody forgot to bump can be. The version string beside it
 // is bumped by hand at release and the two disagreeing is itself information.
+// [R3-1 2026-12-01] THAT ARGUMENT HAS A HOLE, AND THIS EDIT IS HERE TO PLUG IT: __TIME__ is stamped
+// when THIS translation unit is compiled, so a build that only recompiles some other file relinks a
+// binary whose [R141n] still reports the previous build's time (seen today: a 04:39 link claiming
+// 03:07:35). Touching this file makes the stamp move with the link, which is the one thing an arm's
+// identity depends on. [R3-P1a 2026-12-01] bumped again for the flip-thread arm; bumped a second
+// time for the two review fixes (lost flip result, handover lost mid-run), so this stamp names the
+// binary that actually gets deployed and not the one before the audit. [X5 2026-12-01] bumped for
+// the 5x/6x panel rows, the one-click starter set and the DcompOverlay binding. [P1A-OFF 2026-12-01]
+// bumped when the flip thread was compiled out - the arm that made the picture disappear after arm;
+// its code stays behind #if 0 in gpu1_context.cpp, with the verdict that killed it. [X5-AUTO
+// 2026-12-01] bumped for the one-click starter set: Depth/MVec raised with the rest, and the note
+// that tells the player a restart will land the rate with DcompOverlay=0. [KEYS 2026-12-01] bumped
+// when the last two hard-coded thresholds (XeFGSceneThreshold, XeFGGapResetMs) became keys - same
+// defaults, so the picture is unchanged - and when both were put on the GATE 3c/5 line so a run
+// prints the values it is actually using.
 // R173. BUMPED 2026-09-19, and the comment above had already named this exact
 // hazard: "the version string beside it is bumped by hand at release and the
 // two disagreeing is itself information". It was not bumped when this tree
@@ -108,6 +123,7 @@
 #include "adapter.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "ui_bridge.h"   // [UI 2026-12-06] the single-panel handoff to the framework's menu
 #include "nr16.hpp"       // R219-2: the panel reads the 16-bit keys with nr16's reader
 #include "residual.hpp"   // R319a: one relaxed load, to word the x2 line
 #include "chain_colour_space.hpp"   // R353: ChainColorSpace=auto follows the game chain's colour space
@@ -130,7 +146,14 @@
 #include "sl_probe.hpp"   // SL1
 #include "fg_gpu1.hpp"    // R392: the panel's live switches of the frame-generation discovery keys (ui_get / ui_set)
 #include "sl_camera.hpp"  // R379: the game's camera block for frame generation from slSetConstants, off unless FGCamera=1
+#include "xess_fg.hpp"    // XeSS-FG on the neural card: the unload tail calls release/disarm
+#include "kcd2hdr.hpp"    // 2026-12-05: operator-approved KCD2 HDR10 one-byte quirk, default off
 #include "alt_ffx_hook.hpp"  // R381: N01950's FidelityFX hook as the FSR contract route, off unless FfxHook=1
+#include "alt_fsr2_hook.hpp" // F2: the legacy FSR2 API anchor, off unless FfxFsr2Hook=1 (UNTESTED)
+#include "fsr2_core.hpp"      // M1: the generic FSR2 pass anchor (FfxPassProbe; off by default)
+#include "re4_profile.hpp"    // M1: RE4's pure-data profile (pass ids, cb layout, chain slots, camera pass)
+#include "di2_profile.hpp"    // S3 (2026-12-06): DI2's pure-data profile (one pass row; the contract is declared by the title)
+#include "fsr2_profile.hpp"   // S3: the FfxProfile selector - the only place that knows profile NAMES live in data
 #include "alt_ngx_hook.hpp"  // R377: N01950's inline NGX hook as an alternative route, off unless NgxHook=1
 #include "depth_src.hpp"  // R376: the game's own depth as a lane source, off unless DepthSource=1|2|3
 #include "sl_tags.hpp"    // R300c/R300d (Dom's R220/R221): the Streamline-tagged vectors
@@ -181,6 +204,9 @@ namespace mgpu
 // once, on the real render device.
 static void on_init_device(reshade::api::device *device)
 {
+    // 2026-12-05: retry the KCD2 HDR10 quirk if WHGame.dll was not loaded at
+    // DllMain. Idempotent; off unless Kcd2Hdr10=1.
+    mgpu::kcd2hdr::apply_if_requested();
     // Every device event is logged; the first d3d12 one also captures the
     // provisional game LUID and builds the adapter table. No selection
     // here - brief rule 2 defers it to the swapchain-derived game LUID
@@ -376,6 +402,10 @@ static void r353_note_colour_space(reshade::api::swapchain *swapchain)
 
 static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
 {
+    // 2026-12-05: last retry for the KCD2 HDR10 quirk (idempotent; off unless
+    // Kcd2Hdr10=1). If the game's HDR callback already ran, this is too late;
+    // the log says so and a restart is required.
+    mgpu::kcd2hdr::apply_if_requested();
     // D2.0: journal and stall watch read their keys once, here (never in
     // DllMain). Off: one ini read each, then one load.
     mgpu::lq::rearm();   // a new game device after a destroy_device in the same load
@@ -647,6 +677,9 @@ static void on_init_swapchain(reshade::api::swapchain *swapchain, bool resize)
             mgpu::depthsrc::init();   // R376: reads DepthSource. Key absent = nothing installed, mode 0
             mgpu::slcam::init();      // R379: reads FGCamera. Key absent = nothing installed
             mgpu::altffx::init();     // R381: reads FfxHook. Key absent = nothing installed
+            mgpu::altfsr2::init();    // F2: reads FfxFsr2Hook. Key absent = nothing installed
+            // F3a's pass events are registered in DllMain, before the game creates its pipelines:
+            // registering them at this swapchain one-shot missed the whole FSR2 chain (20:19 run).
             if (mgpu::depthsrc::present())
                 mgpu::sltags::set_depth_capture(&mgpu::depthsrc::on_sl_tag);
 
@@ -1142,7 +1175,14 @@ static int mgpu_game_is_native(int *out_quality = nullptr)
     return (t.render_w < t.display_w && t.render_h < t.display_h) ? 0 : 1;
 }
 
-static void draw_mgpu_overlay(reshade::api::effect_runtime *)
+// [UI 2026-12-06] The framework's identification, as a monitor rather than a control: it runs on its
+// own every frame (TemporalUpscaler's Scene publish), so the panel only has to show it. Global scope:
+// an extern "C" declaration is not allowed inside a function body.
+extern "C" int __cdecl mgpu_re_last_frame_info(int *render_w, int *render_h, int *depth_fmt,
+                                               int *mvec_fmt, int *color_fmt, unsigned *frame,
+                                               unsigned *age_ms);
+
+static void draw_mgpu_overlay(reshade::api::effect_runtime *runtime)
 {
     // P7.10: THE UNSUPPORTED-API MESSAGE HAS TO LIVE HERE, and it is worth
     // saying why, because the obvious place was the bridge window's title and
@@ -1169,6 +1209,9 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
     // read at arm time, so a menu that gets armed out from under the reader is
     // a menu that does nothing.
     mgpu::gpu1::ui_panel_drawn();
+
+    // [UI 2026-12-06] THE FRAMEWORK'S IDENTIFICATION LIVES IN ITS OWN TAB NOW ("REFramework", the
+    // sibling of this one); this panel keeps only the bridge's controls.
 
     // The simple mode REPLACES the panel instead of greying parts of it out. `Advanced >>` at
     // its bottom, the checkbox in the editor section, and CTRL+ALT+F4 all switch back. Every
@@ -3446,6 +3489,40 @@ static void on_destroy_effect_runtime(reshade::api::effect_runtime *runtime)
 static bool on_reshade_open_overlay(reshade::api::effect_runtime *runtime, bool open,
                                     reshade::api::input_source source)
 {
+    // [OW-1c 2026-12-05] RECORD ONLY for control flow: no early return, so the shipped mode-1 /
+    // R158 logic below runs exactly as it did. The flag is set ONLY for the BRIDGE runtime, and
+    // worker.cpp's hit-test tick reads it: while the overlay drawn on OUR swapchain is open, this
+    // window must take the hit test back or the panel can never be clicked.
+    //
+    // MEASURED 2026-12-05 (17:04 RE4 run, this very log line): Home opens the overlay on BOTH
+    // runtimes - "OPEN on the game runtime" then "OPEN on the BRIDGE runtime" two lines later
+    // (R158's mirror). Foreground stayed the GAME for the whole session (24 x "[MP3] fg=... owner=
+    // the GAME"), so this is not a focus theft and not a keyboard problem: the visible panel is the
+    // BRIDGE runtime's, and WS_EX_TRANSPARENT means it receives no mouse at all. The game's panel is
+    // behind our window, invisible, and gets every click. That is the whole mechanism.
+    //
+    // A bridged process has two ReShade runtimes (ReShade.ini / ReShade2.ini); DLSS5-Feeder hit the
+    // same shape under NVIDIA Smooth Motion's invisible proxy swapchain. Identity is by runtime
+    // pointer, so a close on the GAME's runtime can never clear a bridge overlay that is still up.
+    if (!mgpu::gpu1::dcomp_overlay_mode())
+    {
+        void *b = g_rt_bridge.load(std::memory_order_relaxed);
+        void *g = g_rt_game.load(std::memory_order_relaxed);
+        void *r = runtime;
+        const char *which = (b != nullptr && r == b) ? "BRIDGE"
+                            : (g != nullptr && r == g) ? "game"
+                            : (b == nullptr && g == nullptr) ? "unknown (no runtime mapped yet)" : "neither";
+        char l[340];
+        snprintf(l, sizeof l,
+                 "[MGPU][MP3] ReShade overlay %s on the %s runtime. The hit test is taken while the "
+                 "BRIDGE runtime's overlay is open (otherwise the window stays WS_EX_TRANSPARENT and "
+                 "the game keeps the real mouse); the game runtime's state never moves our hit test.",
+                 open ? "OPEN" : "CLOSED", which);
+        mgpu::diag::info(l);
+        if (b != nullptr && r == b)
+            mgpu::live_panel::set_reshade_overlay_open(open);   // read by worker.cpp's hit-test tick
+    }
+
     if (mgpu::gpu1::dcomp_overlay_mode())
     {
         // PanelOverPicture (N01950, live_panel.cpp). Off: straight through to
@@ -3971,6 +4048,9 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                     if (mgpu::altngx::pending()) mgpu::altngx::try_install();   // R377: NgxHook absent = one relaxed load
                     if (mgpu::slcam::on()) mgpu::slcam::tick();                 // R379: FGCamera absent = one relaxed load
                     if (mgpu::altffx::pending()) mgpu::altffx::try_install();   // R381: FfxHook absent = one relaxed load
+                    mgpu::altffx::tick();                                       // [N1-a] FSR route counters; FfxHook absent = one relaxed load
+                    if (mgpu::altfsr2::pending()) mgpu::altfsr2::try_install(); // F2: FfxFsr2Hook absent = one relaxed load
+                    mgpu::altfsr2::tick();                                      // F2 counters; key absent = one relaxed load
 
                     // ---- R103: HAND THE TRANSPORT THE GAME'S OWN HANDLE ----
                     //
@@ -4005,12 +4085,37 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                                 mgpu::diag::info(r308);
                             }
                         }
+                        // ---- [A-arm-2 2026-11-23] MVecContract=0: THE R103 OVERRIDE IS SWITCHED OFF ----
+                        //
+                        // MEASURED on the verified 0.5.1 build (11-21 notes): the table carried no vector at
+                        // all - `[R139b] declared contract mvec=0x0 | SAME=no table` - so this block never ran,
+                        // TRANSPORT SOURCE kept the CENSUS pick, the barrier hook handed that one over, and the
+                        // lane probe read it: `[R486] h == [R71] src`, |x| 86-112, zero 0.0%.
+                        //
+                        // On this tree [R139b] is non-zero, so this block rewrites the transport source to the
+                        // contract handle EVERY FRAME and the lane carries that one instead. MVecContract=0
+                        // restores the 0.5.1 arrangement: the census pick stays, the barrier route delivers it.
+                        else if (!mgpu::t119::mvec_contract())
+                        {
+                            static bool said_r103c = false;
+                            if (!said_r103c)
+                            {
+                                said_r103c = true;
+                                mgpu::diag::warn("[MGPU][R103c] MVecContract=0: the R103 override is OFF, so TRANSPORT "
+                                                 "SOURCE keeps whatever the CENSUS published and the barrier route delivers it - "
+                                                 "the arrangement the verified 0.5.1 build had, where the contract table carried "
+                                                 "no vector at all. [R139b] should now read SAME=no, and [R486] h should equal "
+                                                 "[R71] TRANSPORT SOURCE.");
+                            }
+                        }
                         else
                         {
                             mgpu::calibrator::table ct;
                             if (mgpu::calibrator::read(ct) &&
                                 (ct.have & mgpu::calibrator::KEY_MVEC) != 0u)
                                 mgpu::probe::set_mvec_override(ct.mvec);
+                            else
+                                mgpu::probe::clear_mvec_override();   // [R71b] no contract: the census may publish again
                         }
                     }
                     // R315 (MVecBarrierSource=1 only): the probe's fire count to gpu1 for its [R315] line.
@@ -4178,6 +4283,69 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
         reinterpret_cast<void *>(static_cast<uintptr_t>(cmd_list->get_native())),
         q_native,
         static_cast<unsigned long long>(res.handle));
+
+    // ---- [A3 2026-12-06 20:15] THE EXTERNAL PROVIDER'S COPY, ON THE LIST RESHADE ACTUALLY SUBMITS ----
+    //
+    // WHAT WAS WRONG BEFORE THIS. The RE Engine provider identified the frame's depth and vectors
+    // correctly every frame ([REP] publish=1 src=5), and re_provider.cpp then recorded the depth
+    // declaration and the mvec copy on the command list the A3 module handed over - REFramework's
+    // m_copiers[0]. That list is only closed and submitted by TemporalUpscaler::on_early_present's
+    // upscaler path, which returns at its `!m_backend_loaded` gate on this title ("No upscale methods
+    // are available"), so NOTHING was ever submitted: [R811b] read src=declared zero=100.0% on 10 of
+    // 10 gameplay samples, and the vector field was zero the same way. Identification was never the gap.
+    //
+    // WHAT THIS DOES. The same two existing functions the other contract routes use, on the one list
+    // that IS submitted here every frame: ReShade's finish-effects list - the one that already carries
+    // the tap's depth and the colour. depthsrc::on_declared_external fills the lane slot and sets
+    // depth_eval_valid, so stream_on_finish_effects below SKIPS the tap for that frame and seals with
+    // the declared depth (gpu1_context.cpp:25028). stream_mvec_copy_declared is the existing entry
+    // point that takes a declared StateBefore (0xC0, the state the Scene layer leaves both resources in)
+    // and restores it. No new transport, no new queue, no new list: the provider label src=5 is the
+    // provider gate, because every other provider (NGX/FFX/FSR2/legacy) already declares inside the
+    // game's own call and must not see a second writer.
+    //
+    // [TAA B 2026-12-06] AND ONE MORE GATE: `TaaBackendBridge`. 0 (default) = this block feeds, exactly
+    // as before. 1 = B is on: this block is skipped, A only identifies, the TAA->DLSS adapter produces
+    // the image and C feeds the consumers from the DLSS evaluate. A and C never feed together.
+    if (rt_is_game && mgpu::gpu1::taa_backend_bridge() == 0)
+    {
+        mgpu::calibrator::table a3t{};
+        const unsigned a3_need = mgpu::calibrator::KEY_DEPTH | mgpu::calibrator::KEY_MVEC |
+                                 mgpu::calibrator::KEY_RENDER_EXT;
+        if (mgpu::calibrator::read(a3t) && a3t.src == 5u)
+        {
+            static int a3_said = 0;   // 0 nothing said yet, 1 works, -1 refused once
+            const bool a3_ok = (a3t.have & a3_need) == a3_need && a3t.depth != 0ull && a3t.mvec != 0ull &&
+                               a3t.render_w != 0u && a3t.render_h != 0u;
+            if (a3_ok)
+            {
+                void *a3_cl = reinterpret_cast<void *>(static_cast<uintptr_t>(cmd_list->get_native()));
+                mgpu::depthsrc::on_declared_external(a3_cl, a3t.depth, 0xC0u, a3t.render_w, a3t.render_h);
+                mgpu::gpu1::stream_mvec_copy_declared(a3_cl, a3t.mvec, 0xC0u);
+                if (a3_said != 1)
+                {
+                    a3_said = 1;
+                    char a3l[480];
+                    snprintf(a3l, sizeof a3l,
+                             "[MGPU][R139c] the external provider's depth/vectors are recorded on the FINISH-EFFECTS list "
+                             "(the submitted one): depth=0x%llx %ux%u | mvec=0x%llx | state 0xC0. The A3 module's own "
+                             "command list is no longer used for copies - identification only.",
+                             (unsigned long long)a3t.depth, a3t.render_w, a3t.render_h, (unsigned long long)a3t.mvec);
+                    mgpu::diag::info(a3l);
+                }
+            }
+            else if (a3_said == 0)
+            {
+                a3_said = -1;
+                char a3l[320];
+                snprintf(a3l, sizeof a3l,
+                         "[MGPU][R139c] external provider table incomplete (src=5 have=0x%x depth=0x%llx mvec=0x%llx "
+                         "%ux%u) - nothing copied this frame; the tap/own routes carry depth exactly as before.",
+                         a3t.have, (unsigned long long)a3t.depth, (unsigned long long)a3t.mvec, a3t.render_w, a3t.render_h);
+                mgpu::diag::info(a3l);
+            }
+        }
+    }
 
     // P4.0 rides the same event. Both paths are inert until requested and are
     // independent by construction, so neither can leave the other half-armed.
@@ -4585,6 +4753,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
             OutputDebugStringA("[MGPU][T1] register_addon failed");
             break;
         }
+        // 2026-12-05: KCD2 HDR10 quirk. Must run before the game's r_HDROutput
+        // callback chooses scRGB; this is the earliest point the add-on gets.
+        // Off unless Kcd2Hdr10=1; exact WHGame.dll signature only.
+        mgpu::kcd2hdr::apply_if_requested();
         reshade::log::message(reshade::log::level::info,
             "[MGPU][T1] MGPU Bridge add-on registered - stock ReShade, add-on API version "
             MGPU_STR(RESHADE_API_VERSION));
@@ -4602,9 +4774,141 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
                      "is absent the build predates 0.2.3.",
                      MGPU_VERSION_STR, __DATE__, __TIME__);
             mgpu::diag::info(v);
+            // [R141n 2026-11-25] WHAT IS ACTUALLY ON DISK. Measured today: a build that recompiled only
+            // gpu1_context.cpp kept dllmain.obj's old __TIME__, so the line above said "built 19:14:29"
+            // for a binary linked at 19:26:44 - the one line this project tells readers to identify a
+            // build by could not identify the build. The file's own size and last-write time change on
+            // every deploy and cannot go stale. Superseded by nothing: both lines stay, schema grows.
+            {
+                HMODULE hm_self = nullptr;
+                if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                       reinterpret_cast<LPCWSTR>(&on_init_device), &hm_self) && hm_self != nullptr)
+                {
+                    wchar_t p_self[MAX_PATH];
+                    if (GetModuleFileNameW(hm_self, p_self, MAX_PATH) > 0)
+                    {
+                        WIN32_FILE_ATTRIBUTE_DATA fad{};
+                        if (GetFileAttributesExW(p_self, GetFileExInfoStandard, &fad))
+                        {
+                            SYSTEMTIME ut{}, lt{};
+                            FileTimeToSystemTime(&fad.ftLastWriteTime, &ut);
+                            SystemTimeToTzSpecificLocalTime(nullptr, &ut, &lt);
+                            const unsigned long long nb = ((unsigned long long)fad.nFileSizeHigh << 32) | (unsigned long long)fad.nFileSizeLow;
+                            char dl[320];
+                            snprintf(dl, sizeof dl,
+                                     "[MGPU][R141n] DISK IDENTITY: %llu bytes, written %04u-%02u-%02u %02u:%02u:%02u. "
+                                     "This is the file that is loaded; the 'built' timestamp above is dllmain.obj's "
+                                     "compile time and goes stale on an incremental build.",
+                                     nb, (unsigned)lt.wYear, (unsigned)lt.wMonth, (unsigned)lt.wDay,
+                                     (unsigned)lt.wHour, (unsigned)lt.wMinute, (unsigned)lt.wSecond);
+                            mgpu::diag::info(dl);
+                        }
+                    }
+                }
+            }
+            // [R141q 2026-11-25] THE VECTOR CONTENT GAUGE, DECOUPLED AND CHEAPER ([R486n]).
+            // Before: the [R486] sample copied the whole lane region (15,124,488 B at 2562x1441) to read
+            // a decimated 1/8 of it, every 30 frames - ~21 MB/s of readback for 461k texels - and its
+            // enable condition STARTED with mvecsel::on(), so a run with MVecFunnel=0 produced no [R486]
+            // at all. That silence read as "nothing to measure". Now: a centred 256x256 window (262,144 B,
+            // 57x less), its own key MVecProbeEvery (default 301, odd so it does not alias against the
+            // 2-frame fresh/carried alternation), and it no longer looks at the sieve's switch at all.
+            mgpu::diag::info("[MGPU][R141q] VECTOR CONTENT GAUGE: [R486] reads a centred 256x256 window of the "
+                             "lane, every MVecProbeEvery frames (default 301, 0 = off), and runs whether the "
+                             "sieve (MVecFunnel) is on or off. The line now ends with win=256x256@x,y of WxH "
+                             "(every N frames). Log-only.");
+            // [R141r 2026-11-25] THE UNIT VERDICT IS RELATIVE TO THE BOUND SCALE ([DF-17]).
+            // First non-DLSS lane we ever fed the sieve was the FSR one (MVecFunnel=1, no vector
+            // contract): the lane carried a UV field and the bridge had already bound MVecScale=(2880,1620),
+            // but the sieve judged the unit in isolation and answered "fraction-unit, no motion for the
+            // model" then pick=0x0 - i.e. it would have refused a correct field. A FRAC verdict is only
+            // "no motion" while the consumer is told scale 1. Now the [R486d] MV PICK line prints
+            // scale=X,Y and which reading was applied, so the next run can prove the fix took effect.
+            mgpu::diag::info("[MGPU][R141r] VECTOR UNIT vs BOUND SCALE: the sieve's unit term is now relative to "
+                             "the MVecScale that will be handed to the consumer - a fraction-unit field with a "
+                             "frame-size scale bound scores as usable (UV x extent = pixels), and only a "
+                             "fraction field under scale 1 is 'no motion'. [R486d] MV PICK prints scale= and the "
+                             "reading it used. Read-only: nothing about delivery changed.");
+            // [R141b 2026-11-23] The one-line identity of this build's keep fix. The 0.5.1 tree
+            // refreshes tex_mvec_keep when `fg_act || fg::on() || xess tap`; this tree had only
+            // `fg_act`, which is the author's fgmap and is false on the FgOurs path. Measured
+            // 2026-11-23 19:15: [R341] generated 795/3000, skipped no vectors/depth 1345,
+            // [R78] missing 1346 - the keep texture stayed NULL. This line proves the port is in
+            // the binary that produced the run.
+            mgpu::diag::info("[MGPU][R141b] KEEP FIX: tex_mvec_keep is refreshed when EITHER the author's "
+                             "fgmap (fg_act) OR our frame generation (fgx::on) owns the presents - the 0.5.1 "
+                             "DF-8/DF-26 condition, ported 2026-11-23. Without it the FgOurs path hands every "
+                             "generated frame no vectors ([R341] skipped no vectors/depth climbs).");
+            // [R141c 2026-11-23] The other two ported pieces in the same build:
+            //  (a) the NR keep branch is `(fg_act || fgx::on())` - 0.5.1 nc-051:29239; without it the
+            //      NR never binds the keep on the FgOurs path, whatever the keep refresh does.
+            //  (b) [R71b] census override latch - the census ranks and logs but cannot publish over a
+            //      live contract, so [R71] TRANSPORT SOURCE == [R139b] declared contract.
+            //  (c) [R78] carries the 0.5.1 keep accounting: bound-fresh/bound-keep/keep-age 1/2/3+.
+            mgpu::diag::info("[MGPU][R141c] KEEP BIND + CENSUS LATCH: NR keep is `(fg_act || fgx::on())`; "
+                             "[R71b] makes the live contract the only published TRANSPORT SOURCE ([R71] must equal "
+                             "[R139b]); [R78] now reports bound-fresh/bound-keep/keep-age 1/2/3+.");
+            // [R141d 2026-11-23] The gauge of this build, read-only:
+            //  [R71b] names the census pick and says which MVecProbeIndex reads its content with [R75].
+            mgpu::diag::info("[MGPU][R141d] GAUGES: [R71b] names the "
+                             "census pick - read its content with [R75] and MVecProbeIndex=1..7 (#0 is the RTV top).");
+            // [R141e 2026-11-23] Log-only parity with the 0.5.1 [R486] so the carry question is measurable:
+            // the 0.5.1 samples every 30th frame with fresh=1/0 and prints frozen/run/fresh; this tree
+            // sampled only mvec_fresh frames (so fresh=0/carried was invisible) at every 60th, and the
+            // copy's slot was the current slot while the reported slot was produced_a % RING (next).
+            // Nothing in the delivery path changes.
+            mgpu::diag::info("[MGPU][R141e] [R486] C2 PARITY: samples EVERY 30th frame (not only mvec_fresh), "
+                             "prints frozen=/run=/fresh= exactly like the 0.5.1 [R486]. Log-only.");
+
+            // [R141f 2026-11-23] The unpack route split, next to [R78] every 300 frames: the copy-queue
+            // site (r331_mvec_in_slot on the r338 latched pair), whether that pair differs from (slot,f),
+            // and the inline evaluate site (use_cq / r331_mvec_bound). Read-only counters.
+            mgpu::diag::info("[MGPU][R141f] UNPACK ROUTE COUNTERS: [R78u] cq calls/r331-true/r338-diff + "
+                             "inline calls/use_cq/mvec-here next to [R78]. Log-only; splits why [R78] "
+                             "unpacked stays low while copies is full.");
+            // [R141g 2026-11-23] StopReset=1: the first [R486] C2 sample that says at_rest after one that
+            // did not arms ONE DLSSNR.Reset on the next pass-0 evaluate ([R826] names it). Diagnostic for
+            // the "error accumulates over the motion and decays after it" reading of the transition.
+            // Absent/0: no reset is ever armed and the delivery path is byte-identical.
+            mgpu::diag::info("[MGPU][R141g] STOP RESET: key StopReset=1 arms one DLSSNR.Reset on the first "
+                             "evaluate after the lane goes still ([R826]). Diagnostic, off by default.");
+            // [R141h 2026-11-24] DepthCarry ported from 0.5.1 (DF-11, 2026-11-21). Off by default; the key
+            // substitutes the last DECLARED depth for the tap's on frames with no fresh declaration, so the
+            // delivered depth is one convention per stream. [R809c] counts kept/used/stale.
+            mgpu::diag::info("[MGPU][R141h] DEPTH CARRY: key DepthCarry=1 substitutes the last DECLARED depth for "
+                             "the tap's on frames with no fresh declaration ([R809c]). 0.5.1 DF-11 parity, off "
+                             "by default.");
+            // [R141k 2026-11-24] The keep's three degrees of freedom as keys, and the finding that
+            // motivated them: at NRFrameFilter=0 with our own frame generation off, BOTH halves of the
+            // keep sit behind `(fg_act || fgx::on())`, so the game's generated presents were handed NO
+            // vectors - the keep was never actually exercised in that configuration, and "keep vs no
+            // vector" had never been compared there.
+            mgpu::diag::info("[MGPU][R141k] KEEP FRACS: FreshFrac / KeepFrac / KeepBind / KeepCarry / VecLive. "
+                             "fresh and keep multiply the mv_k handed to the model (signed, so a negative value "
+                             "tests the other side of the interval); KeepBind=0 hands a frame with no fresh "
+                             "field NO vectors; KeepCarry=1 carries the last good field whoever owns the "
+                             "presents; VecLive=1 re-reads the four from mgpu.ini every 120 frames ([R78k] "
+                             "names each change). Defaults 1.0 / 1.0 / 1 / 0 reproduce the previous build "
+                             "byte for byte.");
+            // [R141p 2026-11-25] S1: the depth side's two missing gauges and the sieve's wiring, all read-only.
+            // Written down here because the three things it adds answer three different questions and a reader
+            // must be able to tell which build they came from:
+            //   [R811b] what the DELIVERED depth texture contains, by convention (tap / declared / carried);
+            //   [R801]  the four-layer net's verdict, and the count that says whether the game alternates two
+            //           depth handles of one shape;
+            //   [R376b] which door refused a depth copy, replacing a three-way lump with per-door counters.
+            // None of them changes a frame: the funnel is armed with DepthFollowContract=1, so it returns the
+            // handle the game declared, and a different handle is refused rather than used.
+            mgpu::diag::info("[MGPU][R141p] S1 DEPTH GAUGES: [R811b] 256x256 of the DEPTH TEXTURE THE CONSUMER IS "
+                             "HANDED (after DepthCarry), every DepthProbeEvery-th frame from f>600 (0 = the control "
+                             "arm, no sample at all), bucketed tap/declared/carried; "
+                             "[R801] the 0.5.1 depth funnel wired back at the evaluate/tag/FSR door with "
+                             "DepthFollowContract=1 (returns the declaration, refuses a substitute); [R376b] depth "
+                             "refusals split by door. Log-only: no frame is changed.");
         }
         reshade::register_event<reshade::addon_event::init_device>(on_init_device);
         reshade::register_event<reshade::addon_event::init_swapchain>(on_init_swapchain);
+        mgpu::fsr2core::register_events(mgpu::fsr2profile::pick());   // M1: before the game creates its pipelines (keys read here, once). S3: FfxProfile picks the data.
         // PanelOverPicture (N01950): reads its key once and registers its
         // reshade_overlay event only when PanelOverPicture=1 (live_panel.cpp).
         mgpu::live_panel::attach(hModule);
@@ -4646,6 +4950,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // same thread the probe's own register_event calls belong on anyway.
 #if defined(MGPU_HAVE_IMGUI)
         reshade::register_overlay("MGPU Bridge", draw_mgpu_overlay);
+        // [UI 2026-12-06] the framework's tab, a SIBLING of the one above (the user asked for it to sit
+        // next to it). Same API, its own callback; the configuration row that used to hide the feature
+        // behind a checkbox is gone with the framework's overlay.
         reshade::log::message(reshade::log::level::info,
             "[MGPU][P6.4] overlay panel registered - open the ReShade overlay (Home) over the "
             "BRIDGE window to get passes, the neural on/off and the intensity sliders. The "
@@ -4710,6 +5017,12 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
                              "DllMain, because ReShade does not always raise destroy_device "
                              "and an unclosed session poisons the next launch.");
             mgpu::gpu1::stream_shutdown();
+            // XeSS-FG tail. [GUIDE 2026-12-01] THIS USED TO RUN HERE, BEFORE worker::stop(), AND THAT WAS THE BUG:
+            // on the FreeLibrary path the bridge thread is still live (see the note above), and handover_disarm()
+            // ends in FreeLibrary(libxess_fg) - i.e. we unmapped the DLL that thread's Present/tag calls live in.
+            // The guide's own shutdown order (L1070-1074) puts "no longer being used" first; on this path that
+            // means the presenting thread has to be stopped first, so the two calls moved below worker::stop().
+            // They are idempotent: the ordered teardown in gpu1::shutdown() already did both when it ran.
         }
 #if defined(MGPU_HAVE_IMGUI)
         reshade::unregister_overlay("MGPU Bridge", draw_mgpu_overlay);
@@ -4719,6 +5032,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // and DllMain is single-threaded with respect to ReShade's dispatch.
         mgpu::probe::shutdown();
         mgpu::worker::stop();
+        // [GUIDE 2026-12-01] NOW the XeSS-FG tail, after the presenting thread has actually left. Reaching this line
+        // means no thread can be inside the proxy chain any more, which is what L1070-1074 asks for before a destroy.
+        mgpu::xess_fg::release();
+        mgpu::xess_fg::handover_disarm();
         // R101c: PUT THE IMPORT SLOTS BACK BEFORE THIS DLL GOES AWAY.
         // ~150 modules hold pointers into this image. Unloading without
         // restoring them leaves every one of those slots aimed at unmapped
@@ -4728,6 +5045,8 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // Discovery=1 installed them.
         mgpu::discovery::uninstall();
         mgpu::altffx::uninstall();   // R381: the FSR DLL's two entries get their bytes back (nothing unless the hook is live)
+        mgpu::altfsr2::uninstall();  // F2: the legacy FSR2 entries go back (nothing unless the hook is live)
+        mgpu::fsr2core::shutdown();  // M1: the pass anchor's events (nothing unless FfxPassProbe=1)
         mgpu::slcam::uninstall();    // R379: the slSetConstants slots go back (nothing unless the tap is installed)
         mgpu::altngx::uninstall();   // R377: the three entries of _nvngx.dll get their bytes back (nothing unless the hook is live)
         mgpu::calibrator::uninstall();

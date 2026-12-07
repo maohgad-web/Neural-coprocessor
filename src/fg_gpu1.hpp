@@ -100,6 +100,16 @@ void ahead_take(ID3D12CommandQueue *queue, ID3D12Resource *mvec, ID3D12Resource 
 // its frames on. One relaxed load with the key absent; never a wait.
 void game_present_mark();
 
+// [GUIDE A1 2026-12-03] FgCutReset=1. The title's own history reset - the Reset its SCENE feature declares when the
+// temporal history is invalid (a cut, a teleport, a resolution change; calibrator.hpp's table::reset, read by
+// calibrator::capture) - is merged into DLSSG.Reset. Guide line L1054: DLSS-G's own scene-change detector "annotates
+// the reset flag", and it can only do that from a camera that moves; ours is a constant (fg_gpu1.cpp's identity axes),
+// so a cut reaches the generator only if the title says so. `cut_declared` is called by the bridge thread once per
+// evaluated frame, before record(); only a rising edge counts, so a title that holds Reset high for many frames
+// causes ONE reset, not one per frame. Absent key: cut_reset_on() is one relaxed load and nothing is recorded.
+bool cut_reset_on();
+void cut_declared(bool reset_declared);
+
 // Bridge thread, where present_frame would be called. True: the module presents this
 // frame (the caller must NOT call present_frame). False: the caller presents as today.
 bool handoff(float r, float g, float b);
@@ -115,6 +125,18 @@ void stop();
 // ui_set returns the value now in use (FGFill: the file's own 1 or 2 when switched on), which is what the panel writes.
 int ui_get(int what);
 int ui_set(int what, int value);
+// [HUD 2026-11-28] the during-play frame-rate readout (fg_hud.hpp) - the same live switch fg_ours has.
+void ui_set_hud(bool on);
+bool ui_hud();
+// [HOT 2026-11-28] live generation on/off, the author's module's counterpart of fg_ours::ui_set_enabled.
+// Off: real frames keep being presented, no Evaluate; on again resets the pair history. No re-arm.
+void ui_set_enabled(bool on);
+bool ui_enabled();
+// [GROW 2026-11-28] live multiplier request (2..4). Textures are grown on demand by record().
+void ui_set_mult(unsigned n);
+// [LIVEMULT 2026-11-28] the multiplier in use (frames shown per source frame, 2/3/4), for the
+// panel's selected row. request, not proof: record() prints the multiplier it actually evaluates.
+int ui_mult();
 // R399 (FGAhead): what = 6 in ui_get / ui_set (on = the file's own 1 or 2).
 // R400: what = 7 FGSkipJump, 8 FGGameClock (on = the file's own value; 3 and 1 when the file never said).
 // R401: what = 9 FGPhase (on = the file's own 67 or 75; 75 when the file never said).

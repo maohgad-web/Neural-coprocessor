@@ -240,7 +240,7 @@ namespace
     unsigned g_pin_fmt = 0, g_pin_w = 0, g_pin_h = 0, g_pin_levels = 0, g_pin_dec = 0, g_pin_chan = 0, g_pin_pxk = 0;
     unsigned g_pin_lists = 0;                   // lists built without a match (gives up at PIN_LISTS)
     const unsigned PIN_LISTS = 20u;             // 20 lists x 30 frames
-    struct sw_cand { unsigned long long h; unsigned w, hh, fmt; bool rt; unsigned levels, layers; };   // R308: levels, layers
+    struct sw_cand { unsigned long long h; unsigned w, hh, fmt; bool rt; unsigned levels, layers; unsigned long long wr, rd; };   // R308: levels, layers; [N2-e] wr/rd
     struct sw_combo { unsigned cand, dec, chan, pxk; };   // dec 0 raw 1 centred; chan 0 xy 1 zw; pxk 1 = scaled by scene/buffer size
     const unsigned SW_CAND_MAX = 48, SW_COMBO_MAX = 256;   // R308: 24 / 128 before - every format now
     // R308: admission refusals in the sweep, said once per pass (on_init_resource, any thread).
@@ -650,8 +650,12 @@ namespace
     {
         sw_cand c[SW_CAND_MAX]; unsigned n = 0;
         // R308: the band buffers written but NOT in the list, for the pass line.
+        // [N2-d 2026-11-25] TOP 16 BY WRITES, NOT THE FIRST 16 IN TABLE ORDER. Measured 22:39: the line printed
+        // the first twelve rows of a 176-entry table, so the buffers that are written every frame (the only ones
+        // that can be the velocity field) were almost never in it - the one line whose job is "what did the
+        // census see" systematically showed the least interesting rows. Keep the sixteen most-written instead.
         struct sw_out { unsigned long long h, wr, rd, streak; unsigned w, hh, fmt, levels; };
-        sw_out o[12]; unsigned no = 0, no_all = 0;
+        sw_out o[16]; unsigned no = 0, no_all = 0;
         {
             std::lock_guard<std::mutex> lk(g_cs);
             for (unsigned i = 0; i < g_cap; ++i)
@@ -659,12 +663,21 @@ namespace
                 const entry &e = g_t[i];
                 if (e.handle == 0 || e.died != 0) continue;
                 if (e.streak >= 10ull && (e.rt_srv + e.uav_srv) != 0ull && n < SW_CAND_MAX)
-                { c[n++] = sw_cand{ e.handle, e.w, e.h, e.fmt, e.rt_srv >= e.uav_srv, e.levels, e.layers }; continue; }
+                { c[n++] = sw_cand{ e.handle, e.w, e.h, e.fmt, e.rt_srv >= e.uav_srv, e.levels, e.layers,
+                                    e.to_rt + e.to_uav, e.to_srv }; continue; }
                 if (e.to_rt + e.to_uav == 0ull) continue;   // never written: not a candidate
                 ++no_all;
-                if (no < 12u) o[no++] = sw_out{ e.handle, e.to_rt + e.to_uav, e.to_srv, e.streak, e.w, e.h, e.fmt, e.levels };
+                const sw_out cand{ e.handle, e.to_rt + e.to_uav, e.to_srv, e.streak, e.w, e.h, e.fmt, e.levels };
+                if (no < 16u) { o[no++] = cand; continue; }
+                unsigned mi = 0u;
+                for (unsigned k = 1u; k < 16u; ++k) if (o[k].wr < o[mi].wr) mi = k;
+                if (cand.wr > o[mi].wr) o[mi] = cand;
             }
         }
+        // most-written first, so the line reads as a ranking
+        for (unsigned a = 0; a < no; ++a)
+            for (unsigned b = a + 1u; b < no; ++b)
+                if (o[b].wr > o[a].wr) { const sw_out t = o[a]; o[a] = o[b]; o[b] = t; }
         if (n == 0) return false;
         // R308: two-channel first, then 16-bit four-channel, then the other four-channel formats;
         // largest first within each, then by format.
@@ -700,13 +713,14 @@ namespace
             const unsigned a1 = (a0 + 12u < n) ? a0 + 12u : n;
             int at = snprintf(l, sizeof l, "[MGPU][R308] SWEEP pass %u buffers %u-%u:", g_sw_pass + 1u, a0, a1 - 1u);
             for (unsigned a = a0; a < a1 && at > 0 && at < (int)sizeof l - 80; ++a)
-                at += snprintf(l + at, sizeof l - (size_t)at, " [%u] 0x%llx %ux%u fmt=%u %s mips=%u%s", a, g_sc[a].h, g_sc[a].w, g_sc[a].hh, g_sc[a].fmt,
-                               g_sc[a].rt ? "RT" : "UAV", g_sc[a].levels, g_sc[a].layers > 1u ? " array" : "");
+                at += snprintf(l + at, sizeof l - (size_t)at, " [%u] 0x%llx %ux%u fmt=%u %s mips=%u%s w/r=%llu/%llu", a, g_sc[a].h, g_sc[a].w, g_sc[a].hh, g_sc[a].fmt,
+                               g_sc[a].rt ? "RT" : "UAV", g_sc[a].levels, g_sc[a].layers > 1u ? " array" : "",
+                               g_sc[a].wr, g_sc[a].rd);
             mgpu::diag::info(l);
         }
         {
             int at = snprintf(l, sizeof l, "[MGPU][R308] SWEEP pass %u: %u band buffer(s) written but NOT in the list (not written and read every frame for 10 windows of 30 frames, or past the 48-buffer cap)%s",
-                              g_sw_pass + 1u, no_all, no_all ? ", first ones (writes / reads since birth, good windows):" : ".");
+                              g_sw_pass + 1u, no_all, no_all ? ", top 16 by writes (writes / reads since birth, good windows):" : ".");
             for (unsigned i = 0; i < no && at > 0 && at < (int)sizeof l - 100; ++i)
                 at += snprintf(l + at, sizeof l - (size_t)at, " 0x%llx %ux%u fmt=%u mips=%u %llu/%llu %llu", o[i].h, o[i].w, o[i].hh, o[i].fmt, o[i].levels, o[i].wr, o[i].rd, o[i].streak);
             if (at > 0 && at < (int)sizeof l - 120)
@@ -1276,8 +1290,14 @@ void on_finish_effects(void *reshade_command_list, void *reshade_command_queue)
     // ZEROED once, so GPU 1 does not keep applying the last real motion to a picture
     // that changes without it. The first real write after that extracts as usual.
     const bool staged = (g_staged_frame.load(std::memory_order_acquire) == f - 1 || g_staged_frame.load(std::memory_order_acquire) == f);
-    if (!staged && g_zeroed) return;
-    const bool zero_pass = !staged;
+    // [N2-e 2026-11-25] WITH THE SWEEP ON, A FRAME WITHOUT A COPY KEEPS THE LAST FIELD.
+    // Measured 22:52 (setting #19): 36 copies in 238 frames - 15%. The author's rule below zeroes the target on
+    // the first frame without a copy, so the model saw real motion on one frame in six and zeros on the other
+    // five; at slow camera movement that alternation is the flicker. The sweep's question is "does this field
+    // explain the motion", and it cannot be answered while seven frames in eight are forced to no-motion. The
+    // zero-once rule is untouched outside the sweep (and the sweep is a test mode by definition).
+    if (!staged && (g_zeroed || g_sweep)) return;
+    const bool zero_pass = !staged && !g_sweep;
 
     // ---- our list: staging -> target (x,y), on the game's queue ----
     ID3D12CommandQueue *gq = reinterpret_cast<ID3D12CommandQueue *>(static_cast<uintptr_t>(q->get_native()));
