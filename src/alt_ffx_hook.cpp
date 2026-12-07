@@ -4,6 +4,7 @@
 #include <d3d12.h>
 #include <intrin.h>
 #include <atomic>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,31 +50,48 @@ std::atomic<bool> g_live{false};
 // indistinguishable from a gate that never ran.
 std::atomic<bool> g_mask_test{false};
 
-// One bounded read of mgpu.ini's value for `name`, as an integer. The pre-F1 function only knew "FfxHook is
-// 1"; F1 needs a second key, so the file walk is shared rather than copied.
-int ini_int(const char *name, int dflt)
+// One bounded read of mgpu.ini's value TEXT for `name`. The int and float readers share it, so there is still
+// exactly one place that walks the file (F1's reason for sharing it was I/O on the render thread; the lens keys
+// below are read once, but the rule is the rule).
+bool ini_text(const char *name, char *out, size_t cap)
 {
     static const int anchor = 0;
     HMODULE hm = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-                            reinterpret_cast<LPCWSTR>(&anchor), &hm)) return dflt;
+                            reinterpret_cast<LPCWSTR>(&anchor), &hm)) return false;
     wchar_t mod[MAX_PATH];
     const DWORD len = GetModuleFileNameW(hm, mod, MAX_PATH);
-    if (len == 0 || len >= MAX_PATH) return dflt;
+    if (len == 0 || len >= MAX_PATH) return false;
     wchar_t *slash = wcsrchr(mod, L'\\');
-    if (slash == nullptr) return dflt;
+    if (slash == nullptr) return false;
     slash[1] = L'\0';
     wchar_t path[MAX_PATH];
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", mod);
     FILE *f = nullptr;
-    if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return dflt;
+    if (_wfopen_s(&f, path, L"rb") != 0 || f == nullptr) return false;
     std::vector<char> buf(mgpu::config::MAX_BYTES + 2u, '\0');
     const size_t got = fread(buf.data(), 1, mgpu::config::MAX_BYTES + 1u, f);
     fclose(f);
-    if (got > mgpu::config::MAX_BYTES) return dflt;
+    if (got > mgpu::config::MAX_BYTES) return false;
     buf[got] = '\0';
     const char *v = mgpu::config::find(buf.data(), got, name);
-    return v != nullptr ? atoi(v) : dflt;
+    if (v == nullptr || cap == 0u) return false;
+    size_t i = 0;
+    for (; v[i] != '\0' && v[i] != '\r' && v[i] != '\n' && i + 1u < cap; ++i) out[i] = v[i];
+    out[i] = '\0';
+    return true;
+}
+
+int ini_int(const char *name, int dflt)
+{
+    char b[64];
+    return ini_text(name, b, sizeof b) ? atoi(b) : dflt;
+}
+
+float ini_float(const char *name, float dflt)
+{
+    char b[64];
+    return ini_text(name, b, sizeof b) ? (float)atof(b) : dflt;
 }
 
 bool key_is_one() { return ini_int("FfxHook", 0) == 1; }
@@ -435,6 +453,111 @@ void say_unknown(const up_fields &f, mgpu::altffx::desc_check_id id, bool inject
     if (injected) mgpu::diag::warn(l); else mgpu::diag::error(l);
 }
 
+// ---- [LENS 2026-12-08] THE CAMERA THE TITLE ALREADY STATES, WIRED TO THE CONSUMER THAT WAS WAITING FOR IT ----
+//
+// The FFX descriptor carries cameraNear / cameraFar / cameraFovAngleVertical: the exact three scalars a frame
+// generator needs, and the exact three OptiScaler forwards as "FSR.cameraNear / FSR.cameraFar /
+// FSR.cameraFovAngleVertical" (inputs/FfxApi_Dx12.cpp). This route has parsed them since A1 and dropped them on
+// the floor. Measured on KCD2 2026-12-07 23:29:16, with the descriptor in hand, the consumer's own line read
+//     feed f=625 ... view=identity(no-camera) proj=identity(no-camera) | cam=absent
+// i.e. frame generation was interpolating with no projection at all. That is what this publishes.
+//
+// The publisher and the consumer are NOT new: calibrator::publish_camera_external and gpu1_context's
+// cam_build_proj (XMMatrixPerspectiveFovLH with the reference's inverted-depth near/far swap) are the same pair
+// the legacy FSR2 route uses. This file computes no matrix and invents no number; it forwards four scalars.
+//
+// SAME KEY, SAME DEFAULT, SAME REASON AS THE LEGACY ROUTE - FsrPublishLens, off by default. The 2026-12-06
+// rollback that made it off was about a projection built from CONFIGURED near/far, two guessed numbers, which
+// ended three runs in DXGI_ERROR_DEVICE_HUNG during the arm. Here the rule is narrower than the legacy route's:
+//   - near/far: the title's own pair when both are usable, else FsrCameraNear/Far, and 0 means NOT STATED;
+//   - fov:      the title's when it is a plausible vertical fov, else FsrVerticalFov, else FsrHorizontalFov
+//               through the frame's own aspect - and NOTHING after that.
+// The legacy route ends its fov chain at "the reference's 60 degrees" because OptiScaler does; this one does not.
+// A default fov is the same class of guess as a default near plane, and the consumer cannot tell the difference.
+// With nothing stated and nothing configured, this publishes nothing and the feed line keeps saying cam=absent -
+// which is an honest absence, not a silent 60 degrees.
+//
+// What is printed unconditionally (key or no key) is WHAT THE TITLE STATED. That is a measurement, and it is the
+// only way to answer "does this title's descriptor actually carry a camera" without arming anything.
+void publish_lens(const up_fields &f, unsigned rw, unsigned rh, bool may_publish)
+{
+    static const bool lens_on = (ini_int("FsrPublishLens", 0) == 1);
+    static const bool use_inputs = (ini_int("FsrUseFsrInputValues", 1) != 0);
+    static const float cfg_near = ini_float("FsrCameraNear", 0.0f);     // 0 = NOT STATED, not a guess
+    static const float cfg_far = ini_float("FsrCameraFar", 0.0f);
+    static const float cfg_vfov_deg = ini_float("FsrVerticalFov", 0.0f);
+    static const float cfg_hfov_deg = ini_float("FsrHorizontalFov", 0.0f);
+
+    float lens_near = 0.0f, lens_far = 0.0f, lens_fov = 0.0f;
+    const char *nf_src = "nothing stated";
+    const char *fov_src = "nothing stated";
+
+    if (use_inputs && f.cam_near > 0.0f && f.cam_far > f.cam_near)
+    {
+        lens_near = f.cam_near; lens_far = f.cam_far; nf_src = "the title";
+    }
+    else if (cfg_near > 0.0f && cfg_far > cfg_near)
+    {
+        lens_near = cfg_near; lens_far = cfg_far; nf_src = "FsrCameraNear/Far";
+    }
+
+    if (use_inputs && f.cam_fov_vertical > 0.01f && f.cam_fov_vertical < 3.2f)
+    {
+        lens_fov = f.cam_fov_vertical; fov_src = "the title";
+    }
+    else if (cfg_vfov_deg > 0.0f)
+    {
+        lens_fov = cfg_vfov_deg * 0.0174532925f; fov_src = "FsrVerticalFov";
+    }
+    else if (cfg_hfov_deg > 0.0f && rw != 0u && rh != 0u)
+    {
+        const float h = cfg_hfov_deg * 0.0174532925f;
+        lens_fov = 2.0f * atanf(tanf(h * 0.5f) / ((float)rw / (float)rh));
+        fov_src = "FsrHorizontalFov (through the frame's aspect)";
+    }
+
+    const bool complete = lens_near > 0.0f && lens_far > lens_near && lens_fov > 0.01f && rw != 0u && rh != 0u;
+
+    static std::atomic<bool> said_decl{false};
+    if (!said_decl.exchange(true))
+    {
+        char l[620];
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] FSR LENS DECLARED at the title's upscale call: near=%.4f far=%.4f fovY=%.4f rad (%.2f deg), "
+                 "render %ux%u | usable=%s (near/far from %s, fov from %s) | FsrPublishLens=%d. This is what the "
+                 "descriptor states - printed whether or not the key lets it be published.",
+                 (double)f.cam_near, (double)f.cam_far, (double)f.cam_fov_vertical,
+                 (double)f.cam_fov_vertical * 57.29577951, rw, rh, complete ? "yes" : "NO", nf_src, fov_src,
+                 lens_on ? 1 : 0);
+        mgpu::diag::info(l);
+    }
+
+    if (!may_publish || !lens_on || !complete) return;
+
+    mgpu::calibrator::cam c{};
+    c.near_v = lens_near;
+    c.far_v = lens_far;
+    c.vfov = lens_fov;
+    c.aspect = static_cast<float>(rw) / static_cast<float>(rh);
+    c.lens_ok = true;
+    c.basis_ok = false;   // no view basis here, and the consumer only needs one for the VIEW
+    c.w2v_ok = false;
+    c.v2c_ok = false;
+    c.src = 3u;           // 3 = stated by the upscaler's own call (the legacy FSR2 route's source too)
+    if (!mgpu::calibrator::publish_camera_external(c)) return;
+
+    static std::atomic<bool> said_pub{false};
+    if (!said_pub.exchange(true))
+    {
+        char l[420];
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] FSR LENS PUBLISHED (FsrPublishLens=1): near=%.4f far=%.4f vfovY=%.4f rad aspect=%.4f, "
+                 "src=3. The frame generator's cam_build_proj reads these; nothing here is derived or defaulted.",
+                 (double)c.near_v, (double)c.far_v, (double)c.vfov, (double)c.aspect);
+        mgpu::diag::info(l);
+    }
+}
+
 // [N1-b 2026-11-25] THE ONE-WRITER RULE COUNTS SCENE WRITERS, NOT THE FRAME GENERATOR.
 //
 // Measured 2026-11-25 22:00 (FSR upscaling + the game's own frame generation, both on): ffxDispatch and the
@@ -488,6 +611,9 @@ void on_upscale(const up_fields &f)
     // The formats line comes first: it is the evidence the guard's whitelist is written against, and it must
     // print on the frames the guard refuses too.
     say_formats(f);
+    // [LENS 2026-12-08] the measurement half, before the guard: what the title stated about its camera is a
+    // property of the descriptor, and the answer must be readable even on a frame the guard refuses.
+    publish_lens(f, rw, rh, false);
     {
         const bool inject = g_desc_test.load(std::memory_order_relaxed) != 0;
         const mgpu::altffx::desc_fields d = to_desc_fields(f, uw, uh);
@@ -524,6 +650,10 @@ void on_upscale(const up_fields &f)
         if (t_ok) g_n_mask_bound.fetch_add(1ull, std::memory_order_relaxed);
         else g_n_mask_rejected.fetch_add(1ull, std::memory_order_relaxed);
     }
+
+    // [LENS 2026-12-08] the effect half, after the guard: only a descriptor we could name gets to hand the frame
+    // generator a projection, and only when FsrPublishLens=1 asked for one.
+    publish_lens(f, rw, rh, true);
 
     mgpu::calibrator::table t{};
     t.color = color; t.depth = depth; t.mvec = mvec; t.output = output;
