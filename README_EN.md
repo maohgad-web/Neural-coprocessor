@@ -43,6 +43,7 @@
 | KCD2 (FFX API) | `dispatch=710 upscale=710 published=710 desc-bad=0`, `[R63] 902/901`, `[R78] copies=902`, `[XFG] framesPresented=2 genResult=0`, `DEVICE_HUNG 0` | ✅ zero UNKNOWN lines |
 | KCD2 (`FfxDescTest=1`) | one `check=injected` line, `published=0`, `desc-bad=2276`, consumers still 100%, `DEVICE_HUNG 0` | ✅ injection proven |
 | RE4 (pass chain) | `[R381o] REPLACE accumulate #600`, `[R63] f=601 valid=601`, `[R78] copies=601`, `[XFG] framesPresented=5 genResult=0` | ✅ unaffected |
+| DI2 (pass chain, legacy FSR2) | binary swapped, ini untouched (`FfxBackend=0`): `[R381] no FidelityFX API DLL is loaded yet`, `[R381f] HOOK LIVE via exe export`, `[R63] f=2701 valid=2701`, `[R78] copies=2548 missing=153`, `[R809c] kept=2542 stale=85`, `[XFG] presents=2400 framesPresented=5 genResult=0`, `DEVICE_HUNG 0` | ✅ (`[R63]`/`[XFG]` byte-identical to the 12-07 baseline; `[R78]` 94.3% vs 97.4%, different save/scene, not attributed) |
 
 > Full detail: `40_reports/RUN_20261208_FSR_universality_ZH.md` (version table, coverage matrix, corrections log).
 

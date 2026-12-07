@@ -27,8 +27,9 @@ FSR 4 与 FSR 3.1 **共用 FFX API 与同一个 432 字节 dispatch 布局**（�
 | KCD2（FFX API，正常局） | `UPSCALER VERSION: … sends no version descriptor … (1 pNext link)`、`UPSCALE CREATE: flags=0x9 maxRender=2560x1416 maxUpscale=3840x2124`、`dispatch=710 upscale=710 published=710 desc-bad=0`、`[R63] f=901 valid=902`、`[R78] copies=902`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` |
 | KCD2（`FfxDescTest=1`） | 恰好 1 条 `check=injected`、`published=0`、`desc-bad=2276`、`[R63] 1801`、`[R78] copies=1802`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` |
 | RE4（pass 链） | `[R381o] REPLACE accumulate #600`、`[R63] f=601 valid=601`、`[R78] copies=601 missing=0`、`[XFG] presents=600 framesPresented=5 genResult=0`、0 条 UNKNOWN |
+| DI2（pass 链，legacy FSR2） | 只换二进制、ini 不动（`FfxBackend=0`）：`[R381] no FidelityFX API DLL is loaded yet`、`[R381f] HOOK LIVE via exe export`、`[R63] f=2701 valid=2701`、`[R78] copies=2548 missing=153`、`[R809c] kept=2542 stale=85`、`[XFG] presents=2400 framesPresented=5 genResult=0`、`DEVICE_HUNG 0` |
 
-`DEVICE_HUNG: 0` 三局。DI2 本轮**未跑**（改动范围只在 FFX 路线，见 RUN 报告 §10 第 3 条）。
+`DEVICE_HUNG: 0` 四局。DI2 的 `[R63]`/`[XFG]` 与 12-07 基线逐字相同，`[R78]` 略低（94.3% vs 97.4%，不同存档/场景，未归因）。
 
 ## 2026-12-07 — REFramework 整合（A 段识别者；RE Engine 全系）
 

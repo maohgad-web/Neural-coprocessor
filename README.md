@@ -47,6 +47,7 @@
 | KCD2（FFX API） | `dispatch=710 upscale=710 published=710 desc-bad=0`、`[R63] 902/901`、`[R78] copies=902`、`[XFG] framesPresented=2 genResult=0`、`DEVICE_HUNG 0` | ✅ 0 条 UNKNOWN |
 | KCD2（`FfxDescTest=1`） | 1 条 `check=injected`、`published=0`、`desc-bad=2276`、其余消费端 100%、`DEVICE_HUNG 0` | ✅ 注入自证 |
 | RE4（pass 链） | `[R381o] REPLACE accumulate #600`、`[R63] f=601 valid=601`、`[R78] copies=601`、`[XFG] framesPresented=5 genResult=0` | ✅ 未受影响 |
+| DI2（pass 链，legacy FSR2） | 只换二进制、ini 不动（`FfxBackend=0`）：`[R381] no FidelityFX API DLL is loaded yet`、`[R381f] HOOK LIVE via exe export`、`[R63] f=2701 valid=2701`、`[R78] copies=2548 missing=153`、`[R809c] kept=2542 stale=85`、`[XFG] presents=2400 framesPresented=5 genResult=0`、`DEVICE_HUNG 0` | ✅（`[R63]`/`[XFG]` 与 12-07 基线逐字相同；`[R78]` 94.3% vs 97.4%，不同存档/场景，未归因） |
 
 > 详版：`40_reports/RUN_20261208_FSR_universality_ZH.md`（含版本表、覆盖矩阵、更正记录）。
 
