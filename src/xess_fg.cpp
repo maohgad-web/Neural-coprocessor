@@ -2255,7 +2255,11 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
                                  : (fd.cam_stale ? "identity(stale)" : (fd.cam_absent ? "identity(no-camera)" : "identity(mask)"));
             const char *view_src = fd.view ? "game"
                                  : (fd.cam_stale ? "identity(stale)" : (fd.cam_absent ? "identity(no-camera)" : "identity(mask)"));
-            const char *cam_src  = fd.cam_stale ? "stale" : (fd.cam_absent ? "absent" : "live");
+            // [F3 2026-12-08] `absent` used to cover two different states: no camera at all, and a lens-only
+            // statement (near/far/fov, no view basis). The second feeds a real projection, so printing `absent`
+            // next to `proj=derived` was a label that did not come from the site that chose the value.
+            const char *cam_src  = fd.cam_stale ? "stale"
+                                 : (fd.cam_absent ? (fd.cam_lens ? "lens(no view)" : "absent") : "live");
             snprintf(lf, sizeof lf, "[MGPU][XFG][HO] feed f=%llu mask=%u: jitter=%s(%g, %g) mvecScale=%s(%g, %g) "
                      "frameTime=%s(%g ms) period=%s up(%g) upraw(%g) tag(%g) upn(%llu) view=%s proj=%s | cam=%s reset=%s gap=%llu | fallback would be jitter(0, 0), "
                      "mvecScale(%g, %g), 0 ms, identity matrices.",

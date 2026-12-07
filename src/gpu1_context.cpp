@@ -688,6 +688,44 @@ bool vectors_contract()
 {
     return game_contract_seen() && g_r311_src.load(std::memory_order_relaxed) == 0;
 }
+// [R2 2026-12-08] A SESSION WITHOUT EVIDENCE MAY NOT CONCLUDE ABOUT THE TITLE.
+//
+// Two keys this file writes are claims about the TITLE that outlive the session: `MVecLearned=99` (bind the zero
+// field from the arm, "this title has no usable vectors") and `MVecExtractOff=1` (R280's virtual velocity target
+// is not this title's motion). Each of them can be reached on a session that never saw the title's own producer
+// publish anything at all: a fault-injection run (FfxDescTest=1 refuses every FSR frame), an arm that happened
+// before the title's FSR/DLSS context exists, or a machine where that context cannot exist.
+//
+// Measured cost of one such write (KCD2, 2026-12-07 23:30): a run whose every FFX frame was refused wrote
+// MVecLearned=99; the next FOUR launches then armed the vector lane synthetic 30-38 s before the title's FSR
+// context existed, and the frame generator never got a vector (it showed up as "ARM at the loading screen, no
+// frame generation"). One test arm, four poisoned launches.
+//
+// The test is EVIDENCE, not vendor: has any producer published a contract in this session? `game_contract_seen()`
+// is true once the game's NGX Init was seen OR the calibrator table holds anything (the FFX/legacy/RE routes all
+// publish there). It stays true for the session (the captures counter and the init latch are monotonic), so a
+// title whose contract arrives late is not penalised - only a session that never saw one is.
+//
+// The tap's own verdicts (MVecCandidate / MVecUnits / MVecSignX/Y / the positive MVecLearned=N) are exempt on
+// purpose: the tap exists FOR titles without a contract, and those keys describe how to READ a field, not
+// whether the title has one.
+static bool title_verdict_needs_a_contract(const char *tag, const char *keys)
+{
+    if (game_contract_seen()) return true;
+    static bool said = false;
+    if (!said)
+    {
+        said = true;
+        char l[460];
+        snprintf(l, sizeof l,
+                 "[MGPU][%s] NOT written: %s - no producer published a contract in this session, and a key in "
+                 "mgpu.ini is a claim about the TITLE that outlives the session. A test arm, or an arm that "
+                 "preceded the title's own context, is not evidence about the title (2026-12-07: one such run "
+                 "wrote MVecLearned=99 and four launches armed synthetic before the contract arrived).", tag, keys);
+        mgpu::diag::warn(l);
+    }
+    return false;
+}
 void set_mvec_extract_deciding(bool on) { g_mvec_x_deciding.store(on, std::memory_order_relaxed); }
 // R278b: the tap the learning turned on for this session (0 = none). dllmain reads it each frame.
 std::atomic<int> g_mvec_tap_live{0};
@@ -1899,6 +1937,12 @@ struct xfg_guides_t
     // printed without saying WHICH identity - the 05:07 arm showed a frozen matrix reported as `stated-t`,
     // and a label that does not come from the site that chose the value is worse than no label.
     std::atomic<bool> cam_stale{false}, cam_absent{true};   // absent until a fill proves otherwise: the first frame has no camera and must not claim "mask"
+    // [F3 2026-12-08] A LENS-ONLY CAMERA IS A CAMERA. cam_absent above is driven by the view BASIS alone, so a
+    // provider that states near/far/fov and no basis (the FidelityFX upscale call does exactly that, and on an
+    // AMD render card it is the ONLY camera there is) read `cam=absent` while its projection was being fed.
+    // Measured 2026-12-08 01:07 on KCD2: `proj=derived | cam=absent` on every feed line. This flag separates
+    // the two states for the log; nothing downstream branches on it.
+    std::atomic<bool> cam_lens{false};
 };
 xfg_guides_t g_xfg_guides;
 // ---- [PIPE 2c 2026-12-02] A PLAIN-VALUE COPY OF THE GUIDES FOR ONE FRAME ----
@@ -1926,7 +1970,7 @@ struct xfg_guides_snap
     bool have_table = false, mv_jittered = false, depth_inverted = false, is_hdr = false;
     float view[16] = {}, proj[16] = {};
     bool proj_stated = false, jit_from_matrix = false, view_ok = false, proj_ok = false;
-    bool cam_stale = false, cam_absent = true;
+    bool cam_stale = false, cam_absent = true, cam_lens = false;   // [F3] the last one: lens stated, no basis
     unsigned long long f = 0ull;
     bool valid = false;
 };
@@ -1960,6 +2004,7 @@ static void xfg_guides_capture(unsigned long long f)
     n.proj_ok = g_xfg_guides.proj_ok.load(std::memory_order_relaxed);
     n.cam_stale = g_xfg_guides.cam_stale.load(std::memory_order_relaxed);
     n.cam_absent = g_xfg_guides.cam_absent.load(std::memory_order_relaxed);
+    n.cam_lens = g_xfg_guides.cam_lens.load(std::memory_order_relaxed);   // [F3]
     n.f = f;
     n.valid = true;
 }
@@ -2028,7 +2073,7 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
         g_xfg_guides.proj_ok = false;
         g_xfg_guides.view_ok = false;
         // [SRC 2026-11-30] per-frame: absent unless this frame proves otherwise.
-        g_xfg_guides.cam_stale = false; g_xfg_guides.cam_absent = true;
+        g_xfg_guides.cam_stale = false; g_xfg_guides.cam_absent = true; g_xfg_guides.cam_lens = false;   // [F3]
         if ((fm & (4u | 16u)) != 0u)
         {
             mgpu::calibrator::cam cc{};
@@ -2067,6 +2112,11 @@ void xfg_note_depth(ID3D12Resource *d, D3D12_RESOURCE_STATES ds, unsigned long l
                         if (!(cc.view_to_clip[i] == cc.view_to_clip[i]) ||
                             cc.view_to_clip[i] > 1.0e30f || cc.view_to_clip[i] < -1.0e30f) ok16 = false;
                     g_xfg_guides.cam_absent = !ok16;
+                    // [F3 2026-12-08] the view basis is not the only thing a camera can be: a lens-only statement
+                    // (near/far/fov, no matrix - the FidelityFX upscale call, and the only camera an AMD render
+                    // card has) is a real camera for the projection. Recorded so the feed line stops printing
+                    // `cam=absent` next to `proj=derived`.
+                    g_xfg_guides.cam_lens = cc.lens_ok && !cc.v2c_ok && !cc.basis_ok;
                     if (ok16)
                     {
                         unsigned long long h = 1469598103934665603ull;
@@ -3303,7 +3353,7 @@ bool present_frame(float r, float g, float b)
             fd.depth_inverted = gs.depth_inverted;
             fd.is_hdr = gs.is_hdr;
             if (gs.proj_ok) { fd.proj = gs.proj; fd.proj_stated = gs.proj_stated; }
-            fd.cam_stale = gs.cam_stale; fd.cam_absent = gs.cam_absent;
+            fd.cam_stale = gs.cam_stale; fd.cam_absent = gs.cam_absent; fd.cam_lens = gs.cam_lens;   // [F3]
             if (gs.view_ok) fd.view = gs.view;
         }
         else
@@ -3316,7 +3366,7 @@ bool present_frame(float r, float g, float b)
         fd.depth_inverted = g_xfg_guides.depth_inverted;
         fd.is_hdr = g_xfg_guides.is_hdr;
         if (g_xfg_guides.proj_ok) { fd.proj = g_xfg_guides.proj; fd.proj_stated = g_xfg_guides.proj_stated; }
-        fd.cam_stale = g_xfg_guides.cam_stale; fd.cam_absent = g_xfg_guides.cam_absent;
+        fd.cam_stale = g_xfg_guides.cam_stale; fd.cam_absent = g_xfg_guides.cam_absent; fd.cam_lens = g_xfg_guides.cam_lens;   // [F3]
         if (g_xfg_guides.view_ok) fd.view = g_xfg_guides.view;
         }
         if ((s3_f % 600ull) == 1ull && fd.mask != 0u)
@@ -28793,9 +28843,20 @@ void stream_poll()
                         // R311e: the reject the virtual-target path never had. The picture moved (none >= 2) and the field
                         // R280 extracted was >= 90% no-motion samples: that source is not this game's motion. Six such
                         // probes running: R280 stands down (R311d's path), the zero field stays bound (r309_aside), and
-                        // the ini gets MVecTap=0 + MVecLearned=99 so the next launch binds zero from the arm and never
-                        // arms R280 - what 0.3.1's first launch ended with on a title like Far Cry 6, minus the strobe.
+                        // the ini gets MVecTap=0 + MVecExtractOff=1 so the next launch never arms R280 again.
                         // RE4's field is motion (edge means 0.63 at its window 16) and never reaches four.
+                        //
+                        // [A 2026-12-08] WHAT THIS DOES NOT WRITE, AND WHY. Until today this wrote MVecLearned=99 as
+                        // well. That key is read by the R309 gate at the FIRST pass through the arm path as "bind the
+                        // zero field from the arm" - a verdict about the TITLE - while this probe measured only OUR
+                        // extract. Measured cost of that confusion (KCD2, 2026-12-07 23:30): a fault-injection run
+                        // (FfxDescTest=1) suppressed the title's contract on purpose, so the extract ran on a contract
+                        // title, stood down here, and wrote 99; the next four launches armed synthetic 30-38 s before
+                        // the title's own FSR context existed and the frame generator never got a vector. The verdict
+                        // this probe actually reached is "R280's extract is not this title's motion", which is exactly
+                        // what MVecExtractOff means. Whether a title has vectors of its own is not answered here, so
+                        // it is not written here: MVec=3 stays, and the lane keeps holding for the title's own
+                        // declaration (that hold is what puts the arm on gameplay instead of the loading screen).
                         if (x_live && !sw_on && s.x_verdicts == 0u && cnt[0] > 1000ull && e[0] >= 5.0 && pout.nv != 0ull && s.x_edges_rec != 0u)   // none >= 5: the camera moved, not one character; x_edges_rec: the source was WRITTEN this frame (a video or a menu that does not write it is not scored - R280g's guard)
                         {
                             if (pout.zeros * 10ull >= pout.nv * 9ull) ++s.x_still_motion; else s.x_still_motion = 0u;   // >= 90% no-motion samples (FC6: 95.8-99.4%; RE4 in gameplay: 0.0%)
@@ -28803,12 +28864,21 @@ void stream_poll()
                             {
                                 g_mvec_x_stand_down.store(true, std::memory_order_relaxed);
                                 s.r309_aside = true;   // the zero field stays whatever the census picks next
-                                const bool w1 = ui_ini_write("MVecTap", 0), w2 = ui_ini_write("MVecLearned", 99);
-                                char xl[460];
+                                // [R2 2026-12-08] the write needs one observation of the title's own producer (see
+                                // title_verdict_needs_a_contract). Blocked, the keys stay as they were and the line says so.
+                                const bool allowed = title_verdict_needs_a_contract("R311e", "MVecTap=0 MVecExtractOff=1");
+                                const bool w1 = allowed && ui_ini_write("MVecTap", 0);
+                                const bool w2 = allowed && ui_ini_write("MVecExtractOff", 1);
+                                char xl[1000];
                                 snprintf(xl, sizeof xl, "[MGPU][R311e] R280's extract is NOT this game's motion: %u probes running read >= 90%% no-motion samples "
-                                                        "while the picture moved (none=%.3g this probe). R280 stands down for this session, the ZERO field stays bound, "
-                                                        "and mgpu.ini %s MVecTap=0 MVecLearned=99: the next launch binds the zero field from the arm and does not arm R280.",
-                                         s.x_still_motion, e[0], (w1 && w2) ? "is written with" : "could NOT be written with (writer failed)");
+                                                        "while the picture moved (none=%.3g this probe). R280 stands down for this session and the ZERO field stays bound. "
+                                                        "mgpu.ini %s MVecTap=0 MVecExtractOff=1: the next launch does not arm R280 again. MVecLearned=99 is "
+                                                        "deliberately NOT written - it is read at the arm as 'bind the zero field before the title's own "
+                                                        "contract can be observed', which this probe did not measure (see the note above R311e). A title that "
+                                                        "truly has no vectors of its own bounds the wait with MVecHoldD3D12= (R336), not with this key.",
+                                         s.x_still_motion, e[0],
+                                         !allowed ? "is NOT written (no contract was observed in this session)"
+                                                  : ((w1 && w2) ? "is written with" : "could NOT be written with (writer failed)"));
                                 mgpu::diag::warn(xl);
                             }
                         }
@@ -28963,10 +29033,21 @@ void stream_poll()
                         }
                         else
                         {
-                            (void)ui_ini_write("MVecTap", 0);
-                            (void)ui_ini_write("MVecLearned", 99);
-                            snprintf(rl, sizeof rl, "[MGPU][R278] no vector candidate passed on this title (%u eligible). The tap is off from the next launch: "
-                                                    "depth only. MVecLearned=99 keeps it closed.", en);
+                            // [R2 2026-12-08] closing the tap for future launches is a claim about the title; it
+                            // needs one observation of the title's own producer in this session.
+                            if (title_verdict_needs_a_contract("R278", "MVecTap=0 MVecLearned=99"))
+                            {
+                                (void)ui_ini_write("MVecTap", 0);
+                                (void)ui_ini_write("MVecLearned", 99);
+                                snprintf(rl, sizeof rl, "[MGPU][R278] no vector candidate passed on this title (%u eligible). The tap is off from the next launch: "
+                                                        "depth only. MVecLearned=99 keeps it closed.", en);
+                            }
+                            else
+                            {
+                                snprintf(rl, sizeof rl, "[MGPU][R278] no vector candidate passed on this title (%u eligible). NOTHING is written to mgpu.ini: "
+                                                        "no producer published a contract this session, and a session without evidence may not close the tap "
+                                                        "for future launches - the next launch tries again.", en);
+                            }
                         }
                         mgpu::diag::warn(rl);
                         s.cp_written = true;   // closes R258 for this session

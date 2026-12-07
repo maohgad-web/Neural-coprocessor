@@ -132,6 +132,11 @@ struct feed
     bool jit_from_matrix = false;     // the jitter came out of the projection, not from the declaration
     // [SRC 2026-11-30] why the matrices are identity when they are - set at the site that decides it.
     bool cam_stale = false, cam_absent = false;
+    // [F3 2026-12-08] cam_absent above is the VIEW basis's answer. A provider that states near/far/fov and no
+    // matrix has no basis (so cam_absent is true) and still gives the projection everything it needs - the
+    // FidelityFX upscale call is exactly that, and on an AMD render card it is the only camera there is.
+    // Log-only: no consumer branches on it.
+    bool cam_lens = false;
     const float *view = nullptr;      // 16, row-major, WITHOUT jitter
     float frame_ms = 0.0f;            // 0 = not measured
     unsigned mask = 0u;               // the XeFGFeed bits in effect (for the log line)
