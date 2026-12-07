@@ -2047,20 +2047,47 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
         float sx = legacy_sx, sy = legacy_sy;
         if ((fm & 2u) != 0u)
         {
+            // [MVEC 2026-12-06] THE PROVIDER'S SCALE IS A SIGNED DECLARATION (a DLSS NR provider says
+            // Y is -render/2 because its vector convention is Y-down). The XeFG guide's
+            // motionVectorScale is a MAGNITUDE in pixels: the Y sign lives in the vector DATA, not in
+            // the scale. Taking fabs here is the general rule, not an RE2 special case - a negative
+            // declared Y used to be rejected as "unusable" and silently fed as 1,1, which is exactly
+            // the 1/1476-scale field that made the RE4/DI2 (and this X3) picture jelly.
+            // [MVEC 2026-12-06 ARM] THE DECLARED SIGN IS FED, NOT ITS MAGNITUDE. The provider states a
+            // SIGNED scale ((w/2, -h/2) for this title) and that sign IS the Y conversion: the vector
+            // bytes we transport are the game's own and nothing in this file ever applied a flip, so
+            // fabs() here handed the provider a half-extent magnitude with no Y direction at all. This
+            // arm feeds the declaration as stated (sx = declared X, sy = declared Y, times the
+            // multiplier) and leaves the data untouched. REVERT = take fabsf() of both again.
+            const float dsx = (fd.mvscale != nullptr) ? fd.mvscale[0] : 0.0f;
+            const float dsy = (fd.mvscale != nullptr) ? fd.mvscale[1] : 0.0f;
+            const float ax = fabsf(dsx);
+            const float ay = fabsf(dsy);
             const bool fin = (fd.mvscale != nullptr) &&
-                             (fd.mvscale[0] == fd.mvscale[0]) && (fd.mvscale[1] == fd.mvscale[1]) &&
-                             (fd.mvscale[0] > 0.0f) && (fd.mvscale[1] > 0.0f) &&
-                             (fd.mvscale[0] < 1.0e6f) && (fd.mvscale[1] < 1.0e6f);
+                             (dsx == dsx) && (dsy == dsy) &&
+                             (ax > 0.0f) && (ay > 0.0f) && (ax < 1.0e6f) && (ay < 1.0e6f);
             if (!fin) mvs_case = 4u;
             else
             {
-                const float d1x = fabsf(fd.mvscale[0] - 1.0f), d1y = fabsf(fd.mvscale[1] - 1.0f);
-                const float dnx = fabsf(fd.mvscale[0] - (float)mvec_w) / (float)((mvec_w != 0u) ? mvec_w : 1u);
-                const float dny = fabsf(fd.mvscale[1] - (float)mvec_h) / (float)((mvec_h != 0u) ? mvec_h : 1u);
+                const float d1x = fabsf(ax - 1.0f), d1y = fabsf(ay - 1.0f);
+                const float dnx = fabsf(ax - (float)mvec_w) / (float)((mvec_w != 0u) ? mvec_w : 1u);
+                const float dny = fabsf(ay - (float)mvec_h) / (float)((mvec_h != 0u) ? mvec_h : 1u);
                 mvs_case = ((d1x <= 1.0e-4f) && (d1y <= 1.0e-4f)) ? 1u
                          : ((dnx <= 1.0e-3f) && (dny <= 1.0e-3f)) ? 2u : 3u;
-                sx = fd.mvscale[0] * mv_mul;
-                sy = fd.mvscale[1] * mv_mul;
+                sx = dsx * mv_mul;
+                sy = dsy * mv_mul;
+                static bool said_signed = false;
+                if (!said_signed)
+                {
+                    said_signed = true;
+                    char ls[320];
+                    snprintf(ls, sizeof ls,
+                             "[MGPU][XFG][HO] MVSCALE ARM: the declared SIGNED scale is fed as stated "
+                             "(%g, %g) x mul %g, case %u (magnitudes %g, %g). The data is the game's own "
+                             "bytes; revert = fabsf the declaration.",
+                             (double)dsx, (double)dsy, (double)mv_mul, mvs_case, (double)ax, (double)ay);
+                    diag::info(ls);
+                }
             }
         }
         cd.motionVectorScaleX = sx;

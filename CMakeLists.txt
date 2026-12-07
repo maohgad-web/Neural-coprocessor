@@ -76,6 +76,9 @@ add_library(mgpu_bridge SHARED
     src/alt_fsr2_hook.cpp         # F2 (2026-12-05): the LEGACY FSR2 API anchor (FfxFsr2Hook; off by default, UNTESTED). A stub unless SafetyHook was fetched
     src/aob_scan.cpp              # M3 (2026-12-05): the AOB rung's hex+wildcard scanner (used by alt_fsr2_hook.cpp)
     src/fsr2_core.cpp             # M1 (2026-12-05): the generic FSR2 pass anchor / contract publisher (FfxPassProbe; off by default)
+    src/taa_profile.cpp           # A2 (2026-12-06): the TAA-line data/selector (TaaProfile; off by default)
+    src/re_provider.cpp           # A3 (2026-12-06): the RE Engine provider contract adapter (src=5; exported)
+src/re_dlss.cpp               # TAA B (2026-12-06): the DLSS backend the TAA->DLSS adapter calls (exported; no caller yet)
     src/fsr2_dlss.cpp             # M6c (2026-12-06): DLSS SR behind the accumulate replacement point (FfxBackend=1; off by default). Vendor code, no vendor logic in fsr2_core.
     src/re4_profile.cpp           # M1: RE4's profile, PURE DATA (pass ids, cbFSR2 layout, chain slots, camera pass)
 src/di2_profile.cpp           # S3 (2026-12-06): DI2's profile, PURE DATA (one pass row; the title's API declares the frame)
@@ -430,3 +433,5 @@ if(MGPU_BUILD_TESTS)
     target_include_directories(mgpu_aob_scan_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
     add_test(NAME mgpu_aob_scan_test COMMAND mgpu_aob_scan_test)
 endif()
+
+

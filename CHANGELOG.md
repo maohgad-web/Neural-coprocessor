@@ -1,6 +1,32 @@
 # Changelog
 
-> 本条目只记 2026-12-05 的 HDR 改动。`pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset 等）见 README 的“我们和 0.6.0 的差别（完整版）”。
+> `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
+
+## 2026-12-07 — REFramework 整合（A 段识别者；RE Engine 全系）
+
+### 一句话
+
+**REFramework 编进游戏进程做 A 段识别**：每帧从 Scene render layer 发布 colour/depth/velocity（provider `src=5`，与 NGX/FFX/FSR2 并列），桥继续做 DLSS-NR 与 XeSS-FG。识别来自框架 SDK 而非每标题数据，**理论上支持所有 REFramework 适配的 RE Engine 游戏**；实测 RE2（纯 TAA）、RE4（FSR2）、KCD2（原生 DLSS + 24 位深度）、DI2（FSR2 2.2）。
+
+### 修复
+
+- **键盘被抢 / Alt+Tab 失效**：REFramework 的 `DInputHook` 对游戏键盘设备执行 `Unacquire → SetCooperativeLevel(FOREGROUND) → Acquire`；保留钩子、移除副作用，`WindowsMessageHook` 不再安装，ImGui 帧不再启动。
+- **神经画面被游戏窗口盖住**：`DispFollow=0` 时桥窗口只在创建时 topmost 一次；公共键 `DispFollow=1`。
+- **arm 时机**：桥的启发式（600 帧 + 3 s 静默）改为框架在第一帧 gameplay 调 `mgpu_re_arm_now()`。
+- **`MVecScale` 符号**：`xess_fg.cpp` 去掉 `fabs`，声明值带符号透传（RE2 的 `-830.5` 不再被翻成正值）。
+- **框架菜单退休**：启动即关（`MenuKey_V2=-1`），ReShade 面板只剩 `MGPU Bridge` 页签。
+- **24 位深度**（`src/depth_fmt.hpp`）：按格式类建车道，声明 44/45 → 车道 **fmt 46**（44→46 位精确），不再退回 tap。
+
+### 实测（同一构建 `520A1D3E` / 2,141,184 B / built 2026-12-07 01:01:39）
+
+| 标题 | 读数 |
+|---|---|
+| RE2 | `[A3-PROBE] publish=1`、`[REP] publish=1 src=5`、`[P4.1] Success`、`[R63] mode=1` |
+| RE4 | `[R63] f=4501 valid=4501`、`[R78] copies=4501 missing=0`、`[XFG] presents=4200 framesPresented=5 genResult=0` |
+| DI2 | `[R63] f=2701 valid=2701`、`[R78] copies=2631 missing=70`、`[XFG] presents=2400 framesPresented=5 genResult=0` |
+| KCD2 | `[R376d] lane class=UNORM24`、`[R63] f=1201 valid=1201`、`[R78] copies=1201 missing=0`、`[R809c] kept=1185 stale=0`、`[R811b] fmt=46 zero=0.0%`、`[XFG] presents=1200 framesPresented=2 genResult=0` |
+
+四款均 `DEVICE_HUNG: 0`。
 
 ## 2026-12-05 — scRGB 线性 HDR 的 NR 颜色桥、XeSS-FG 自动门、KCD2 HDR10
 

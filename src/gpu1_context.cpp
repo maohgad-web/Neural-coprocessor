@@ -4219,6 +4219,7 @@ namespace
     // game's device or its threads.
     unsigned mv_texel_bytes(unsigned fmt)
     {
+        if (fmt >= 10u && fmt <= 14u) return 8u;    // R16G16B16A16 TYPELESS FLOAT UNORM UINT SNORM SINT (x,y in the first two channels)
         if (fmt >= 15u && fmt <= 18u) return 8u;    // R32G32 TYPELESS FLOAT UINT SINT
         if (fmt >= 33u && fmt <= 38u) return 4u;    // R16G16 TYPELESS FLOAT UNORM UINT SNORM SINT
         if (fmt >= 48u && fmt <= 52u) return 2u;    // R8G8   TYPELESS UNORM UINT SNORM SINT
@@ -4228,6 +4229,18 @@ namespace
     {
         switch (fmt)
         {
+        // [2026-12-06 20:20] THE FOUR-CHANNEL 16-BIT FAMILY. RE2's velocity target is
+        // R16G16B16A16_SNORM (13): the pair lives in the first two channels and the texel is
+        // 8 bytes, so the two-channel decoder above could not read it at all - [R486] said
+        // "format is not a two-channel vector format - not sampled" and printed |x| mean=0.0000,
+        // which is the un-sampled default and was one step away from being read as "no motion".
+        // Read-only: same decoder R258 has always used, first two channels only.
+        case 10: { const unsigned short *q = (const unsigned short *)px; vx = half_to_float(q[0]); vy = half_to_float(q[1]); return true; }
+        case 11: { const unsigned short *q = (const unsigned short *)px; vx = (float)q[0] / 65535.0f; vy = (float)q[1] / 65535.0f; return true; }
+        case 12: { const unsigned short *q = (const unsigned short *)px; vx = (float)q[0]; vy = (float)q[1]; return true; }
+        case 13: { const short *q = (const short *)px;
+                   vx = (q[0] <= -32767) ? -1.0f : (float)q[0] / 32767.0f; vy = (q[1] <= -32767) ? -1.0f : (float)q[1] / 32767.0f; return true; }
+        case 14: { const short *q = (const short *)px; vx = (float)q[0]; vy = (float)q[1]; return true; }
         case 33: case 34: { const unsigned short *q = (const unsigned short *)px; vx = half_to_float(q[0]); vy = half_to_float(q[1]); return true; }
         case 35: { const unsigned short *q = (const unsigned short *)px; vx = (float)q[0] / 65535.0f; vy = (float)q[1] / 65535.0f; return true; }
         case 36: { const unsigned short *q = (const unsigned short *)px; vx = (float)q[0]; vy = (float)q[1]; return true; }
@@ -4252,7 +4265,7 @@ namespace
         const unsigned b = mv_texel_bytes(fmt);
         bool allz = true; for (unsigned i = 0; i < b; ++i) if (raw[i] != 0) { allz = false; break; }
         if (allz) return true;
-        if (fmt == 33u || fmt == 34u) { const unsigned short *q = (const unsigned short *)raw;   // +-0.0 halves
+        if (fmt == 10u || fmt == 33u || fmt == 34u) { const unsigned short *q = (const unsigned short *)raw;   // +-0.0 halves
                                         return (q[0] & 0x7FFFu) == 0u && (q[1] & 0x7FFFu) == 0u; }
         if (fmt == 15u || fmt == 16u) { const unsigned *q = (const unsigned *)raw;               // +-0.0 floats
                                         return (q[0] & 0x7FFFFFFFu) == 0u && (q[1] & 0x7FFFFFFFu) == 0u; }
@@ -20770,6 +20783,27 @@ bool ui_ini_write(const char *key, int value)
 int ui_ini_read(const char *key, int dflt)
 {
     return ini_mirror_get(key, dflt);
+}
+
+// [TAA B 2026-12-06] SEE gpu1_context.hpp. One switch, two mutually exclusive feed modes.
+// Read once (the ini mirror is not re-read mid-session for this key), and say which mode is in force
+// on its own line so a run can never be read under the wrong architecture.
+int taa_backend_bridge()
+{
+    static int v = -1;
+    if (v < 0)
+    {
+        v = (ui_ini_read("TaaBackendBridge", 0) != 0) ? 1 : 0;
+        char l[300];
+        snprintf(l, sizeof l,
+                 "[MGPU][TAA] TaaBackendBridge=%d: %s. Read once; a relaunch is needed to change it.",
+                 v,
+                 (v != 0) ? "B ON - A identifies only (no table publish, no finish-effects feed), the TAA->DLSS "
+                            "adapter produces the image, C feeds the consumers from the DLSS evaluate it sees"
+                          : "B off - A publishes the external provider's table and feeds depth/vectors exactly as before");
+        mgpu::diag::info(l);
+    }
+    return v;
 }
 
 // R219-2. A decimal key, written with the same line-anchored writer. Two decimals.

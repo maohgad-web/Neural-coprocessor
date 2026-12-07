@@ -69,10 +69,11 @@ struct table
     unsigned long long reactive;
     unsigned long long transparency;
     // [DF-19 2026-11-25] WHICH PROVIDER THIS TABLE'S FIELDS CAME FROM: 1 = the game's NGX evaluate
-    // (calibrator::capture), 2 = the game's FFX upscale dispatch (alt_ffx_hook.cpp ->
-    // publish_external). Both already wrote this one table; nothing recorded which, so "whoever wrote
-    // last" silently decided. [R139b] now prints it: src=ngx means the guides came from a DLSS call,
-    // src=ffx means the upscaler that actually drove the frame declared them.
+    // (calibrator::capture), 2 = the game's FFX upscale dispatch (alt_ffx_hook.cpp), 3 = the FSR2
+    // pass-hash chain (fsr2_core.cpp), 4 = the legacy FSR2 API anchor (alt_fsr2_hook.cpp), 5 = the
+    // RE Engine Scene-layer provider (taa_profile.cpp/fsr2_core.cpp; a peer of the other four).
+    // All write this one table; [R139b] prints which one wrote last: src=ngx means the guides came
+    // from a DLSS call, src=ffx the FSR call, src=5 the RE Engine's own Scene layer.
     unsigned char src;   // 0 unknown
 
 
@@ -426,7 +427,8 @@ void external_note_scene(unsigned long long handle);
 // is counted in contract_frame_counter(), which HistoryGate reads beside the DLSS count.
 // Works with Calib=0 too (no install rung is needed for it). The caller keeps the one-writer rule (it stays out
 // while DLSS captures). Always true.
-// F1/F3: the provider label is 2 for the FFX upscale dispatch, 3 for the RE4 pass-hash route.
+// F1/F3: the provider label is 2 for the FFX upscale dispatch, 3 for the RE4 pass-hash route,
+// 5 for the RE Engine Scene-layer provider (a peer of NGX/FFX/FSR2/legacy FSR2).
 bool publish_external(table t, unsigned char src = 2u);
 unsigned long long contract_frame_counter();   // R382a: FSR contract publishes so far (0 for ever without FfxHook)
 

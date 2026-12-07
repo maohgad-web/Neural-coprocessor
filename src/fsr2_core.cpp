@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "fsr2_core.hpp"
+#include "taa_profile.hpp"   // A2: the TAA-line data (pass id, slots, mv scale); PURE DATA
 #include "camera_provider.hpp"
 #include "calibrator.hpp"
 #include "depth_src.hpp"
@@ -54,6 +55,17 @@ int g_key = 0;                    // 1 on, 2 off; read once in register_events
 // G1 (2026-12-06): the read-only compute-pass inventory. Default 0; set by FfxDumpOnce=1.
 // It is an INSTRUMENT, not a gate: it writes a file and changes no frame.
 int g_dump_once = 0;
+// A2 (2026-12-06): the TAA-line consumer declaration. Default off (TaaProfile absent). READ-ONLY:
+// the pass's own slots are published as a PARTIAL contract (colour/depth/velocity + render/scale/flags);
+// the draw is not changed, no source is replaced.
+int g_taa_active = 0;
+uint32_t g_taa_pass = 0;
+uint32_t g_taa_depth_reg = 0, g_taa_mvec_reg = 0, g_taa_color_reg = 0, g_taa_color2_reg = 0, g_taa_mask_reg = 0;
+float g_taa_scale_x = 0.5f, g_taa_scale_y = -0.5f;
+unsigned g_taa_depth_inverted = 0, g_taa_src = 5;
+unsigned g_taa_tdb = 0, g_taa_decode = 0;
+unsigned long long g_taa_pub = 0;
+bool g_taa_said_missing = false;
 const profile *g_profile = nullptr;
 
 int ini_int(const char *name, int dflt)
@@ -1301,6 +1313,83 @@ void g1_dump_ps(reshade::api::command_list *cl, const stage_state &st, uint32_t 
     }
 }
 
+// A2: at the TAA resolve, publish what the pass ITSELF reads. Partial by design - colour/depth/velocity,
+// render extent, mv scale and the title's flags. Output and jitter are not on this pass's slots yet (the
+// next split owns the output RTV, the jitter source and the f13->RG16F copy). READ-ONLY: the draw continues.
+void taa_publish(reshade::api::command_list *cl, const stage_state &st)
+{
+    if (g_taa_active == 0) return;
+    reshade::api::device *dev = cl->get_device();
+    if (dev == nullptr) return;
+    const uint64_t depth = compute_view(dev, st, g_taa_depth_reg, false);
+    const uint64_t mvec = compute_view(dev, st, g_taa_mvec_reg, false);
+    const uint64_t color = compute_view(dev, st, g_taa_color_reg, false);
+    const uint64_t color2 = compute_view(dev, st, g_taa_color2_reg, false);
+    const uint64_t mask = compute_view(dev, st, g_taa_mask_reg, false);
+    res_info dr{}, mr{}, cr{}, c2r{}, kr{};
+    char dm = ' ', mm = ' ', cm = ' ', c2m = ' ', km = ' ';
+    const bool have_depth = depth != 0ull && g1_desc(depth, dr, dm);
+    const bool have_mvec = mvec != 0ull && g1_desc(mvec, mr, mm);
+    const bool have_color = color != 0ull && g1_desc(color, cr, cm);
+    const bool have_color2 = color2 != 0ull && g1_desc(color2, c2r, c2m);
+    const bool have_mask = mask != 0ull && g1_desc(mask, kr, km);
+    if (!have_depth || !have_mvec)
+    {
+        if (!g_taa_said_missing)
+        {
+            g_taa_said_missing = true;
+            char l[300];
+            snprintf(l, sizeof l, "[MGPU][RTA] pass=%08x: depth=t%u=0x%llx mvec=t%u=0x%llx - a slot did not "
+                     "resolve; no contract this frame (the pixel table/root capture may be missing).",
+                     g_taa_pass, g_taa_depth_reg, (unsigned long long)depth,
+                     g_taa_mvec_reg, (unsigned long long)mvec);
+            mgpu::diag::warn(l);
+        }
+        return;
+    }
+
+    mgpu::calibrator::table t{};
+    t.color = color;
+    t.depth = depth;
+    t.mvec = mvec;
+    t.mv_scale_x = static_cast<float>(dr.w) * g_taa_scale_x;
+    t.mv_scale_y = static_cast<float>(dr.h) * g_taa_scale_y;
+    t.render_w = dr.w; t.render_h = dr.h;
+    t.display_w = (g_main_w != 0u) ? g_main_w : dr.w;
+    t.display_h = (g_main_h != 0u) ? g_main_h : dr.h;
+    t.sub_w = dr.w; t.sub_h = dr.h;
+    t.depth_inverted = g_taa_depth_inverted;
+    t.mv_low_res = 0u;
+    t.mv_jittered = 0u;
+    t.have = mgpu::calibrator::KEY_MV_SCALE | mgpu::calibrator::KEY_RENDER_EXT |
+             mgpu::calibrator::KEY_DISPLAY_EXT | mgpu::calibrator::KEY_FLAGS |
+             mgpu::calibrator::KEY_COLOR | mgpu::calibrator::KEY_DEPTH | mgpu::calibrator::KEY_MVEC;
+    // A2 IS IDENTIFICATION ONLY. Publishing this 1476x830 partial table into the shared calibrator
+    // table overwrote the NR/native contract (2953/3840) and the NR feature stopped being created
+    // (2026-12-06: [C2-NR] absent, [R78] held, [XFG] genResult=3). The RE provider is the A3 headless
+    // (src=5, 2953, full); the A2 pass is the TAA/SR render-size. Do not write the shared table here.
+    const bool pub = false;
+    const unsigned long long n = ++g_taa_pub;
+    if (n == 1ull || (n % 600ull) == 0ull)
+    {
+        char l[1000];
+        snprintf(l, sizeof l,
+                 "[MGPU][RTA] pass=%08x depth=t%u=0x%llx/%ux%u/f%u%c mvec=t%u=0x%llx/%ux%u/f%u%c "
+                 "color=t%u=0x%llx/%ux%u/f%u%c color2=t%u=0x%llx/%ux%u/f%u%c mask=t%u=0x%llx/%ux%u/f%u%c "
+                 "render=%ux%u display=%ux%u scale=%g/%g publish=%d provider=%u "
+                 "(tdb=%u decode=%s; jitter/output absent on this pass)",
+                 g_taa_pass,
+                 g_taa_depth_reg, (unsigned long long)depth, dr.w, dr.h, dr.fmt, dm,
+                 g_taa_mvec_reg, (unsigned long long)mvec, mr.w, mr.h, mr.fmt, mm,
+                 g_taa_color_reg, (unsigned long long)color, cr.w, cr.h, cr.fmt, cm,
+                 g_taa_color2_reg, (unsigned long long)color2, c2r.w, c2r.h, c2r.fmt, c2m,
+                 g_taa_mask_reg, (unsigned long long)mask, kr.w, kr.h, kr.fmt, km,
+                 dr.w, dr.h, t.display_w, t.display_h, t.mv_scale_x, t.mv_scale_y, pub ? 1 : 0, g_taa_src,
+                 g_taa_tdb, g_taa_decode ? "dmc5" : "raw");
+        mgpu::diag::info(l);
+    }
+}
+
 bool read_cb0(reshade::api::command_list *cl, cb_view &out)
 {
     list_state *ls = state_of(cl);
@@ -1522,23 +1611,27 @@ void read_scene_info(reshade::api::command_list *cl)
 
 // ---- events ----
 // G1 v4: a graphics draw. Dump-only, no return value, nothing skipped or replaced.
+// A2: when the TAA profile is active and this is its pass, publish the partial contract first; the
+// draw continues unchanged (read-only).
 bool on_draw(reshade::api::command_list *cl, uint32_t vertex_count, uint32_t instance_count,
              uint32_t, uint32_t)
 {
-    if (!enabled() || cl == nullptr || g_dump_once == 0) return false;
+    if (!enabled() || cl == nullptr) return false;
     list_state *s = state_of(cl);
     if (s == nullptr || s->ps == 0) return false;
-    g1_dump_ps(cl, s->st_ps, s->ps, vertex_count, instance_count);
+    if (g_taa_active != 0 && s->ps == g_taa_pass) taa_publish(cl, s->st_ps);
+    if (g_dump_once != 0) g1_dump_ps(cl, s->st_ps, s->ps, vertex_count, instance_count);
     return false;
 }
 
 bool on_draw_indexed(reshade::api::command_list *cl, uint32_t index_count, uint32_t instance_count,
                      uint32_t, int32_t, uint32_t)
 {
-    if (!enabled() || cl == nullptr || g_dump_once == 0) return false;
+    if (!enabled() || cl == nullptr) return false;
     list_state *s = state_of(cl);
     if (s == nullptr || s->ps == 0) return false;
-    g1_dump_ps(cl, s->st_ps, s->ps, index_count, instance_count);
+    if (g_taa_active != 0 && s->ps == g_taa_pass) taa_publish(cl, s->st_ps);
+    if (g_dump_once != 0) g1_dump_ps(cl, s->st_ps, s->ps, index_count, instance_count);
     return false;
 }
 
@@ -1560,7 +1653,7 @@ void on_init_pipeline(reshade::api::device *, reshade::api::pipeline_layout, uin
     // G1 v4: the pixel shader, for the graphics-draw half of the dump. Hashing a PS for every graphics
     // pipeline is only worth doing when the dump is on; with FfxDumpOnce=0 nothing changes here.
     uint32_t ps = 0;
-    if (g_dump_once != 0)
+    if (g_dump_once != 0 || g_taa_active != 0)
     {
         for (uint32_t i = 0; i < count; ++i)
         {
@@ -1610,7 +1703,7 @@ void on_bind_pipeline(reshade::api::command_list *cl, reshade::api::pipeline_sta
         std::lock_guard<std::mutex> lock(g_pipe_mutex);
         auto it = g_pipes.find(pipe.handle);
         if (it != g_pipes.end()) cs = it->second;
-        if (g_dump_once != 0)
+        if (g_dump_once != 0 || g_taa_active != 0)
         {
             auto ip = g_pipes_ps.find(pipe.handle);
             if (ip != g_pipes_ps.end()) ps = ip->second;
@@ -1619,7 +1712,7 @@ void on_bind_pipeline(reshade::api::command_list *cl, reshade::api::pipeline_sta
     s->pipe = pipe;
     s->pipe_stages = stage;
     s->cs = cs;
-    if (g_dump_once != 0) s->ps = ps;
+    if (g_dump_once != 0 || g_taa_active != 0) s->ps = ps;
 }
 
 void on_bind_tables(reshade::api::command_list *cl, reshade::api::shader_stage stages, reshade::api::pipeline_layout layout,
@@ -1627,7 +1720,7 @@ void on_bind_tables(reshade::api::command_list *cl, reshade::api::shader_stage s
 {
     if (!enabled() || cl == nullptr) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
-    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
@@ -1650,7 +1743,7 @@ void on_push_descriptors(reshade::api::command_list *cl, reshade::api::shader_st
 {
     if (!enabled() || cl == nullptr) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
-    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
     if (u.count != 1u || u.table.handle != 0 || u.descriptors == nullptr) return;
     if (u.type != reshade::api::descriptor_type::constant_buffer &&
@@ -1662,7 +1755,7 @@ void on_push_descriptors(reshade::api::command_list *cl, reshade::api::shader_st
     // byte-identical to the shipped behaviour until a profile deliberately consumes root descriptors.
     const bool is_view = (u.type == reshade::api::descriptor_type::shader_resource_view ||
                           u.type == reshade::api::descriptor_type::unordered_access_view);
-    if (is_view && g_dump_once == 0) return;
+    if (is_view && g_dump_once == 0 && g_taa_active == 0) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
     stage_state *stores[2] = { comp ? &s->st : nullptr, pix ? &s->st_ps : nullptr };
@@ -1690,7 +1783,7 @@ void on_push_constants(reshade::api::command_list *cl, reshade::api::shader_stag
 {
     if (!enabled() || cl == nullptr || values == nullptr) return;
     const bool comp = (stages & reshade::api::shader_stage::compute) != static_cast<reshade::api::shader_stage>(0);
-    const bool pix = g_dump_once != 0 && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
+    const bool pix = (g_dump_once != 0 || g_taa_active != 0) && (stages & reshade::api::shader_stage::pixel) != static_cast<reshade::api::shader_stage>(0);
     if (!comp && !pix) return;
     list_state *s = state_of(cl);
     if (s == nullptr) return;
@@ -1926,6 +2019,37 @@ void register_events(const profile &p)
     // G1 (2026-12-06): the read-only compute-pass inventory, its own key, default off. It needs the
     // dispatch/bind events and the g_desc catalogue, so it is OR-ed into the route below.
     g_dump_once = (ini_int("FfxDumpOnce", 0) == 1) ? 1 : 0;
+    // A2 (2026-12-06): the TAA-line data, its own key, default off. taa::pick() reads TaaProfile from
+    // mgpu.ini; absent -> pass_id 0 and this route stays out (no event, no overhead, no behaviour change).
+    {
+        const mgpu::taa::data &td = mgpu::taa::pick();
+        if (td.pass_id != 0u)
+        {
+            g_taa_active = 1;
+            g_taa_pass = td.pass_id;
+            g_taa_depth_reg = td.depth_reg;
+            g_taa_mvec_reg = td.mvec_reg;
+            g_taa_color_reg = td.color_reg;
+            g_taa_color2_reg = td.color2_reg;
+            g_taa_mask_reg = td.mask_reg;
+            g_taa_scale_x = td.mv_scale_x;
+            g_taa_scale_y = td.mv_scale_y;
+            g_taa_tdb = td.tdb;
+            g_taa_decode = td.mv_decode;
+            g_taa_depth_inverted = td.depth_inverted;
+            g_taa_src = td.provider;
+            char l[520];
+            snprintf(l, sizeof l,
+                     "[MGPU][RTA] ACTIVE profile=%s pass=%08x tdb=%u decode=%s provider=%u depth=t%u mvec=t%u "
+                     "color=t%u/%u mask=t%u scale=%g/%g. READ-ONLY partial contract (colour/depth/velocity + "
+                     "render/scale/flags); no output/jitter on this pass yet, the draw is not changed. The provider "
+                     "is a peer of NGX(1)/FFX(2)/FSR2(3)/legacy FSR2(4); the contract table is the existing one.",
+                     td.name, td.pass_id, td.tdb, td.mv_decode ? "dmc5" : "raw", td.provider,
+                     td.depth_reg, td.mvec_reg, td.color_reg, td.color2_reg,
+                     td.mask_reg, td.mv_scale_x, td.mv_scale_y);
+            mgpu::diag::info(l);
+        }
+    }
     if (g_dump_once != 0)
     {
         g_dump_skip_ms = ini_int("FfxDumpSkipMs", 3000);
@@ -1954,7 +2078,7 @@ void register_events(const profile &p)
     // replacement rode on it; that made a session with FfxBackend=1 and no FfxPassProbe do NOTHING and SAY
     // NOTHING - not even the ANCHOR line. Naming a backend is a request for the route, so it arms it too. The
     // probe-only dumps keep their own key (FfxSlotProbe), so this adds no diagnostic work.
-    g_key = ((ini_int("FfxPassProbe", 0) == 1) || backend != kBackendNone || g_dump_once != 0) ? 1 : 2;
+    g_key = ((ini_int("FfxPassProbe", 0) == 1) || backend != kBackendNone || g_dump_once != 0 || g_taa_active != 0) ? 1 : 2;
     if (g_key != 1) return;   // off: no event registered at all, no overhead
 
     reshade::register_event<reshade::addon_event::init_command_list>(on_init_list);
@@ -1968,9 +2092,9 @@ void register_events(const profile &p)
     reshade::register_event<reshade::addon_event::copy_buffer_region>(on_copy_buffer);
     reshade::register_event<reshade::addon_event::barrier>(on_barrier);   // M5b: depth state for on_declared
     reshade::register_event<reshade::addon_event::dispatch>(on_dispatch);
-    if (g_dump_once != 0)
+    if (g_dump_once != 0 || g_taa_active != 0)
     {
-        reshade::register_event<reshade::addon_event::draw>(on_draw);                   // G1 v4: PS half
+        reshade::register_event<reshade::addon_event::draw>(on_draw);                   // G1 v4 / A2: PS half
         reshade::register_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
     }
     if (g_slot_probe.load(std::memory_order_relaxed) || g_dump_once != 0)
@@ -2022,7 +2146,7 @@ void shutdown()
     reshade::unregister_event<reshade::addon_event::copy_buffer_region>(on_copy_buffer);
     reshade::unregister_event<reshade::addon_event::barrier>(on_barrier);
     reshade::unregister_event<reshade::addon_event::dispatch>(on_dispatch);
-    if (g_dump_once != 0)
+    if (g_dump_once != 0 || g_taa_active != 0)
     {
         reshade::unregister_event<reshade::addon_event::draw>(on_draw);
         reshade::unregister_event<reshade::addon_event::draw_indexed>(on_draw_indexed);
@@ -2035,6 +2159,11 @@ void shutdown()
 }
 }   // namespace fsr2core
 }   // namespace mgpu
+
+
+
+
+
 
 
 

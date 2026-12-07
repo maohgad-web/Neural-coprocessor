@@ -123,6 +123,7 @@
 #include "adapter.hpp"
 #include "diag.hpp"
 #include "gpu1_context.hpp"
+#include "ui_bridge.h"   // [UI 2026-12-06] the single-panel handoff to the framework's menu
 #include "nr16.hpp"       // R219-2: the panel reads the 16-bit keys with nr16's reader
 #include "residual.hpp"   // R319a: one relaxed load, to word the x2 line
 #include "chain_colour_space.hpp"   // R353: ChainColorSpace=auto follows the game chain's colour space
@@ -1174,7 +1175,14 @@ static int mgpu_game_is_native(int *out_quality = nullptr)
     return (t.render_w < t.display_w && t.render_h < t.display_h) ? 0 : 1;
 }
 
-static void draw_mgpu_overlay(reshade::api::effect_runtime *)
+// [UI 2026-12-06] The framework's identification, as a monitor rather than a control: it runs on its
+// own every frame (TemporalUpscaler's Scene publish), so the panel only has to show it. Global scope:
+// an extern "C" declaration is not allowed inside a function body.
+extern "C" int __cdecl mgpu_re_last_frame_info(int *render_w, int *render_h, int *depth_fmt,
+                                               int *mvec_fmt, int *color_fmt, unsigned *frame,
+                                               unsigned *age_ms);
+
+static void draw_mgpu_overlay(reshade::api::effect_runtime *runtime)
 {
     // P7.10: THE UNSUPPORTED-API MESSAGE HAS TO LIVE HERE, and it is worth
     // saying why, because the obvious place was the bridge window's title and
@@ -1201,6 +1209,9 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
     // read at arm time, so a menu that gets armed out from under the reader is
     // a menu that does nothing.
     mgpu::gpu1::ui_panel_drawn();
+
+    // [UI 2026-12-06] THE FRAMEWORK'S IDENTIFICATION LIVES IN ITS OWN TAB NOW ("REFramework", the
+    // sibling of this one); this panel keeps only the bridge's controls.
 
     // The simple mode REPLACES the panel instead of greying parts of it out. `Advanced >>` at
     // its bottom, the checkbox in the editor section, and CTRL+ALT+F4 all switch back. Every
@@ -4273,6 +4284,69 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
         q_native,
         static_cast<unsigned long long>(res.handle));
 
+    // ---- [A3 2026-12-06 20:15] THE EXTERNAL PROVIDER'S COPY, ON THE LIST RESHADE ACTUALLY SUBMITS ----
+    //
+    // WHAT WAS WRONG BEFORE THIS. The RE Engine provider identified the frame's depth and vectors
+    // correctly every frame ([REP] publish=1 src=5), and re_provider.cpp then recorded the depth
+    // declaration and the mvec copy on the command list the A3 module handed over - REFramework's
+    // m_copiers[0]. That list is only closed and submitted by TemporalUpscaler::on_early_present's
+    // upscaler path, which returns at its `!m_backend_loaded` gate on this title ("No upscale methods
+    // are available"), so NOTHING was ever submitted: [R811b] read src=declared zero=100.0% on 10 of
+    // 10 gameplay samples, and the vector field was zero the same way. Identification was never the gap.
+    //
+    // WHAT THIS DOES. The same two existing functions the other contract routes use, on the one list
+    // that IS submitted here every frame: ReShade's finish-effects list - the one that already carries
+    // the tap's depth and the colour. depthsrc::on_declared_external fills the lane slot and sets
+    // depth_eval_valid, so stream_on_finish_effects below SKIPS the tap for that frame and seals with
+    // the declared depth (gpu1_context.cpp:25028). stream_mvec_copy_declared is the existing entry
+    // point that takes a declared StateBefore (0xC0, the state the Scene layer leaves both resources in)
+    // and restores it. No new transport, no new queue, no new list: the provider label src=5 is the
+    // provider gate, because every other provider (NGX/FFX/FSR2/legacy) already declares inside the
+    // game's own call and must not see a second writer.
+    //
+    // [TAA B 2026-12-06] AND ONE MORE GATE: `TaaBackendBridge`. 0 (default) = this block feeds, exactly
+    // as before. 1 = B is on: this block is skipped, A only identifies, the TAA->DLSS adapter produces
+    // the image and C feeds the consumers from the DLSS evaluate. A and C never feed together.
+    if (rt_is_game && mgpu::gpu1::taa_backend_bridge() == 0)
+    {
+        mgpu::calibrator::table a3t{};
+        const unsigned a3_need = mgpu::calibrator::KEY_DEPTH | mgpu::calibrator::KEY_MVEC |
+                                 mgpu::calibrator::KEY_RENDER_EXT;
+        if (mgpu::calibrator::read(a3t) && a3t.src == 5u)
+        {
+            static int a3_said = 0;   // 0 nothing said yet, 1 works, -1 refused once
+            const bool a3_ok = (a3t.have & a3_need) == a3_need && a3t.depth != 0ull && a3t.mvec != 0ull &&
+                               a3t.render_w != 0u && a3t.render_h != 0u;
+            if (a3_ok)
+            {
+                void *a3_cl = reinterpret_cast<void *>(static_cast<uintptr_t>(cmd_list->get_native()));
+                mgpu::depthsrc::on_declared_external(a3_cl, a3t.depth, 0xC0u, a3t.render_w, a3t.render_h);
+                mgpu::gpu1::stream_mvec_copy_declared(a3_cl, a3t.mvec, 0xC0u);
+                if (a3_said != 1)
+                {
+                    a3_said = 1;
+                    char a3l[480];
+                    snprintf(a3l, sizeof a3l,
+                             "[MGPU][R139c] the external provider's depth/vectors are recorded on the FINISH-EFFECTS list "
+                             "(the submitted one): depth=0x%llx %ux%u | mvec=0x%llx | state 0xC0. The A3 module's own "
+                             "command list is no longer used for copies - identification only.",
+                             (unsigned long long)a3t.depth, a3t.render_w, a3t.render_h, (unsigned long long)a3t.mvec);
+                    mgpu::diag::info(a3l);
+                }
+            }
+            else if (a3_said == 0)
+            {
+                a3_said = -1;
+                char a3l[320];
+                snprintf(a3l, sizeof a3l,
+                         "[MGPU][R139c] external provider table incomplete (src=5 have=0x%x depth=0x%llx mvec=0x%llx "
+                         "%ux%u) - nothing copied this frame; the tap/own routes carry depth exactly as before.",
+                         a3t.have, (unsigned long long)a3t.depth, (unsigned long long)a3t.mvec, a3t.render_w, a3t.render_h);
+                mgpu::diag::info(a3l);
+            }
+        }
+    }
+
     // P4.0 rides the same event. Both paths are inert until requested and are
     // independent by construction, so neither can leave the other half-armed.
     //
@@ -4876,6 +4950,9 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD fdwReason, LPVOID lpReserved)
         // same thread the probe's own register_event calls belong on anyway.
 #if defined(MGPU_HAVE_IMGUI)
         reshade::register_overlay("MGPU Bridge", draw_mgpu_overlay);
+        // [UI 2026-12-06] the framework's tab, a SIBLING of the one above (the user asked for it to sit
+        // next to it). Same API, its own callback; the configuration row that used to hide the feature
+        // behind a checkbox is gone with the framework's overlay.
         reshade::log::message(reshade::log::level::info,
             "[MGPU][P6.4] overlay panel registered - open the ReShade overlay (Home) over the "
             "BRIDGE window to get passes, the neural on/off and the intensity sliders. The "

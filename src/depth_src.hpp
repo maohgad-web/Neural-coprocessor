@@ -54,6 +54,8 @@ void on_dlss_evaluate(void *cmd_list, unsigned long long depth, unsigned render_
 void on_sl_tag(void *cmd_buffer, unsigned long long resource, unsigned declared_state, int lifecycle);
 // alt_ffx_hook (game's render thread, inside its FSR upscale call); mode 4 only. `state` is D3D12 states.
 void on_declared(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h);
+// 2026-12-06: the RE Engine provider (src=5) declares depth without the FSR chain; bypasses wants_fsr().
+void on_declared_external(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h);
 // gpu1 stream_on_finish_effects: a frame was sealed with the game's depth.
 void note_sealed();
 }   // namespace depthsrc

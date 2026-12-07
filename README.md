@@ -4,7 +4,7 @@
 
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-fsr2dlss--20261206-orange)
+![release](https://img.shields.io/badge/release-reframework--20261207-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,11 +14,44 @@
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：`2,108,928 B / 7A8CAD52… / 2026-12-06 15:39:07`（含 FSR2→DLSS；A/B/C 三段解耦）
+> 最新构建：`2,141,184 B / 520A1D3E… / 2026-12-07 01:01:39`（整合 REFramework：RE Engine 提供 `src=5` 识别；确定性 arm；框架面板退休）
 
 ---
 
 > 本节起**按时间倒序**：最新的更新在最上面，往下是更早的版本记录。
+
+## 2026-12-07 新增：整合 REFramework（RE Engine 全系可用）
+
+**一句话**：把 REFramework 编进游戏进程做 **A 段识别**——每帧从引擎的 Scene render layer 发布 colour / depth / velocity（provider `src=5`，与 NGX/FFX/FSR2 并列）；桥继续做 **B 段神经渲染**（DLSS-NR）与 **C 段消费者**（XeSS-FG）。识别来自框架 SDK 而不是按标题写死的数据，所以**理论上支持所有 REFramework 适配过的 RE Engine 游戏**；目前已在 **RE2（纯 TAA）**、**RE4（FSR2）**、**KCD2（原生 DLSS，24 位声明深度）**、**DI2（FSR2 2.2）** 上实测。
+
+### 本版修复
+
+- **键盘被抢 / Alt+Tab 失效** = REFramework 的 `DInputHook` 对游戏键盘设备做 `Unacquire → SetCooperativeLevel(FOREGROUND) → Acquire`：保留钩子、移除副作用；`WindowsMessageHook` 不再安装；ImGui 帧不再启动。
+- **神经画面被游戏窗口盖住** = `DispFollow=0` 时桥窗口只在创建时 topmost 一次：公共键 `DispFollow=1`（游戏持前台 → 重申 topmost；否则 `SW_HIDE`，Alt+Tab 才能露桌面）。
+- **arm 时机不确定** = 桥自己猜（600 帧 + 3 s 链静默）：改由框架在第一帧 gameplay 调 `mgpu_re_arm_now()`（与面板 START NOW、热键同一条路）。
+- **`MVecScale` 的符号**：`xess_fg.cpp` 原来对声明值取 `fabs`，把 RE2 的 `(1476.5, -830.5)` 喂成正值导致 pitch 反向；改为带符号透传。
+- **框架菜单退休**：启动即关（`MenuKey_V2=-1`、`MenuOpen=false`），ReShade 面板只剩 `MGPU Bridge` 一个页签。
+
+### 换标题要不要填键：默认不用
+
+A3 走 REFramework SDK；桥内 `taa_ref_catalog.hpp` 收录 14 个标题的 TDB / 运行时布局 / 反射名（`DepthStencilTex` / `VelocityTarget` / `HDRTarget` / `SceneInfo`，全系同一套）/ 速度解码分支；`MVecScale` 按 REFramework 的 `update_motion_scale` = `±render/2` 自动推导，`[R258]` warp test 可复核。**默认不需要填任何键**；只有标题不在表里、要走 A2 的 TAA-pass 路线、或要覆盖自动值时才手动填——`TaaProfile` 只服务 A2（一行 = 一个 TAA 像素 pass 的 `pass_id` + 槽位 + 尺度/极性），A3 不需要它。
+
+### 已验证（2026-12-07，同一构建 `520A1D3E` / 2,141,184 B / built 01:01:39）
+
+| 标题 | 路径 | 关键读数 |
+|---|---|---|
+| RE2（纯 TAA） | A3→NR→XeFG | `[A3-PROBE] publish=1`、`[REP] publish=1 src=5`、`[P4.1] Init_Ext Success`、`[R63] mode=1`、`[R454] foreground follow ON` |
+| RE4（FSR2） | A→B→C | `[R63] f=4501 valid=4501 invalid=0`、`[R78] copies=4501 missing=0`、`[XFG] presents=4200 framesPresented=5 genResult=0` |
+| DI2（FSR2 2.2） | A→B→C | `[R63] f=2701 valid=2701`、`[R78] copies=2631 missing=70`、`[XFG] presents=2400 framesPresented=5 genResult=0` |
+| KCD2（原生 DLSS + 24 位深度） | C | `[R376d] lane class=UNORM24`、`[R63] f=1201 valid=1201 class-rejected=0`、`[R78] copies=1201 missing=0`、`[R809c] kept=1185 stale=0`、`[R811b] src=declared fmt=46 zero=0.0%`、`[XFG] presents=1200 framesPresented=2 genResult=0` |
+
+四款均 `DEVICE_HUNG: 0`。KCD2 的 24 位声明深度（DXGI 44）现在按格式类建车道（`dst fmt=46`，44→46 位精确），不再退回 tap。
+
+### 包
+
+- 全量包（以 RE2 为基准）：43 文件 / 418.9 MB，含 `source\`（我们改过的 REFramework 与 Bridge 源码补丁 + 可复现性证据）；
+- 轻量包：29 文件 / 24.6 MB（只含我们自己的代码 + 配置 + 面板 + tap + 文档）；
+- 两包都带 `check.ps1`（七条判据）与 `SHA256SUMS.txt`。
 
 ## 2026-12-06 新增：FSR2 → DLSS（原生 FSR2 游戏换超分，帧生成从 DLSS 的 evaluate 取料）
 

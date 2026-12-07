@@ -416,6 +416,21 @@ void on_declared(void *cmd_list, unsigned long long resource, unsigned state, un
     attempt(j);
 }
 
+// 2026-12-06: the RE Engine provider (src=5) is NOT the FSR chain. Its declared depth must be
+// accepted regardless of DepthSource/FfxHook, so it cannot go through on_declared's wants_fsr()
+// gate (which is only true for DepthSource=4). Same job, same route/state, same lane checks.
+void on_declared_external(void *cmd_list, unsigned long long resource, unsigned state, unsigned render_w, unsigned render_h)
+{
+    if (cmd_list == nullptr || resource == 0ull) return;
+    job j{};
+    j.cl = reinterpret_cast<ID3D12GraphicsCommandList *>(cmd_list);
+    j.res = reinterpret_cast<ID3D12Resource *>((void *)(uintptr_t)resource);
+    j.state = state;
+    j.box_w = render_w; j.box_h = render_h; j.box_x = j.box_y = 0u;
+    j.route = 3;
+    attempt(j);
+}
+
 void note_sealed() { g_sealed.fetch_add(1, std::memory_order_relaxed); }
 }   // namespace depthsrc
 }   // namespace mgpu

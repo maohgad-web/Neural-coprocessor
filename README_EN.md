@@ -4,7 +4,7 @@
 
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-fsr2dlss--20261206-orange)
+![release](https://img.shields.io/badge/release-reframework--20261207-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -12,9 +12,42 @@
 
 > **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
 
-> **Latest build:** `2,108,928 B / 7A8CAD52… / 2026-12-06 15:39:07` (FSR2 → DLSS; A/B/C split)
+> **Latest build:** `2,141,184 B / 520A1D3E… / 2026-12-07 01:01:39` (REFramework integrated: RE Engine provides the `src=5` identification; deterministic arm; the framework's panel retired)
 
 ---
+
+## 2026-12-07 — REFramework integrated (works for the RE Engine family)
+
+**One line:** REFramework is built into the game process as the **A-side identifier** — every frame it publishes the Scene render layer's colour / depth / velocity (provider `src=5`, a peer of NGX/FFX/FSR2) — while the bridge keeps doing **B** (DLSS-NR) and **C** (XeSS-FG). The identification comes from the framework's SDK, not from per-title hard-coded data, so **in principle every RE Engine title REFramework supports** can run NR and frame generation. Measured so far on **RE2 (pure TAA)**, **RE4 (FSR2)**, **KCD2 (native DLSS, 24-bit declared depth)** and **DI2 (FSR2 2.2)**.
+
+### Fixed in this build
+
+- **Keyboard grabbed / Alt+Tab broken** = REFramework's `DInputHook` calls `Unacquire → SetCooperativeLevel(FOREGROUND) → Acquire` on the game's own keyboard device. The hook stays, its side effects are gone; `WindowsMessageHook` is no longer installed; the ImGui frame is never started.
+- **Neural picture covered by the game window** = with `DispFollow=0` the bridge window asserts topmost only once, at creation. Public key `DispFollow=1` (re-assert while the game owns the foreground, `SW_HIDE` otherwise, so Alt+Tab works).
+- **Uncertain arm timing** = the bridge used to guess (600 frames + 3 s of swapchain quiet). The framework now calls `mgpu_re_arm_now()` on the first gameplay frame (same entry as the panel's START NOW and the hotkey).
+- **`MVecScale` sign**: `xess_fg.cpp` used to `fabs` the declared scale, feeding RE2's `(1476.5, -830.5)` as positive and inverting pitch; the signed value is passed through now.
+- **Framework menu retired**: closed at startup (`MenuKey_V2=-1`, `MenuOpen=false`); the ReShade panel has exactly one tab, `MGPU Bridge`.
+
+### Switching titles: no keys to fill by default
+
+A3 goes through the REFramework SDK; `taa_ref_catalog.hpp` carries 14 titles' TDB / runtime layout / reflection names (`DepthStencilTex` / `VelocityTarget` / `HDRTarget` / `SceneInfo`, identical across the family) / velocity-decode branch. `MVecScale` is derived as `±render/2` (REFramework's `update_motion_scale`) and can be checked by the `[R258]` warp test. **No manual key is needed** unless the title is not in the table, you take the A2 TAA-pass route, or you want to override the derived value — `TaaProfile` only serves A2 (one row = one TAA pixel pass: `pass_id`, slots, scale/polarity); A3 does not need it.
+
+### Verified 2026-12-07 (same build `520A1D3E` / 2,141,184 B / built 01:01:39)
+
+| Title | Path | Key readings |
+|---|---|---|
+| RE2 (pure TAA) | A3→NR→XeFG | `[A3-PROBE] publish=1`, `[REP] publish=1 src=5`, `[P4.1] Init_Ext Success`, `[R63] mode=1`, `[R454] foreground follow ON` |
+| RE4 (FSR2) | A→B→C | `[R63] f=4501 valid=4501 invalid=0`, `[R78] copies=4501 missing=0`, `[XFG] presents=4200 framesPresented=5 genResult=0` |
+| DI2 (FSR2 2.2) | A→B→C | `[R63] f=2701 valid=2701`, `[R78] copies=2631 missing=70`, `[XFG] presents=2400 framesPresented=5 genResult=0` |
+| KCD2 (native DLSS + 24-bit depth) | C | `[R376d] lane class=UNORM24`, `[R63] f=1201 valid=1201 class-rejected=0`, `[R78] copies=1201 missing=0`, `[R809c] kept=1185 stale=0`, `[R811b] src=declared fmt=46 zero=0.0%`, `[XFG] presents=1200 framesPresented=2 genResult=0` |
+
+All four: `DEVICE_HUNG: 0`. KCD2's 24-bit declared depth (DXGI 44) now builds the lane by format class (`dst fmt=46`, 44→46 bit-exact) instead of falling back to the tap.
+
+### Packages
+
+- Full pack (RE2-based): 43 files / 418.9 MB, including `source\` (our REFramework and Bridge patches plus the reproducibility evidence);
+- Lite pack: 29 files / 24.6 MB (our code + config + panel + tap + docs only);
+- Both ship `check.ps1` (seven criteria) and `SHA256SUMS.txt`.
 
 ## 2026-12-06 — FSR2 → DLSS (a native FSR2 title upscales with DLSS; the frame generator takes its guides from that evaluate)
 

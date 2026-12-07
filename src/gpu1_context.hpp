@@ -805,6 +805,14 @@ bool ui_ini_write(const char *key, int value);
 // the two disagree until the next launch, and that difference is the whole
 // point of showing it.
 int ui_ini_read(const char *key, int dflt);
+
+// [TAA B 2026-12-06] The one switch that separates the two consumer-feed modes:
+//   0 (default) = A publishes the external provider's table and the finish-effects block feeds depth/vectors.
+//   1           = B is on: A only identifies (its table publish and the finish-effects feed are skipped),
+//                 the TAA->DLSS adapter (TemporalUpscaler) produces the image, and C feeds the consumers
+//                 from the DLSS evaluate it sees. ONE source at a time - never A and C together.
+// Read once at the first call; a relaunch is needed to change it. Logs one [MGPU][TAA] line.
+int taa_backend_bridge();
 // R309: MVecStepAside as the file has it - 0 (absent or 0), 1 (forced zero field), 2 (auto, the
 // judge). Read from the file itself, never through ui_ini_read's mirror. mvec_extract uses it.
 int mvec_step_aside_mode();
