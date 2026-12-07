@@ -35,6 +35,11 @@ struct desc_fields
     unsigned output_w = 0, output_h = 0;
     unsigned mvec_format = 0;
     float jitter_x = 0.0f, jitter_y = 0.0f;
+    // [F2 2026-12-08] the CREATE descriptor's own ceiling: maxRenderSize / maxUpscaleSize, as the title stated
+    // them when it made the upscale context. 0 = no create was intercepted, so there is nothing to compare (and
+    // nothing is refused on a guess). These are maximums: a dispatch BELOW them is legal (dynamic resolution).
+    unsigned create_max_w = 0, create_max_h = 0;
+    unsigned create_max_uw = 0, create_max_uh = 0;
 };
 
 // One id per finding, in the order they are checked. `count` means "sane".
@@ -46,6 +51,8 @@ enum desc_check_id
     dc_output_null,
     dc_render_zero,
     dc_upscale_below_render,
+    dc_render_exceeds_create,     // [F2] a dispatch above the create desc's maxRenderSize
+    dc_upscale_exceeds_create,    // [F2] a dispatch above the create desc's maxUpscaleSize
     dc_output_extent_mismatch,
     dc_jitter_out_of_range,
     dc_mvec_format_unknown,
@@ -65,6 +72,8 @@ inline const char *check_name(desc_check_id id)
     case dc_output_null:           return "output-null";
     case dc_render_zero:           return "render-zero";
     case dc_upscale_below_render:  return "upscale-below-render";
+    case dc_render_exceeds_create: return "render-exceeds-create";
+    case dc_upscale_exceeds_create:return "upscale-exceeds-create";
     case dc_output_extent_mismatch:return "output-extent-mismatch";
     case dc_jitter_out_of_range:   return "jitter-out-of-range";
     case dc_mvec_format_unknown:   return "mvec-format-unknown";
@@ -141,6 +150,16 @@ inline desc_check_id descriptor_fault(const desc_fields &f, bool inject)
     // An upscale extent is the presentation size; smaller than the render extent is a downscale, and a
     // downscale through an upscaler is not a frame we can name.
     if (f.upscale_w < f.render_w || f.upscale_h < f.render_h) return dc_upscale_below_render;
+    // [F2 2026-12-08] THE CEILING THE TITLE ITSELF STATED. maxRenderSize/maxUpscaleSize are what the title
+    // promised it would never ask the runtime for more than; a dispatch above either is the shape that writes
+    // past a buffer. Until this check existed those two numbers were only PRINTED next to the first contract
+    // ("consistent/INCONSISTENT with the create desc") while the UPSCALE CREATE line claimed the guard checked
+    // them - the one kind of comment this project forbids. Both are maximums, so only `>` is a fault: a title
+    // under its ceiling (dynamic resolution) is legal and must pass.
+    if (f.create_max_w != 0u && f.create_max_h != 0u &&
+        (f.render_w > f.create_max_w || f.render_h > f.create_max_h)) return dc_render_exceeds_create;
+    if (f.create_max_uw != 0u && f.create_max_uh != 0u &&
+        (f.upscale_w > f.create_max_uw || f.upscale_h > f.create_max_uh)) return dc_upscale_exceeds_create;
     // upscaleSize is optional ("assumed maxUpscaleSize otherwise"); when the title stated it AND the output
     // resource disagrees, one of the two is wrong and there is no way to tell which from here.
     if (f.declared_upscale_w != 0u && f.declared_upscale_h != 0u && f.output_w != 0u && f.output_h != 0u &&

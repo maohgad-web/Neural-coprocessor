@@ -100,6 +100,21 @@ int main()
         f.output_w = 3839;                                          // one pixel narrower than declared
         expect_named(dc_output_extent_mismatch, "output extent mismatch", f);
     }
+    {
+        // [F2 2026-12-08] THE CREATE DESC'S CEILING IS ENFORCED, NOT JUST PRINTED. The dispatch renders
+        // 2560x1440 / upscales to 3840x2160; a create that promised less is a title asking for a buffer it
+        // never got.
+        desc_fields f = sane();
+        f.create_max_w = 1920; f.create_max_h = 1080;
+        f.create_max_uw = 3840; f.create_max_uh = 2160;
+        expect_named(dc_render_exceeds_create, "render above create max", f);
+    }
+    {
+        desc_fields f = sane();
+        f.create_max_w = 2560; f.create_max_h = 1440;
+        f.create_max_uw = 1920; f.create_max_uh = 1080;
+        expect_named(dc_upscale_exceeds_create, "upscale above create max", f);
+    }
     { desc_fields f = sane(); f.jitter_x = 1.5f;  expect_named(dc_jitter_out_of_range, "jitter x > 1", f); }
     { desc_fields f = sane(); f.jitter_y = -1.5f; expect_named(dc_jitter_out_of_range, "jitter y < -1", f); }
     {
@@ -153,6 +168,22 @@ int main()
         desc_fields f = sane();
         f.mvec_format = 18;                                          // R16G16_FLOAT (the measured one)
         expect_named(dc_count, "vector format 18", f);
+    }
+    {
+        // [F2 2026-12-08] the ceiling only rejects ABOVE it: a title running under its own create max
+        // (dynamic resolution) must pass, and an absent create (0/0) must leave both checks silent -
+        // refusing on an absence would be a gate invented from a missing measurement.
+        desc_fields f = sane();
+        f.create_max_w = 3840; f.create_max_h = 2160;
+        f.create_max_uw = 3840; f.create_max_uh = 2160;
+        expect_named(dc_count, "under the create maxes", f);
+    }
+    {
+        desc_fields f = sane();
+        f.render_w = 1920; f.render_h = 1080;                        // below everything
+        f.create_max_w = 2560; f.create_max_h = 1440;                // exactly the sane baseline's render
+        f.create_max_uw = 3840; f.create_max_uh = 2160;
+        expect_named(dc_count, "create max stated, under it", f);
     }
 
     // ---- 4. the injection is its own id and never bends a real check ---------------------------

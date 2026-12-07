@@ -162,6 +162,13 @@ const uint32_t UP_MVEC_JITTERED = FFX_UPSCALE_ENABLE_MOTION_VECTORS_JITTER_CANCE
 const uint32_t UP_DEPTH_INVERTED = FFX_UPSCALE_ENABLE_DEPTH_INVERTED;
 const uint32_t UP_HDR = FFX_UPSCALE_ENABLE_HIGH_DYNAMIC_RANGE;
 const uint32_t UP_AUTO_EXPOSURE = FFX_UPSCALE_ENABLE_AUTO_EXPOSURE;
+// [R2b 2026-12-08] THE ONE DISPATCH FLAG THERE IS. `ffxDispatchDescUpscale::flags` is "zero or a combination of
+// values from FfxApiDispatchFsrUpscaleFlags", and that enum defines a single bit: DRAW_DEBUG_VIEW - "the output
+// resource will contain debug views with relevant information". A debug view is not the game's frame; handing it
+// downstream would transport a visualisation (and the frame generator would interpolate it). Read here, gated in
+// on_upscale; the static_assert makes a future header that moves the bit fail the build.
+const uint32_t UP_DISPATCH_DEBUG_VIEW = (uint32_t)FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW;
+static_assert(FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW == 1, "R2b: the dispatch debug-view bit is no longer 1");
 const uint32_t MGPU_FFX_DESC_BYTES = (uint32_t)sizeof(ffxDispatchDescUpscale);
 const uint32_t MGPU_FFX_RESOURCE_BYTES = (uint32_t)sizeof(FfxApiResource);
 #else
@@ -182,6 +189,9 @@ const size_t D_CAMNEAR = 412, D_CAMFAR = 416, D_CAMFOV = 420, D_DISPFLAGS = 428;
 const size_t C_FLAGS = 16, C_MAXRENDER = 20, C_MAXUPSCALE = 28;   // ffxCreateContextDescUpscale, 48 bytes
 const size_t R_PTR = 0, R_FORMAT = 12, R_WIDTH = 16, R_HEIGHT = 20, R_STATE = 40;   // FfxApiResource, 48 bytes
 const uint32_t UP_DISPLAY_RES_MVEC = 1u << 1, UP_MVEC_JITTERED = 1u << 2, UP_DEPTH_INVERTED = 1u << 3, UP_HDR = 1u << 0, UP_AUTO_EXPOSURE = 1u << 5;
+// [R2b 2026-12-08] the dispatch debug-view bit, from the header's own enum when there is a header (the constant
+// above asserts it) and the documented value 1 when there is not.
+const uint32_t UP_DISPATCH_DEBUG_VIEW = 1u << 0;
 const uint32_t MGPU_FFX_DESC_BYTES = (uint32_t)D_SIZE;
 // Without AMD's header there is nothing to ask for the size, so this is the number the three compiled headers
 // agree on (48: state is the last field, at 40, and the struct is 8-aligned).
@@ -225,7 +235,20 @@ std::atomic<bool> g_said_first{false}, g_said_state{false}, g_said_masks{false};
 // guard refused, and the per-check latches make each finding say its own line exactly once.
 std::atomic<bool> g_desc_test{false};
 std::atomic<unsigned long long> g_n_desc_bad{0};
+// [R2b 2026-12-08] frames refused because the title asked for the upscaler's DEBUG VIEW. Counted apart from
+// desc-bad (that counter means "the descriptor could not be named"; this one means "the frame is a debug view").
+std::atomic<unsigned long long> g_n_debug_view{0};
 std::atomic<bool> g_said_check[mgpu::altffx::dc_count];
+// [F1b 2026-12-08] THE INJECTION IS BOUNDED. `FfxDescTest=1` used to refuse EVERY upscale frame, so a test
+// arm did not merely show the alarm - it turned the session into a title that never publishes a contract.
+// That is not a neutral state: `vectors_contract()` answers "no contract", which several modules read as a
+// property of the TITLE, and on 2026-12-07 23:30 that is exactly how MVecLearned=99 got written into
+// mgpu.ini (the next four launches then armed the vector lane synthetic 30-38 s before the title's own FSR
+// context existed, and the frame generator never got a vector). The test now refuses the first
+// `FfxDescTestCount` upscale frames (default 1) and passes every later one: the alarm is still seen
+// (METHOD rule 1) and the session stays an ordinary contract title.
+std::atomic<unsigned> g_desc_test_left{0u};   // frames still to refuse; 0 = not injecting
+static unsigned g_desc_test_n = 0u;           // what FfxDescTestCount said, for the one-shot line
 
 inline bool own_call(void *ret)
 {
@@ -366,8 +389,13 @@ read_result read_up(const void *src, up_fields &f)
 // different findings; a single latch would let the first one silence the others for the rest of the run -
 // the same mistake the size gate made in F1 and the DLSS output check made in M6c.
 //
-// FfxDescTest=1 injects ONE failure (check `injected`) so the alarm can be seen to fire. Without having seen
-// it fire, a quiet `desc-bad=0` is indistinguishable from a guard that never ran (METHOD rule 1).
+// FfxDescTest=1 injects BOUNDED failures (check `injected`) so the alarm can be seen to fire. Without having
+// seen it fire, a quiet `desc-bad=0` is indistinguishable from a guard that never ran (METHOD rule 1).
+// [F1b 2026-12-08] HOW MANY, AND WHY NOT "ALL". The first version refused every frame of the session. That
+// made the alarm visible and simultaneously made the session a title with no contract - which other modules
+// then measured as a fact about the title (23:30 KCD2 wrote MVecLearned=99 out of exactly that state; see
+// g_desc_test_left's note). The count is `FfxDescTestCount` (default 1, once per process), so a test run
+// still prints `check=injected`, and every frame after the budget publishes normally.
 //
 // The nine checks, their ids and their names live in ffx_desc_guard.hpp, so they can be - and are - proven
 // one at a time without a game (tests/ffx_desc_guard_test.cpp). This file owns only the calling, the counting
@@ -386,6 +414,13 @@ mgpu::altffx::desc_fields to_desc_fields(const up_fields &f, unsigned uw, unsign
     d.output_w = f.ow; d.output_h = f.oh;
     d.mvec_format = f.mvec_format;
     d.jitter_x = f.jitter_x; d.jitter_y = f.jitter_y;
+    // [F2 2026-12-08] the create descriptor's ceiling, as the create hook stored it. 0/0 = no create was
+    // intercepted (the context predates the hook), and then the two checks stay silent - refusing on an absent
+    // ceiling would be a gate invented from an absence.
+    const unsigned long long mre = g_create_max_render.load(std::memory_order_relaxed);
+    const unsigned long long mup = g_create_max_upscale.load(std::memory_order_relaxed);
+    d.create_max_w = (unsigned)(mre >> 32); d.create_max_h = (unsigned)mre;
+    d.create_max_uw = (unsigned)(mup >> 32); d.create_max_uh = (unsigned)mup;
     return d;
 }
 
@@ -447,7 +482,7 @@ void say_unknown(const up_fields &f, mgpu::altffx::desc_check_id id, bool inject
              "published and nothing from it is handed to the vector or depth lane; the game's own FSR dispatch still "
              "runs, so the title is no poorer than without FfxHook. Said once per check.",
              (unsigned long long)TYPE_DISPATCH_UPSCALE, hex, mgpu::altffx::check_name(id),
-             injected ? " (FfxDescTest=1 forced this one)" : "");
+             injected ? " (FfxDescTest=1 forced this one; bounded, the route publishes again after the budget)" : "");
     // A fault is an error (something we cannot name would otherwise have been transported); the injection is a
     // warning, because it is our own doing and says so.
     if (injected) mgpu::diag::warn(l); else mgpu::diag::error(l);
@@ -479,60 +514,118 @@ void say_unknown(const up_fields &f, mgpu::altffx::desc_check_id id, bool inject
 //
 // What is printed unconditionally (key or no key) is WHAT THE TITLE STATED. That is a measurement, and it is the
 // only way to answer "does this title's descriptor actually carry a camera" without arming anything.
+//
+// [F4 2026-12-08] THE KEYS ARE READ IN init(), NOT HERE. They used to be function-local `static const`s, so the
+// first upscale frame opened mgpu.ini on the game's render thread - the one place this route is otherwise
+// careful never to do I/O (FfxMaskTest/FfxDescTest are read at install for exactly that reason).
+// [F4] AND THE ONE-SHOT CANNOT LATCH A DEGENERATE FIRST FRAME. The old latch printed the first upscale frame
+// whatever it saw; a title whose first dispatch carries near=0/0 (or render=0) then read usable=NO for the rest
+// of the run while every later frame was fine. Now: the first frame is printed, the first USABLE tuple is
+// printed again, and a change is printed once (rate-limited - a scope/zoom moves fov continuously).
+bool  g_lens_on = false, g_lens_use_inputs = true;
+float g_lens_cfg_near = 0.0f, g_lens_cfg_far = 0.0f, g_lens_cfg_vfov_deg = 0.0f, g_lens_cfg_hfov_deg = 0.0f;
 void publish_lens(const up_fields &f, unsigned rw, unsigned rh, bool may_publish)
 {
-    static const bool lens_on = (ini_int("FsrPublishLens", 0) == 1);
-    static const bool use_inputs = (ini_int("FsrUseFsrInputValues", 1) != 0);
-    static const float cfg_near = ini_float("FsrCameraNear", 0.0f);     // 0 = NOT STATED, not a guess
-    static const float cfg_far = ini_float("FsrCameraFar", 0.0f);
-    static const float cfg_vfov_deg = ini_float("FsrVerticalFov", 0.0f);
-    static const float cfg_hfov_deg = ini_float("FsrHorizontalFov", 0.0f);
-
     float lens_near = 0.0f, lens_far = 0.0f, lens_fov = 0.0f;
     const char *nf_src = "nothing stated";
     const char *fov_src = "nothing stated";
 
-    if (use_inputs && f.cam_near > 0.0f && f.cam_far > f.cam_near)
+    if (g_lens_use_inputs && f.cam_near > 0.0f && f.cam_far > f.cam_near)
     {
         lens_near = f.cam_near; lens_far = f.cam_far; nf_src = "the title";
     }
-    else if (cfg_near > 0.0f && cfg_far > cfg_near)
+    else if (g_lens_cfg_near > 0.0f && g_lens_cfg_far > g_lens_cfg_near)
     {
-        lens_near = cfg_near; lens_far = cfg_far; nf_src = "FsrCameraNear/Far";
+        lens_near = g_lens_cfg_near; lens_far = g_lens_cfg_far; nf_src = "FsrCameraNear/Far";
     }
 
-    if (use_inputs && f.cam_fov_vertical > 0.01f && f.cam_fov_vertical < 3.2f)
+    if (g_lens_use_inputs && f.cam_fov_vertical > 0.01f && f.cam_fov_vertical < 3.2f)
     {
         lens_fov = f.cam_fov_vertical; fov_src = "the title";
     }
-    else if (cfg_vfov_deg > 0.0f)
+    else if (g_lens_cfg_vfov_deg > 0.0f)
     {
-        lens_fov = cfg_vfov_deg * 0.0174532925f; fov_src = "FsrVerticalFov";
+        lens_fov = g_lens_cfg_vfov_deg * 0.0174532925f; fov_src = "FsrVerticalFov";
     }
-    else if (cfg_hfov_deg > 0.0f && rw != 0u && rh != 0u)
+    else if (g_lens_cfg_hfov_deg > 0.0f && rw != 0u && rh != 0u)
     {
-        const float h = cfg_hfov_deg * 0.0174532925f;
+        const float h = g_lens_cfg_hfov_deg * 0.0174532925f;
         lens_fov = 2.0f * atanf(tanf(h * 0.5f) / ((float)rw / (float)rh));
         fov_src = "FsrHorizontalFov (through the frame's aspect)";
     }
 
     const bool complete = lens_near > 0.0f && lens_far > lens_near && lens_fov > 0.01f && rw != 0u && rh != 0u;
 
-    static std::atomic<bool> said_decl{false};
-    if (!said_decl.exchange(true))
+    // [F5 2026-12-08] WHAT THE fov NUMBER IMPLIES HORIZONTALLY. `cameraFovAngleVertical` is documented as a
+    // vertical fov, but a title that puts its HORIZONTAL (or its engine's `fov` setting) in this field produces
+    // exactly the same shape of number - nothing in the descriptor distinguishes them. Printing the implied
+    // horizontal lets a reader compare it with the game's own FOV setting; the SUSPECT latch below fires only
+    // for values no perspective camera has, because 71 deg vertical on a 16:9 frame (=> 100 deg horizontal) is
+    // wide but legal, and calling it wrong without evidence is the kind of guess this project forbids.
+    double implied_hdeg = 0.0;
+    if (lens_fov > 0.01f && rw != 0u && rh != 0u)
+        implied_hdeg = 2.0 * atan(tan((double)lens_fov * 0.5) * ((double)rw / (double)rh)) * 57.29577951;
+    const bool fov_from_title = (fov_src[0] == 't');   // "the title"
+    const bool fov_suspect = fov_from_title &&
+                             (f.cam_fov_vertical > 1.5708f || f.cam_fov_vertical < 0.0873f);   // > 90 deg or < 5 deg
+
+    const unsigned long long uf = g_n_upscale.load(std::memory_order_relaxed);
+    static bool said_first = false, said_usable = false, said_suspect = false;
+    static float last_near = 0.0f, last_far = 0.0f, last_fov = 0.0f;
+    static unsigned last_rw = 0u, last_rh = 0u;
+    static unsigned long long last_said_uf = 0ull;
+    auto differs = [](float a, float b)
     {
-        char l[620];
+        const float d = (a > b) ? (a - b) : (b - a);
+        const float m = (a < 0.0f ? -a : a) + (b < 0.0f ? -b : b);
+        return d > 1.0e-3f * (m > 1.0f ? m : 1.0f);
+    };
+    const bool changed = said_first && (differs(lens_near, last_near) || differs(lens_far, last_far) ||
+                                        differs(lens_fov, last_fov) || rw != last_rw || rh != last_rh);
+    const bool first = !said_first;
+    const bool became_usable = !first && complete && !said_usable;
+    if (first || became_usable || (changed && uf - last_said_uf >= 600ull))
+    {
+        // [F4] fovY is the value IN FORCE (the title's own when it is usable, else the configured one), because
+        // that is what builds the projection; when the title DID state one and it was not usable, say what it
+        // stated. The old line always printed the title's raw number, so a config fallback looked like the title's.
+        char stated[110];
+        stated[0] = '\0';
+        if (!fov_from_title && f.cam_fov_vertical > 0.0f)
+            snprintf(stated, sizeof stated, " (the title stated %.4f rad, not usable)",
+                     (double)f.cam_fov_vertical);
+        char l[880];
         snprintf(l, sizeof l,
-                 "[MGPU][R381] FSR LENS DECLARED at the title's upscale call: near=%.4f far=%.4f fovY=%.4f rad (%.2f deg), "
-                 "render %ux%u | usable=%s (near/far from %s, fov from %s) | FsrPublishLens=%d. This is what the "
-                 "descriptor states - printed whether or not the key lets it be published.",
-                 (double)f.cam_near, (double)f.cam_far, (double)f.cam_fov_vertical,
-                 (double)f.cam_fov_vertical * 57.29577951, rw, rh, complete ? "yes" : "NO", nf_src, fov_src,
-                 lens_on ? 1 : 0);
+                 "[MGPU][R381] FSR LENS %s: near=%.4f far=%.4f fovY=%.4f rad (%.2f deg)%s, render %ux%u | implies "
+                 "hFOV=%.2f deg at aspect %.3f | usable=%s (near/far from %s, fov from %s) | FsrPublishLens=%d. "
+                 "This is what the descriptor states (or the configured fallback) - printed whether or not the key "
+                 "lets it be published.",
+                 first ? "DECLARED at the title's upscale call"
+                       : (became_usable ? "NOW USABLE (the first frames did not state a whole lens)" : "CHANGED"),
+                 (double)lens_near, (double)lens_far, (double)lens_fov,
+                 (double)lens_fov * 57.29577951, stated, rw, rh, implied_hdeg,
+                 (rw != 0u && rh != 0u) ? (double)rw / (double)rh : 0.0,
+                 complete ? "yes" : "NO", nf_src, fov_src, g_lens_on ? 1 : 0);
         mgpu::diag::info(l);
+        said_first = true;
+        if (complete) said_usable = true;
+        last_near = lens_near; last_far = lens_far; last_fov = lens_fov; last_rw = rw; last_rh = rh;
+        last_said_uf = uf;
+    }
+    if (fov_suspect && !said_suspect)
+    {
+        said_suspect = true;
+        char l[520];
+        snprintf(l, sizeof l,
+                 "[MGPU][R381] FSR LENS fov SUSPECT: the descriptor states fovY=%.4f rad (%.2f deg), which implies a "
+                 "%.2f deg horizontal at this frame's aspect - no perspective camera has that. Check whether this "
+                 "field carries a horizontal or a diagonal fov (the game's own FOV setting is the reference), and "
+                 "use FsrPublishLens=0 for an A/B if it does. Nothing was changed here.",
+                 (double)f.cam_fov_vertical, (double)f.cam_fov_vertical * 57.29577951, implied_hdeg);
+        mgpu::diag::warn(l);
     }
 
-    if (!may_publish || !lens_on || !complete) return;
+    if (!may_publish || !g_lens_on || !complete) return;
 
     mgpu::calibrator::cam c{};
     c.near_v = lens_near;
@@ -615,7 +708,8 @@ void on_upscale(const up_fields &f)
     // property of the descriptor, and the answer must be readable even on a frame the guard refuses.
     publish_lens(f, rw, rh, false);
     {
-        const bool inject = g_desc_test.load(std::memory_order_relaxed) != 0;
+        const bool inject = g_desc_test_left.load(std::memory_order_relaxed) != 0u;
+        if (inject) g_desc_test_left.fetch_sub(1u, std::memory_order_relaxed);
         const mgpu::altffx::desc_fields d = to_desc_fields(f, uw, uh);
         const mgpu::altffx::desc_check_id bad = mgpu::altffx::descriptor_fault(d, inject);
         if (bad != mgpu::altffx::dc_count)
@@ -626,6 +720,29 @@ void on_upscale(const up_fields &f)
             if (say) say_unknown(f, bad, inject);
             return;
         }
+    }
+
+    // [R2b 2026-12-08] A DEBUG VIEW IS NOT THE GAME'S FRAME. `ffxDispatchDescUpscale::flags` carries one defined
+    // bit (DRAW_DEBUG_VIEW): the output is a visualisation of the upscaler's internals, not the picture. Until
+    // this gate existed the flag was parsed and dropped, so a title with a debug view enabled would have had
+    // that view transported, published as the contract and tagged for interpolation. Refused here, before the
+    // masks, the camera effect and the table: the game still draws its own FSR frame, we simply hand nothing on.
+    // Counted apart from desc-bad (this is not "a descriptor we cannot name") and named once.
+    if ((f.dispatch_flags & UP_DISPATCH_DEBUG_VIEW) != 0u)
+    {
+        g_n_debug_view.fetch_add(1ull, std::memory_order_relaxed);
+        static std::atomic<bool> said_dbg{false};
+        if (!said_dbg.exchange(true))
+        {
+            char l[420];
+            snprintf(l, sizeof l,
+                     "[MGPU][R381] FSR DISPATCH DRAW_DEBUG_VIEW: the title asked the upscaler for its debug view "
+                     "(flags=0x%X). The frame is NOT published and nothing from it is handed to the lanes - a "
+                     "visualisation is not the game's picture. Counted apart from desc-bad; said once.",
+                     (unsigned)f.dispatch_flags);
+            mgpu::diag::warn(l);
+        }
+        return;
     }
 
     // [F1] THE TWO OPTIONAL GUIDES AND THE SIZE RULE. A guide smaller than the render size is not a mask of
@@ -889,7 +1006,8 @@ void say_create(const create_scan &cs)
         snprintf(l, sizeof l,
                  "[MGPU][R381] UPSCALE CREATE: flags=0x%llX maxRender=%ux%u maxUpscale=%ux%u | version desc %s | "
                  "DX12 backend desc %s | %u pNext link(s) walked. These are the sizes the title says it will run at; "
-                 "each dispatch's render/upscale is checked against them by the A3 guard.",
+                 "a dispatch that EXCEEDS either is refused by the A3 guard (render-exceeds-create / "
+                 "upscale-exceeds-create), a dispatch below them is legal (dynamic resolution).",
                  cs.flags, cs.max_rw, cs.max_rh, cs.max_uw, cs.max_uh,
                  cs.have_version ? "present (0x0001000B)" : "absent",
                  cs.have_backend ? "present (0x2)" : "NOT SEEN", cs.links);
@@ -1012,6 +1130,23 @@ void init()
     g_mask_test.store(ini_int("FfxMaskTest", 0) != 0, std::memory_order_relaxed);
     g_desc_test.store(ini_int("FfxDescTest", 0) != 0, std::memory_order_relaxed);
     {
+        // [F1b 2026-12-08] the injection's size, read here with the switch. Absent = 1 frame, which is what
+        // "show the alarm" needs; anything above it is a deliberate stress run and says so in the log.
+        int dn = ini_int("FfxDescTestCount", 1);
+        if (dn < 0) dn = 0;
+        if (dn > 1000000) dn = 1000000;
+        g_desc_test_n = g_desc_test.load(std::memory_order_relaxed) ? (unsigned)dn : 0u;
+        g_desc_test_left.store(g_desc_test_n, std::memory_order_relaxed);
+    }
+    // [F4 2026-12-08] the lens keys, here with the switches (they used to be function-local statics in
+    // publish_lens, i.e. a file read on the game's render thread at the first upscale frame).
+    g_lens_on = (ini_int("FsrPublishLens", 0) == 1);
+    g_lens_use_inputs = (ini_int("FsrUseFsrInputValues", 1) != 0);
+    g_lens_cfg_near = ini_float("FsrCameraNear", 0.0f);     // 0 = NOT STATED, not a guess
+    g_lens_cfg_far = ini_float("FsrCameraFar", 0.0f);
+    g_lens_cfg_vfov_deg = ini_float("FsrVerticalFov", 0.0f);
+    g_lens_cfg_hfov_deg = ini_float("FsrHorizontalFov", 0.0f);
+    {
         char l[640];
         snprintf(l, sizeof l,
                  "[MGPU][R381] F1 descriptor parser: %s; sizeof(dispatch)=%u bytes; sizeof(resource)=%u; "
@@ -1021,8 +1156,17 @@ void init()
                  MGPU_FFX_UPSCALER_VERSION, MGPU_FFX_UPSCALER_VERSION >> 22, (MGPU_FFX_UPSCALER_VERSION >> 12) & 0x3FFu,
                  MGPU_FFX_UPSCALER_VERSION & 0xFFFu, MGPU_FFX_VERSION_WHY,
                  g_mask_test.load(std::memory_order_relaxed) ? "FORCED TO REJECT (FfxMaskTest=1)" : "live",
-                 g_desc_test.load(std::memory_order_relaxed) ? "FORCED TO REFUSE EVERY FRAME (FfxDescTest=1)" : "live");
+                 g_desc_test.load(std::memory_order_relaxed) ? "INJECTING: the first N upscale frame(s) refused (FfxDescTest=1)" : "live");
         mgpu::diag::info(l);
+        if (g_desc_test.load(std::memory_order_relaxed))
+        {
+            char li[360];
+            snprintf(li, sizeof li, "[MGPU][R381] FfxDescTest=1: %u upscale frame(s) will be refused (check=injected), "
+                     "then the route publishes normally. This is bounded on purpose: a session that never publishes a "
+                     "contract reads as a title with no contract, and that is not a property of the title (2026-12-08).",
+                     g_desc_test_n);
+            mgpu::diag::info(li);
+        }
     }
     mgpu::diag::info("[MGPU][R381] FfxHook=1: the FSR contract route (N01950's inline hook on the FidelityFX API). It installs "
                      "when the game has loaded its FSR DLL; until then one check per present. It reads the game's FSR upscale "
@@ -1085,11 +1229,11 @@ void uninstall()
     char l[420];
     snprintf(l, sizeof l, "[MGPU][R381] hook removed. Totals: game dispatches %llu, of them FSR upscale %llu | published %llu | "
              "left to DLSS %llu | state not mapped %llu | read faults %llu | the bridge's own calls %llu | "
-             "descriptor refused %llu.",
+             "descriptor refused %llu | draw-debug-view refused %llu.",
              g_n_dispatch.load(std::memory_order_relaxed), g_n_upscale.load(std::memory_order_relaxed),
              g_n_published.load(std::memory_order_relaxed), g_n_yield.load(std::memory_order_relaxed),
              g_n_state.load(std::memory_order_relaxed), g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed),
-             g_n_desc_bad.load(std::memory_order_relaxed));
+             g_n_desc_bad.load(std::memory_order_relaxed), g_n_debug_view.load(std::memory_order_relaxed));
     mgpu::diag::info(l);
 #endif
 }
@@ -1123,12 +1267,19 @@ void print_counters()
 {
     const unsigned long long d = g_n_dispatch.load(std::memory_order_relaxed);
     const unsigned long long lu = g_last_up_dispatch.load(std::memory_order_relaxed);
+    // [F1b 2026-12-08] the injection is bounded now, so the suffix must say where it is (left of N), not
+    // "every frame refused" - that sentence was true of the old switch and is false of this one.
+    char dt[132];
+    dt[0] = '\0';
+    if (g_desc_test.load(std::memory_order_relaxed))
+        snprintf(dt, sizeof dt, " (FfxDescTest=1: %u of %u injected refusal(s) left)",
+                 g_desc_test_left.load(std::memory_order_relaxed), g_desc_test_n);
     char l[860];
     snprintf(l, sizeof l,
              "[MGPU][R381] FSR COUNTERS: dispatch=%llu | upscale=%llu | published=%llu | yielded=%llu (fg=%llu scene=%llu) | "
              "state-unmapped=%llu | fault=%llu | own=%llu | last-upscale-at-dispatch=%llu (%llu dispatch ago) | "
              "scene_captures=%llu | fg_captures=%llu | scene_nonfg=%llu | game_fg_active=%d | masks bound=%llu rejected=%llu | "
-             "desc-bad=%llu%s",
+             "desc-bad=%llu | debug-view=%llu%s",
              d, g_n_upscale.load(std::memory_order_relaxed), g_n_published.load(std::memory_order_relaxed),
              g_n_yield.load(std::memory_order_relaxed), g_n_yield_fg.load(std::memory_order_relaxed),
              g_n_yield_scene.load(std::memory_order_relaxed), g_n_state.load(std::memory_order_relaxed),
@@ -1137,8 +1288,7 @@ void print_counters()
              mgpu::calibrator::fg_captures(), scene_caps(),
              mgpu::calibrator::game_fg_active() ? 1 : 0,
              g_n_mask_bound.load(std::memory_order_relaxed), g_n_mask_rejected.load(std::memory_order_relaxed),
-             g_n_desc_bad.load(std::memory_order_relaxed),
-             g_desc_test.load(std::memory_order_relaxed) ? " (FfxDescTest=1: every frame refused by the guard)" : "");
+             g_n_desc_bad.load(std::memory_order_relaxed), g_n_debug_view.load(std::memory_order_relaxed), dt);
     mgpu::diag::info(l);
 }
 }   // namespace
