@@ -21,6 +21,7 @@
 #include <windows.h>
 
 #include <d3d12.h>
+#include <dxgi.h>          // [R3 2026-12-08] IDXGIDevice/IDXGIAdapter: which card owns this session
 
 #include <atomic>
 #include <cstdint>
@@ -100,6 +101,26 @@ bool g_force_reset = false;
 // resource disagrees with cbFSR2" are different findings with different fixes. While they shared a flag, the
 // first to fire silenced the other for the rest of the session - which is how a real size mismatch could go
 // unreported because a menu had already printed the harmless one.
+// [R3 2026-12-08] the vendor of the adapter that owns `device`, 0 when it cannot be asked. One QueryInterface,
+// one GetAdapter, one GetDesc - and only at the first B-route frame (sess_open is a one-shot).
+unsigned device_vendor_id(void *device)
+{
+    auto *dev = static_cast<ID3D12Device *>(device);
+    if (dev == nullptr) return 0u;
+    IDXGIDevice *dxgi = nullptr;
+    if (FAILED(dev->QueryInterface(IID_PPV_ARGS(&dxgi))) || dxgi == nullptr) return 0u;
+    unsigned vid = 0u;
+    IDXGIAdapter *ad = nullptr;
+    if (SUCCEEDED(dxgi->GetAdapter(&ad)) && ad != nullptr)
+    {
+        DXGI_ADAPTER_DESC d{};
+        if (SUCCEEDED(ad->GetDesc(&d))) vid = (unsigned)d.VendorId;
+        ad->Release();
+    }
+    dxgi->Release();
+    return vid;
+}
+
 bool g_said_session = false, g_said_create_first = false, g_said_bad_extent = false, g_said_output_mismatch = false;
 unsigned long long g_evals = 0, g_fails = 0;
 unsigned g_fail_lines = 0;
@@ -126,6 +147,25 @@ bool sess_open(void *device)
     if (!tried)
     {
         tried = true;
+        // [R3 2026-12-08] WHICH CARD OWNS THIS SESSION, SAID OUT LOUD - A DIAGNOSIS, NOT A GATE.
+        // This route creates its NGX feature on the GAME's device and records into the GAME's command list (the
+        // header above argues why). On a machine whose render card is not NVIDIA that can only work if something
+        // provides nvngx on that device - a translation layer - and the failure without one is an opaque
+        // Available=0 / FeatureInitResult, which reads like a broken install. So: name the device's vendor before
+        // the session line. Nothing is refused, skipped or reordered: FfxBackend still decides, and a machine
+        // that ships such a layer keeps working exactly as before.
+        const unsigned vid = device_vendor_id(device);
+        if (vid != 0u && vid != 0x10DEu)
+        {
+            char r3[720];
+            snprintf(r3, sizeof r3,
+                     "[MGPU][R381p] FfxBackend=1 ON A RENDER DEVICE THAT IS NOT NVIDIA (vendor 0x%04X, NVIDIA is "
+                     "0x10DE): this route creates its NGX feature on the game's own device and command list, so on "
+                     "this machine it can only work if something provides nvngx on that device (a translation "
+                     "layer). Diagnosis only - the key still decides, nothing is refused or skipped, and the "
+                     "failure path (if any) is the same one it always was.", vid);
+            mgpu::diag::warn(r3);
+        }
         char why[640] = {};
         ok = mgpu::gpu1::ngx_sr_open(device, sess, why, sizeof why);
         if (!g_said_session)
