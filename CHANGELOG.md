@@ -2,6 +2,37 @@
 
 > `pr/060-xess-fg` 相对 0.6.0 的完整差异（XeSS-FG、向量/深度通道、窗口/面板、R301、FgCutReset、HDR、FSR2→DLSS、REFramework 整合）见 README 的“我们和 0.6.0 的差别（完整版）”。
 
+## 2026-12-08（续）— FFX 路线的证据纪律（`fsr-evidence-20261208`）
+
+### 一句话
+
+不扩能力，只把 FFX（A 段）路线上的**量具与结论**变成有证据的：测试注入有界、create 期的尺寸上限真的被检查、调试视图被拒、镜头行可判读、写进 ini 的标题结论必须先见过一次契约、非 NVIDIA 渲染设备有一行能读懂的诊断。
+
+### 新增
+
+- **`FfxDescTestCount`**（测试键，默认 1）：`FfxDescTest=1` 现在只拒前 N 个 upscale 帧，之后照常发布。旧行为是整局拒绝（`dispatch=2276 published=0`），会把这一局伪装成"没有契约的标题"——12-07 23:30 的 ini 污染正是从这里开始的。
+- **`debug-view=` 计数**与一次性行 `[R381] FSR DISPATCH DRAW_DEBUG_VIEW`：`ffxDispatchDescUpscale::flags` 的唯一已定义位 `FFX_UPSCALE_FLAG_DRAW_DEBUG_VIEW` 置位时，该帧不发布、不进车道、不喂相机。
+- **`FSR LENS … DECLARED / NOW USABLE / CHANGED`** 三段式行 + `implies hFOV=` + 一次性 `FOV SUSPECT`：镜头 one-shot 不再能锁死首帧的退化值，`fovY=` 打生效值（配置兜底时另标标题原始值）。
+- **`title_verdict_needs_a_contract()`**：`[R311e]` 与 `[R278]` 的"关掉向量"类写入必须先在本会话见过一次生产者发布契约，否则不写盘并打 `is NOT written (no contract was observed in this session)`。tap 自己的键（candidate/units/signs/正向 learned）豁免。
+- **`[R381p] FfxBackend=1 ON A RENDER DEVICE THAT IS NOT NVIDIA`**：B 段首次开 DLSS 会话时读游戏设备厂商并警告一次（只诊断，不拒绝）。
+
+### 修复
+
+- **`[R381] UPSCALE CREATE` 的注释宣称了代码里不存在的检查**：`maxRenderSize`/`maxUpscaleSize` 此前只被打印，从未被守卫使用。现进 `desc_fields`，`render-exceeds-create` / `upscale-exceeds-create` 两条具名检查超上限即拒（低于上限合法，动态分辨率必须通过），离线测试逐条自证。
+- **`[R311e]` 不再写 `MVecLearned=99`**：该键被 arm 路径读成"从 arm 起绑零场"（一个关于**标题**的断言），而 R311e 只测到了"我们自己的提取不是本作运动"。改写 `MVecTap=0 + MVecExtractOff=1`，并说明真无向量的标题用 `MVecHoldD3D12=` 收口。
+- **`cam=lens(no view)`**：`cam=absent` 此前只表达"没有视图基"，于是"有镜头、没矩阵"的 FFX 相机在 feed 行上被写成 `proj=derived | cam=absent`。新增只读字段 `cam_lens`（guides → pipe 快照 → feed），只增值、无消费者分支。
+
+### 实测
+
+- 注入局（KCD2，01:18）：`desc-bad=1` 后 `published=81 → 1281`，`presents=600/1200 framesPresented=2 gen_enabled=1 genResult=0`；旧版同路线 `published=0 desc-bad=2276`。
+- 正常局（KCD2，02:00，`A6806383`）：`desc-bad=0 | debug-view=0`、`[R309]/[R311e]/[R278]` 0 条、`[R280] MVEC EXTRACT armed` 0 条、`xfg_note_mvec=577 → 2377`、`presents=2400 framesPresented=2 gen_enabled=1 genResult=0`、`[R63] 2701/2701`、`DEVICE_HUNG 0`、非 N 卡警告 0 条（N 卡，正确沉默）。
+- 镜头局（KCD2，01:29）：`fovY=1.2492 rad (71.57 deg) … implies hFOV=105.00 deg at aspect 1.808 | usable=yes`、`cam=lens(no view)`、无 `FOV SUSPECT`。
+- 离线：`tests/ffx_desc_guard_test.cpp` → `RESULT: PASS (0 failures)`（12 个 id 全部有名字且互异）。
+
+### 已知边界
+
+调试视图标题、非 NVIDIA 渲染设备、首帧退化标题三者**没有实机样本**；R2 的注入验收局仍待跑；相机 fov 的垂直/水平语义只能靠"改游戏内 FOV 看 `FSR LENS CHANGED`"判定。详见 `docs/UPDATE_20261208_ZH.md`。
+
 ## 2026-12-08 — FSR 全系适用性（A1–A3）
 
 ### 一句话

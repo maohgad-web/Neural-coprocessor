@@ -4,7 +4,7 @@
 
 **[English](README_EN.md)** | **简体中文**
 
-![release](https://img.shields.io/badge/release-reframework--20261207-orange)
+![release](https://img.shields.io/badge/release-fsr--evidence--20261208-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -14,11 +14,30 @@
 
 > **下载 / Release**：<https://github.com/NO1950/Neural-coprocessor/releases>
 >
-> 最新构建：`2,148,352 B / CB1E1ACC… / 2026-12-08`（FSR 全系适用性：版本协商 + 描述符守卫）
+> 最新构建：`2,156,544 B / DDC29054… / 2026-12-08`（FFX 证据纪律：有界注入 / create 上限 / 调试视图 / 镜头行 / 标题结论要契约）
 
 ---
 
 > 本节起**按时间倒序**：最新的更新在最上面，往下是更早的版本记录。
+
+## 2026-12-08（续）新增：FFX 路线的证据纪律（`fsr-evidence-20261208`）
+
+**一句话**：这一版不加能力，只把 FFX（A 段）路线上的**量具与结论**变成有证据的。六件事，每条都有判据行。
+
+| 件 | 做什么 | 判据（日志） |
+|---|---|---|
+| **注入有界** | `FfxDescTest=1` 只拒前 N 帧（`FfxDescTestCount`，默认 1），之后照常发布 | 注入局 `desc-bad=1` 后 `published` 继续涨（旧版 `desc-bad=2276 published=0`） |
+| **create 上限** | `maxRenderSize` / `maxUpscaleSize` 真进守卫：超上限拒绝，低于上限合法（动态分辨率） | `render-exceeds-create` / `upscale-exceeds-create` |
+| **调试视图** | `DRAW_DEBUG_VIEW` 置位 ⇒ 该帧不发布、不进车道、不喂相机 | `[R381] FSR DISPATCH DRAW_DEBUG_VIEW`、`debug-view=` |
+| **镜头行** | 镜头键改在 `init()` 读；`DECLARED / NOW USABLE / CHANGED` 三段；新增 `implies hFOV=`；`FOV SUSPECT` 只对不可能的垂直 FOV | KCD2：`fovY=1.2492 rad (71.57 deg) … implies hFOV=105.00 deg at aspect 1.808` |
+| **标题结论要契约** | `[R311e]` 改写 `MVecTap=0 + MVecExtractOff=1`；两处"关掉向量"的写盘必须先在本会话见过一次契约 | `is NOT written (no contract was observed in this session)` |
+| **非 N 卡诊断** | `FfxBackend=1` 在非 NVIDIA 渲染设备上警告一次（只诊断，不拒绝） | `FfxBackend=1 ON A RENDER DEVICE THAT IS NOT NVIDIA (vendor 0x…)`；N 卡上不出现 |
+
+**为什么会有这一版**：KCD2 在 12-07 有一局能出帧（`framesPresented=2 genResult=0`），之后全输（先 `-14`、再 `gen_enabled=0`）。复盘下来是一条 ini 键——故障注入局整局拒帧 ⇒ 契约表永远空 ⇒ 某个模块把"本标题没有向量"写进 ini ⇒ 之后每一局都在标题自己的 FSR 上下文出现之前 30–38 s 就把向量车道降成 synthetic，帧生成拿不到向量。两处修法（注入有界 + 没有证据不许下结论）**都不看标题、不看厂商**。
+
+**实测**：注入局 `desc-bad=1` 后恢复发布（`published=81 → 1281`）；正常局 `desc-bad=0 | debug-view=0`、`xfg_note_mvec=577 → 2377`、`presents=2400 framesPresented=2 gen_enabled=1 genResult=0`、`[R63] 2701/2701`、`DEVICE_HUNG 0`；离线守卫测试 `RESULT: PASS (0 failures)`。
+
+**未证明**：真正的调试视图标题、非 NVIDIA 渲染设备、首帧退化的标题都没有实机样本；R2 的注入验收局仍待跑。详见 [`docs/UPDATE_20261208_ZH.md`](docs/UPDATE_20261208_ZH.md)。
 
 ## 2026-12-08 新增：FSR 全系（3.1 / 4.x）的适用性从"猜"变成"自证"
 

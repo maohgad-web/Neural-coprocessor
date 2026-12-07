@@ -4,7 +4,7 @@
 
 **English** | **[简体中文](README.md)**
 
-![release](https://img.shields.io/badge/release-reframework--20261207-orange)
+![release](https://img.shields.io/badge/release-fsr--evidence--20261208-orange)
 ![platform](https://img.shields.io/badge/platform-Windows%20x64-blue)
 ![license](https://img.shields.io/badge/license-MIT-green)
 
@@ -12,9 +12,28 @@
 
 > **Note:** this is a maintenance fork of `maohgad-web/Neural-coprocessor` 0.6.0, not the author's original release. The branch `pr/060-xess-fg` carries a large XeSS-FG / depth / vector / panel delta plus the 2026-12-05 HDR work. Read the HDR matrix before enabling HDR + frame generation.
 
-> **Latest build:** `2,148,352 B / CB1E1ACC… / 2026-12-08` (FSR family coverage: version negotiation + descriptor guard)
+> **Latest build:** `2,156,544 B / DDC29054… / 2026-12-08` (FFX evidence discipline: bounded injection / create ceiling / debug view / lens line / title verdicts need a contract)
 
 ---
+
+## 2026-12-08 (cont.) — evidence discipline on the FFX route (`fsr-evidence-20261208`)
+
+**One line:** no new capability; this release makes the FFX (A-stage) route's instruments and conclusions *provable*. Six changes, each with its own log line.
+
+| Piece | What it does | Evidence (log) |
+|---|---|---|
+| **Bounded injection** | `FfxDescTest=1` refuses only the first N upscale frames (`FfxDescTestCount`, default 1), then publishes normally | `desc-bad=1` and `published` keeps climbing (the old build: `desc-bad=2276 published=0`) |
+| **Create-time ceiling** | `maxRenderSize` / `maxUpscaleSize` are now guard fields: a dispatch ABOVE either is refused, one below is legal (dynamic resolution) | `render-exceeds-create` / `upscale-exceeds-create` |
+| **Debug view** | `DRAW_DEBUG_VIEW` set ⇒ the frame is not published, not handed to the lanes, not fed as a camera | `[R381] FSR DISPATCH DRAW_DEBUG_VIEW`, counter `debug-view=` |
+| **Lens line** | the five lens keys are read in `init()`; the one-shot prints at the first frame, at the first usable tuple and on change; new `implies hFOV=`; `FOV SUSPECT` only for a vertical fov no camera has | KCD2: `fovY=1.2492 rad (71.57 deg) … implies hFOV=105.00 deg at aspect 1.808` |
+| **A title verdict needs a contract** | `[R311e]` now writes `MVecTap=0 + MVecExtractOff=1`; both "close the vector lane" writes require that some producer published a contract in this session | `is NOT written (no contract was observed in this session)` |
+| **Non-NVIDIA render device** | `FfxBackend=1` warns once when the game's device is not NVIDIA (diagnosis only, nothing refused) | `FfxBackend=1 ON A RENDER DEVICE THAT IS NOT NVIDIA (vendor 0x…)`; absent on an NVIDIA render card |
+
+**Why this release exists.** On KCD2 one run on 12-07 produced frames (`framesPresented=2 genResult=0`) and every later run did not (`-14`, then `gen_enabled=0`). The cause was one ini key: a fault-injection arm refused every FSR frame of its session, the contract table stayed empty, a module wrote "this title has no vectors" into `mgpu.ini`, and each later launch demoted the vector lane to synthetic 30-38 s before the title's own FSR context existed. Both fixes (bounded injection, no conclusion without evidence) are title-blind and vendor-blind.
+
+**Measured.** Injection arm: `desc-bad=1`, then `published=81 → 1281`. Normal arm: `desc-bad=0 | debug-view=0`, `xfg_note_mvec=577 → 2377`, `presents=2400 framesPresented=2 gen_enabled=1 genResult=0`, `[R63] 2701/2701`, `DEVICE_HUNG 0`. Offline guard self-check: `RESULT: PASS (0 failures)`.
+
+**Not yet demonstrated:** a title that actually asks for the debug view, a non-NVIDIA render device, a degenerate-first-frame title, and the R2 injection arm. See [`docs/UPDATE_20261208_ZH.md`](docs/UPDATE_20261208_ZH.md).
 
 ## 2026-12-08 — FSR 3.1 / 4.x coverage becomes provable instead of guessed
 
