@@ -1809,6 +1809,27 @@ bool status_probe_on()
 }
 // [GUIDE 2026-12-01] set_hudless()/hudless_wanted() are deleted together with the HUD-less tag they served.
 
+// [PRECONDITION 2026-12-08] GENERATION IS ENABLED BY THE FIRST PRESENT THAT CAN ACTUALLY BE TAGGED.
+//
+// Measured 2026-12-08 00:00-00:04 (KCD2): the swapchain handover completed 20-37 s BEFORE the title's
+// FSR context existed, so the first presents had no motion vectors. `tag_frame` correctly refused to
+// tag them ("tag skipped on incomplete input (mvec=NULL)"), but generation had already been switched on
+// at handover, and the provider's contract is per PRESENT - this file's own note from the 2026-11-29 run
+// says "once generation is enabled, every present has to carry the same inputs". From that first untagged
+// present on it answered genResult=-14 and the session stayed 1x: three runs in a row, while the run whose
+// handover happened to land after the contract read framesPresented=2 genResult=0.
+//
+// The bridge cannot make a title publish its contract earlier - that is the game's startup order, and the
+// REFramework-side "deterministic arm" (mgpu_re_arm_now, 2026-12-07) deliberately makes the ARM early, which
+// is exactly why the consumer can now exist before its inputs do. So the ordering is fixed on our side: the
+// handover only RECORDS the request, and the switch is thrown by the first present that carries both guides,
+// immediately before that present is tagged.
+//
+// What this is NOT: a content gate. It never turns generation off again, it holds nothing, it has no timer
+// and no cooldown, and a title whose guides are ready on its first present enables at exactly the present it
+// always did. It is the provider's own precondition, applied at the only moment it can be checked.
+std::atomic<bool> g_gen_pending{false};
+
 bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
                ID3D12Resource *color, D3D12_RESOURCE_STATES color_state,
                unsigned color_w, unsigned color_h,
@@ -1834,6 +1855,33 @@ bool tag_frame(ID3D12GraphicsCommandList *cl, unsigned long long frame,
             diag::info(l);
         }
         return false;
+    }
+    // [PRECONDITION 2026-12-08] The guides exist on THIS present, so this is the present the provider may
+    // first see generation enabled on. Enable, then tag, in that order and in the same present.
+    if (g_gen_pending.load(std::memory_order_relaxed) && efg_set_enabled != nullptr && g_ctx != nullptr)
+    {
+        const xefg_swapchain_result_t er = efg_set_enabled(g_ctx, 1u);
+        if (efg_ok(er, "SetEnabled"))
+        {
+            g_gen_pending.store(false, std::memory_order_relaxed);
+            snprintf(l, sizeof l,
+                     "[MGPU][XFG][HO] generation ENABLED at the first taggable present (source frame %llu): "
+                     "SetEnabled(1) returned %d (0 = SUCCESS). The handover no longer enables generation, so "
+                     "no present reaches the provider untagged; this one carries depth and motion vectors.",
+                     frame, (int)er);
+            diag::info(l);
+        }
+        else
+        {
+            static unsigned long long said_fail = 0;
+            if ((++said_fail % 600ull) == 1ull)
+            {
+                snprintf(l, sizeof l, "[MGPU][XFG][HO] generation still NOT enabled: SetEnabled(1) returned %d "
+                         "on a present whose guides exist. Retried on every such present; the picture stays 1x "
+                         "until it takes. x%llu.", (int)er, said_fail);
+                diag::warn(l);
+            }
+        }
     }
     // [S4 2026-11-29, revised 06:4x] THE TURNSTILE IS OFF BY DEFAULT, AND WHY.
     //
@@ -2657,11 +2705,16 @@ bool handover_arm(ID3D12CommandQueue *present_queue, IDXGISwapChain *app_chain,
     // accepted, every present came back framesPresented=1, because nobody asked.
     if (enable_generation && efg_set_enabled != nullptr)
     {
-        const xefg_swapchain_result_t er = efg_set_enabled(g_ctx, 1u);
-        snprintf(l, sizeof l, "[MGPU][XFG][HO] xefgSwapChainSetEnabled(1) returned %d (0 = SUCCESS). "
-                 "From here the proxy presents an interpolated frame between the application's.",
-                 (int)er);
-        if (efg_ok(er, "SetEnabled")) diag::info(l); else diag::warn(l);
+        // [PRECONDITION 2026-12-08] NOT enabled here. The handover can complete long before the title's
+        // upscaler contract exists (measured: 20-37 s on KCD2), and enabling generation now would make the
+        // provider validate a contract on presents whose guides do not exist yet - which it answers with -14
+        // for the rest of the session. The switch is thrown by the first present that carries both guides,
+        // inside tag_frame, right before that present is tagged.
+        g_gen_pending.store(true, std::memory_order_relaxed);
+        diag::info("[MGPU][XFG][HO] generation REQUESTED at handover and deliberately NOT enabled: the provider's "
+                   "contract is per present, and one present offered before its guides exist answers -14 for the "
+                   "rest of the run (measured 2026-12-08). The switch is thrown by the first present that carries "
+                   "depth and motion vectors, immediately before that present is tagged.");
     }
     else if (!enable_generation)
         diag::info("[MGPU][XFG][HO] 2b-1 arm: handover only - xefgSwapChainSetEnabled is NOT called, "
