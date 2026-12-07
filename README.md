@@ -49,8 +49,8 @@ A3 走 REFramework SDK；桥内 `taa_ref_catalog.hpp` 收录 14 个标题的 TDB
 
 ### 包
 
-- 全量包（以 RE2 为基准）：43 文件 / 418.9 MB，含 `source\`（我们改过的 REFramework 与 Bridge 源码补丁 + 可复现性证据）；
-- 轻量包：29 文件 / 24.6 MB（只含我们自己的代码 + 配置 + 面板 + tap + 文档）；
+- **`REFramework_pack_20261207_full.zip`**（全量）：43 文件 / 418.9 MB，含 `source\`（我们改过的 REFramework 与 Bridge 源码补丁 + 可复现性证据）；
+- **`REFramework_pack_20261207_lite.zip`**（轻量）：29 文件 / 24.6 MB（只含我们自己的代码 + 配置 + 面板 + tap + 文档）；
 - 两包都带 `check.ps1`（七条判据）与 `SHA256SUMS.txt`。
 
 ## 2026-12-06 新增：FSR2 → DLSS（原生 FSR2 游戏换超分，帧生成从 DLSS 的 evaluate 取料）

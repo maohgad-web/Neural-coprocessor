@@ -45,8 +45,8 @@ All four: `DEVICE_HUNG: 0`. KCD2's 24-bit declared depth (DXGI 44) now builds th
 
 ### Packages
 
-- Full pack (RE2-based): 43 files / 418.9 MB, including `source\` (our REFramework and Bridge patches plus the reproducibility evidence);
-- Lite pack: 29 files / 24.6 MB (our code + config + panel + tap + docs only);
+- **`REFramework_pack_20261207_full.zip`** (full): 43 files / 418.9 MB, including `source\` (our REFramework and Bridge patches plus the reproducibility evidence);
+- **`REFramework_pack_20261207_lite.zip`** (lite): 29 files / 24.6 MB (our code + config + panel + tap + docs only);
 - Both ship `check.ps1` (seven criteria) and `SHA256SUMS.txt`.
 
 ## 2026-12-06 — FSR2 → DLSS (a native FSR2 title upscales with DLSS; the frame generator takes its guides from that evaluate)
