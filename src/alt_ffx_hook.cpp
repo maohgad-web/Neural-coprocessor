@@ -18,6 +18,8 @@
 #include "diag.hpp"
 #include "gpu1_context.hpp"
 #include "mgpu_ini_parser.hpp"
+#include "probe.hpp"        // [DF-20] set_mvec_override: the FSR contract names the transport source
+#include "t119_keys.hpp"    // [DF-20] t119::mvec_contract(): the same key the NGX route's override obeys
 
 #if defined(MGPU_ALT_HOOKS)
 #include "safetyhook.hpp"
@@ -81,6 +83,11 @@ std::atomic<int> g_tries{0};
 
 std::atomic<unsigned> g_create_flags{0xFFFFFFFFu};     // the newest upscale context's flags; all ones = no create seen
 std::atomic<unsigned long long> g_n_dispatch{0}, g_n_upscale{0}, g_n_published{0}, g_n_yield{0}, g_n_fault{0}, g_n_state{0}, g_n_own{0};
+// [N1-a 2026-11-25] the yield split and the present clock. The 21:22 run could not answer "did the FSR upscale
+// call keep arriving?" because the only line that printed these counters was the uninstall total, which lands
+// after ReShade closes its log. These four make the answer visible while the game is still running, and the
+// present clock keeps printing even if nothing arrives (a probe that cannot report its own silence is not one).
+std::atomic<unsigned long long> g_n_yield_fg{0}, g_n_yield_scene{0}, g_n_present{0}, g_last_up_dispatch{0};
 unsigned long long g_expect_captures = 0ull;           // the calibrator's capture count after this route's last publish (game's render thread)
 std::atomic<bool> g_said_first{false}, g_said_state{false};
 
@@ -118,15 +125,40 @@ bool d3d_state(uint32_t ffx_state, unsigned &out)
 
 template <class T> T rd(const unsigned char *b, size_t off) { T v; memcpy(&v, b + off, sizeof v); return v; }
 
+// [N1-b 2026-11-25] THE ONE-WRITER RULE COUNTS SCENE WRITERS, NOT THE FRAME GENERATOR.
+//
+// Measured 2026-11-25 22:00 (FSR upscaling + the game's own frame generation, both on): ffxDispatch and the
+// upscale command were 1:1 every frame (dispatch=2164, upscale=2164), but `published` froze at 524 for 40 s
+// while `yielded` climbed to 1153 with fg=1152 / scene=1. When game_fg_active() fell to 0 for one sample,
+// `published` jumped +125 in the same window and the depth lane's kept jumped +161 with it ([R809c] 238 ->
+// 399). The cause is this comparison: the rule was written for "another UPSCALER declared a table this frame",
+// but scene_captures() counts every NGX evaluate the calibrator reads, and the game's DLSS-G evaluate (id 11)
+// is not an upscaler. On an FSR title it is the ONLY NGX evaluate, so the route stood down permanently.
+//
+// The comparison is now against captures that did NOT come from the frame generator. A real DLSS/NGX scene
+// feature still moves that number and still makes this route yield -- which is the rule's actual purpose.
+unsigned long long scene_caps()
+{
+    const unsigned long long s = mgpu::calibrator::scene_captures();
+    const unsigned long long f = mgpu::calibrator::fg_captures();
+    return (s >= f) ? (s - f) : 0ull;   // fg is counted after s, so this cannot be negative; clamp is belt and braces
+}
+
 void on_upscale(const unsigned char *b)
 {
     g_n_upscale.fetch_add(1ull, std::memory_order_relaxed);
-    // ONE WRITER: the DLSS route captured since this route's last frame -> the table is DLSS's this frame.
-    const unsigned long long cap = mgpu::calibrator::scene_captures();
+    // ONE WRITER: another SCENE route captured since this route's last frame -> the table is that route's.
+    const unsigned long long cap = scene_caps();
     if (cap != g_expect_captures)
     {
         g_expect_captures = cap;
         g_n_yield.fetch_add(1ull, std::memory_order_relaxed);
+        // [N1-a] WHO bumped it. game_fg_active() is the id-11 (frame generation) detector: the feature was
+        // declared and evaluated within the last 100 ms. After [N1-b] this should read scene almost always;
+        // an fg count that keeps climbing here means the subtraction and this detector disagree, and the
+        // subtraction is the one to suspect.
+        if (mgpu::calibrator::game_fg_active()) g_n_yield_fg.fetch_add(1ull, std::memory_order_relaxed);
+        else g_n_yield_scene.fetch_add(1ull, std::memory_order_relaxed);
         return;
     }
     void *cmd = rd<void *>(b, D_CMD);
@@ -161,8 +193,26 @@ void on_upscale(const unsigned char *b)
         t.have |= mgpu::calibrator::KEY_FLAGS;
     }
     if (!mgpu::calibrator::publish_external(t)) return;   // Calib=0: no table in this session
-    g_expect_captures = mgpu::calibrator::scene_captures();
+    g_expect_captures = scene_caps();
     g_n_published.fetch_add(1ull, std::memory_order_relaxed);
+    g_last_up_dispatch.store(g_n_dispatch.load(std::memory_order_relaxed), std::memory_order_relaxed);   // [N1-a] "how long ago"
+
+    // ---- [DF-20 2026-11-25] THE FSR CONTRACT NAMES THE TRANSPORT SOURCE, LIKE THE NGX ONE DOES ----
+    //
+    // Publishing the table was not enough, and this run proved it: the FSR upscale call declared
+    // mvec=0x13da60ed00 every frame ([R381]), the table carried it, and the lane still copied
+    // 0x14216317e0 - the census/barrier pick - because the only thing that rewrites TRANSPORT SOURCE
+    // from a contract is R103, and R103 lives on the NGX/Streamline route. On a title whose upscaler is
+    // FSR there is no NGX upscale evaluate, so nothing ever pointed the lane at the declared handle and
+    // [R139b] read SAME=no for the whole run. This is the FSR equivalent of that rewrite: the same
+    // per-frame override, from the same kind of source (an upstream declaration), gated by the same key
+    // (MVecContract, default 1) so it can be switched off in one place.
+    //
+    // It changes WHICH declared resource the lane copies. It does not copy, scale or edit anything, and
+    // the consumer side is untouched: the declaration says what this frame's field is, and we transport
+    // that one.
+    if (mvec != 0ull && mgpu::t119::mvec_contract())
+        mgpu::probe::set_mvec_override(mvec);
 
     // The copies, on the game's own list, before FSR reads the same resources - with the states the game declared.
     unsigned ms = 0u, ds = 0u;
@@ -303,7 +353,7 @@ void try_install()
         auto hc = safetyhook::InlineHook::create(e_create, reinterpret_cast<void *>(&det_create), safetyhook::InlineHook::StartDisabled);
         if (hc) { g_h_create = std::move(*hc); g_t_create = g_h_create.original<pf_create>(); }
     }
-    g_expect_captures = mgpu::calibrator::scene_captures();
+    g_expect_captures = scene_caps();
     const bool ok_c = g_h_create ? g_h_create.enable().has_value() : false;
     if (!g_h_dispatch.enable().has_value()) { refuse("ffxDispatch's entry could not be patched"); return; }
     g_live.store(true, std::memory_order_release);
@@ -329,6 +379,62 @@ void uninstall()
              g_n_published.load(std::memory_order_relaxed), g_n_yield.load(std::memory_order_relaxed),
              g_n_state.load(std::memory_order_relaxed), g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed));
     mgpu::diag::info(l);
+#endif
+}
+
+// [N1-a 2026-11-25] THE ROUTE'S COUNTERS, ON A CLOCK THE ROUTE CANNOT STOP.
+//
+// The 21:22 run (FSR upscale + the game's own frame generation, both selected) published the FSR contract three
+// times and then never again: depth declarations froze at kept=121 and [R139b] read declared mvec=0x0 src=ngx
+// for the rest of the run. The counters that should explain it existed, but the only line that printed them was
+// the uninstall total, which lands after ReShade closes its log -- so the route was silent, and a silent route
+// reads as "nothing happened" (METHOD rule 1: a probe that has never been seen to report is not a probe).
+//
+// What each field answers:
+//   dispatch        non-own ffxDispatch calls the hook saw. Zero while the game runs FSR = the hook is not on
+//                   the path the game calls (loader export vs the interface's own function pointer).
+//   upscale         of those, how many were ffxDispatchDescUpscale. dispatch grows but this does not = the game
+//                   calls FidelityFX for something else (frame generation), not for upscaling.
+//   published       table writes that succeeded. upscale grows but this does not = publish_external refused.
+//   yielded         the one-writer rule fired: a DLSS capture happened since this route's last frame.
+//   yielded(fg)     ... and the game's own frame generation (id 11) was evaluating within 100 ms.
+//   yielded(scene)  ... and it was some other NGX scene feature.
+//   last-upscale-at-dispatch (N dispatch ago)   self-check: upscale>0 with this stuck at 0 means the bookkeeping is broken.
+//   scene_captures  the calibrator counter the one-writer rule compares.
+//   game_fg_active  0/1 at the moment the line is written.
+#if defined(MGPU_ALT_HOOKS)
+namespace
+{
+void print_counters()
+{
+    const unsigned long long d = g_n_dispatch.load(std::memory_order_relaxed);
+    const unsigned long long lu = g_last_up_dispatch.load(std::memory_order_relaxed);
+    char l[620];
+    snprintf(l, sizeof l,
+             "[MGPU][R381] FSR COUNTERS: dispatch=%llu | upscale=%llu | published=%llu | yielded=%llu (fg=%llu scene=%llu) | "
+             "state-unmapped=%llu | fault=%llu | own=%llu | last-upscale-at-dispatch=%llu (%llu dispatch ago) | "
+             "scene_captures=%llu | fg_captures=%llu | scene_nonfg=%llu | game_fg_active=%d",
+             d, g_n_upscale.load(std::memory_order_relaxed), g_n_published.load(std::memory_order_relaxed),
+             g_n_yield.load(std::memory_order_relaxed), g_n_yield_fg.load(std::memory_order_relaxed),
+             g_n_yield_scene.load(std::memory_order_relaxed), g_n_state.load(std::memory_order_relaxed),
+             g_n_fault.load(std::memory_order_relaxed), g_n_own.load(std::memory_order_relaxed),
+             lu, (d >= lu) ? (d - lu) : 0ull, mgpu::calibrator::scene_captures(),
+             mgpu::calibrator::fg_captures(), scene_caps(),
+             mgpu::calibrator::game_fg_active() ? 1 : 0);
+    mgpu::diag::info(l);
+}
+}   // namespace
+#endif
+
+void tick()
+{
+#if defined(MGPU_ALT_HOOKS)
+    if (!g_want.load(std::memory_order_relaxed)) return;
+    // One present per game frame. 600 frames = ~10 s at 60: ~15 lines per 2.5-minute run, fine enough to bracket
+    // the save-load moment where the 21:22 run's FSR contract stopped. The line appears whether or not a single
+    // FidelityFX call arrived -- that is the point.
+    const unsigned long long n = g_n_present.fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if ((n % 600ull) == 0ull) print_counters();
 #endif
 }
 }   // namespace altffx

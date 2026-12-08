@@ -1,4 +1,4 @@
-﻿// MGPU Bridge - panel_simple: the one-click panel for people who just want to play.
+// MGPU Bridge - panel_simple: the one-click panel for people who just want to play.
 //
 // WHAT THIS IS. A second view of the SAME controls the full panel has, with the log lines, the
 // counters and the timing readouts stripped out, so a player who does not care about any of that can
@@ -56,6 +56,7 @@
 #include "gpu1_context.hpp"     // ui_ini_read / ui_ini_write / ui_nrs_* / ui_read
 #include "residual.hpp"         // R364: residual::carries for the live Residual / Native row
 #include "fg_map.hpp"           // R330: frame-generation mode/keep are live only through fgmap
+#include "fg_gpu1.hpp"          // [G/0.6.0] mgpu::fg::on() - this build only runs the author's FG module (FgOurs=0)
 #include "diag.hpp"
 
 namespace mgpu::psimple
@@ -766,6 +767,172 @@ namespace mgpu::psimple
             ImGui::TextDisabled("%s", T("ui.fg_keep_hint", "keep 1 in N").c_str());
         }
 
+        // ---- [R141r 2026-11-25] THE FRAME-RATE OVERLAY ----
+        //
+        // panel_simple.txt has carried a `fg.hud` line since the panel was written, but no drawer was
+        // ever registered for that id, so the panel reported an unknown id and SKIPPED it.
+        //
+        // [HUD 2026-11-29] THE OVERLAY IS IN THIS BUILD: fg_hud.hpp (a layered GDI window outside the
+        // render path) is compiled into the author's module and ticked from its pacing thread, so this
+        // is a checkbox over real live state (mgpu::fg::ui_hud / ui_set_hud) plus the same ini write
+        // every other row does, so FgHud survives a restart.
+        void row_fg_hud()
+        {
+            bool on = mgpu::fg::ui_hud();
+            if (ImGui::Checkbox("##fghud", &on))
+            {
+                mgpu::fg::ui_set_hud(on);
+                (void)mgpu::gpu1::ui_ini_write("FgHud", on ? 1 : 0);
+            }
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", T("ui.fg_hud_hint", "frame rate overlay").c_str());
+        }
+
+        // ---- [PORT FG-PANEL 2026-11-24] THE THREE GENERATOR ROWS 0.5.1 HAD ----
+        //
+        // Ported from nc-051/src/panel_simple.cpp:983-1065 (fg_off_radio / fg_pick /
+        // fg_row_note / row_fg_dlss / row_fg_fsr / row_fg_xess). ONE adaptation: the
+        // selection state is read from the ini keys the next arm will use (FrameGen /
+        // FgBackend / FgMulti) rather than from fg::ui_enabled(), because this tree's
+        // mgpu::fg has no such live flag and those keys are exactly what the panel writes.
+        //
+        // WHAT EACH ROW CAN DO IN THIS BUILD, said on the row, because a selector that
+        // does not say what it selects is how a panel starts lying:
+        //   fg.dlss  off / 2x / 3x / 4x  -> FrameGen=4 FgBackend=1 FgMulti=2/3/4.
+        //            2x/3x/4x are LIVE (within the armed max): FrameGen=4 makes the arm read
+        //            FGMulti, and FGLive=1 makes the author's module re-read FGPace/FGMulti from
+        //            mgpu.ini every 120 hand-overs ([R372]). ON/OFF is next-launch only.
+        //   fg.fsr   off / 2x            -> FrameGen=3 FgBackend=2 FgMulti=2. RECORDED, NOT BUILT.
+        //   fg.xess  off / 2x / 3x / 4x  -> FrameGen=6 FgBackend=3 FgMulti=2/3/4. Same.
+        // FrameGen / FgBackend ARE still read at arm, because they select the ROUTE and the
+        // backend, not the rate: picking FSR or XeSS here changes the note, not the run.
+        //
+        // [G/0.6.0 ADAPTATION 2026-11-29] THE LIVE SWITCHES THE OLD PANEL DROVE DO NOT EXIST HERE.
+        // fgx::ui_set_enabled / ui_set_mult / ui_mult / ours() are the pacing block's additions to the
+        // author's module ([HOT/GROW/LIVEMULT 2026-11-28], fg_gpu1.hpp +12 lines) and that block is
+        // not ported. What 0.6.0 DOES honour live is the multiplier, through FGLive=1 + FGMulti, so the
+        // 2x/3x/4x rows keep their live meaning; on/off has no live path and says so.
+        // The key written is always FGMulti: this build only ever runs the author's module (FgOurs=0,
+        // no fg_ours.cpp), so the FgMulti spelling would collapse to the same case-insensitive line.
+        void fg_write(int fg, int be, int mul)
+        {
+            (void)mgpu::gpu1::ui_ini_write("FrameGen", fg);
+            (void)mgpu::gpu1::ui_ini_write("FgBackend", be);
+            (void)mgpu::gpu1::ui_ini_write("FGMulti", mul);
+            // [GROW 2026-11-28] multiplier is read live only with FGLive=1. Selecting a row is the
+            // operator asking for a live change; without this the new FGMulti waits for a restart.
+            (void)mgpu::gpu1::ui_ini_write("FGLive", 1);
+        }
+
+        void fg_off_radio(const char *id)
+        {
+            const int c_fg = mgpu::gpu1::ui_ini_read("FrameGen", 0);
+            if (ImGui::RadioButton(L("ui.off", "off", id).c_str(), c_fg == 0))
+            {
+                fg_write(0, 0, 2);
+                // [HOT 2026-11-28] off is live, not just the ini key. The feature stays armed; the
+                // next pair onward presents real frames at 1x with no re-arm and no chain change.
+                // [HUD/HOT 2026-11-29] this pair IS in this build again (fg::ui_set_enabled), so the
+                // radio is live exactly as the old panel had it.
+                if (mgpu::fg::on()) mgpu::fg::ui_set_enabled(false);
+            }
+        }
+
+        void fg_pick(int fg, int be, int mul, const char *label, const char *id)
+        {
+            const int c_fg  = mgpu::gpu1::ui_ini_read("FrameGen", 0);
+            const int c_be  = mgpu::gpu1::ui_ini_read("FgBackend", (c_fg == 4) ? 1 : 0);
+            // [LIVEMULT 2026-11-28] the marked row is the multiplier IN USE while the feature is
+            // armed, not the ini key: with a live switch the two can disagree for a moment (or
+            // for good, if a request was refused), and a panel that marks the file would then
+            // show 4x while the picture runs 2x.
+            const int c_mul = (fg == 4 && mgpu::fg::ui_enabled())
+                                  ? mgpu::fg::ui_mult()
+                                  : mgpu::gpu1::ui_ini_read("FGMulti", 2);
+            if (ImGui::RadioButton(L("ui.fgopt", label, id).c_str(), c_fg == fg && c_be == be && c_mul == mul))
+            {
+                fg_write(fg, be, mul);
+                if (fg == 4)
+                {
+                    // [HOT 2026-11-28] the DLSS row is a live arm/select, not an ini-only switch:
+                    // on, then the multiplier (record() grows the missing textures on demand).
+                    if (mgpu::fg::on())
+                    {
+                        mgpu::fg::ui_set_enabled(true);
+                        mgpu::fg::ui_set_mult((unsigned)mul);   // [GROW] allocates at the next pair
+                    }
+                }
+            }
+        }
+
+        void fg_row_note(int fg, int be, const char *tag)
+        {
+            ImGui::SameLine();
+            const int c_fg = mgpu::gpu1::ui_ini_read("FrameGen", 0);
+            const int c_mul = mgpu::gpu1::ui_ini_read("FGMulti", 2);
+            const bool armed = (c_fg == fg) && mgpu::fg::on();
+            if (c_fg != fg)
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_off_note", "not selected (marker is the ini key)").c_str());
+            else if (be != 1)
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_notbuilt",
+                    "RECORDED, NOT BUILT in this build - DLSS-G keeps running, see [R341]").c_str());
+            else if (armed && mgpu::fg::ui_enabled())
+                ImGui::TextDisabled("%s: %s %d%s", tag,
+                    T("ui.fg_live", "live: on/off now, multiplier at the next pair, armed").c_str(),
+                    c_mul, T("ui.fg_x", "x").c_str());
+            else if (armed)
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_hot_off",
+                    "generation OFF live (feature still armed) - click 2x/3x/4x to resume").c_str());
+            else
+                ImGui::TextDisabled("%s: %s", tag, T("ui.fg_restart",
+                    "takes effect next launch (the feature is not armed this run)").c_str());
+        }
+
+        void row_fg_dlss()
+        {
+            fg_off_radio("dlss_off"); ImGui::SameLine();
+            fg_pick(4, 1, 2, "2x", "dlss_x2"); ImGui::SameLine();
+            fg_pick(4, 1, 3, "3x", "dlss_x3"); ImGui::SameLine();
+            fg_pick(4, 1, 4, "4x", "dlss_x4");
+            fg_row_note(4, 1, "DLSS-G");
+        }
+
+        void row_fg_fsr()
+        {
+            fg_off_radio("fsr_off"); ImGui::SameLine();
+            fg_pick(3, 2, 2, "2x", "fsr_x2");
+            fg_row_note(3, 2, "FSR");
+        }
+
+        void row_fg_xess()
+        {
+            fg_off_radio("xess_off"); ImGui::SameLine();
+            fg_pick(6, 3, 2, "2x", "xess_x2"); ImGui::SameLine();
+            fg_pick(6, 3, 3, "3x", "xess_x3"); ImGui::SameLine();
+            fg_pick(6, 3, 4, "4x", "xess_x4");
+            fg_row_note(6, 3, "XeSS");
+        }
+
+        // [OURS 2026-11-24] The composite's silhouette guard. The 11-21 config ran it OFF
+        // (NRScaleResolveDepth=0); the ported config runs it ON (key absent).
+        //
+        // [G/0.6.0 ADAPTATION 2026-11-29] NO LIVE SWITCH IN THIS TREE. ui_get_res_depth /
+        // ui_set_res_depth are the [OURS] live pair added next to the composite; that block is not
+        // ported, so the row writes the ini key the arm reads
+        // (gpu1_context.cpp:14939: absent = unchanged/true, present = the flag) and says the change
+        // lands on the next launch. The key is read with the same meaning the arm uses: absent means
+        // ON, so "ON" writes 1 explicitly and "OFF" writes 0.
+        void row_nrs_resdepth()
+        {
+            const bool has = mgpu::gpu1::ui_ini_read("NRScaleResolveDepth", 1) != 0;
+            bool on = has;
+            if (ImGui::Checkbox(L("ui.nrs_rd", "silhouette guard", "nrs_rd").c_str(), &on))
+                (void)mgpu::gpu1::ui_ini_write("NRScaleResolveDepth", on ? 1 : 0);
+            ImGui::SameLine();
+            ImGui::TextDisabled("%s", T("ui.nrs_rd_hint",
+                "depth-cut of the neural residual (next launch)").c_str());
+        }
+
         void row_x2_mode()
         {
             // Same three writes the full panel makes: Full is ResidualPass=0; Medium and Light are
@@ -881,13 +1048,36 @@ namespace mgpu::psimple
         void row_pass2_res() { ps_res(1u); }
         void row_fg_gpu1()
         {
-            const bool on = (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
-            if (ImGui::RadioButton(L("ui.off", "off", "fg1_0").c_str(), !on) && on)
-                (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+            // [HOT 2026-11-28] LIVE on/off, the same switch fg_ours exposes through ui_set_enabled.
+            // Armed: toggling calls the module directly (real frames keep presenting at 1x, no re-arm,
+            // no chain change). Not armed: the tick only records FrameGen for the NEXT launch and the
+            // note says so - a live switch cannot create a feature that was never armed.
+            //
+            // [G/0.6.0 ADAPTATION 2026-11-29] The live half does not exist here: ui_enabled /
+            // ui_set_enabled are the pacing block's additions to the author's module, and that block
+            // is not ported. So this is an ini row with an honest note. mgpu::fg::on() (which IS in
+            // 0.6.0) still tells the operator whether the feature is armed THIS run, which is what
+            // decides whether the tick can matter before the next launch.
+            const bool armed = mgpu::fg::on();
+            bool on = armed ? mgpu::fg::ui_enabled()
+                            : (mgpu::gpu1::ui_ini_read("FrameGen", 0) == 4);
+            if (ImGui::Checkbox(L("ui.fg1_live", "on", "fg1_live").c_str(), &on))
+            {
+                if (on)
+                {
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
+                    if (armed) mgpu::fg::ui_set_enabled(true);
+                }
+                else
+                {
+                    if (armed) mgpu::fg::ui_set_enabled(false);
+                    (void)mgpu::gpu1::ui_ini_write("FrameGen", 0);
+                }
+            }
             ImGui::SameLine();
-            if (ImGui::RadioButton(L("ui.on", "on", "fg1_1").c_str(), on) && !on)
-                (void)mgpu::gpu1::ui_ini_write("FrameGen", 4);
-            ImGui::SameLine();
+            ImGui::TextDisabled("%s", armed
+                ? T("ui.fg1_live_hint", "live; no restart, no re-arm").c_str()
+                : T("ui.fg1_arm_hint", "not armed - takes effect next launch").c_str());
         }
         void row_pass_best()
         {
@@ -910,6 +1100,7 @@ namespace mgpu::psimple
             row("nrs.gain",   "detail gain",    &row_nrs_gain);
             row("nrs.sharp",  "sharpness",      &row_nrs_sharp);
             row("nrs.colour", "colour strength",&row_nrs_colour);
+            row("nrs.resdepth", "silhouette guard", &row_nrs_resdepth);   // [OURS] live NRScaleResolveDepth
             row("nrs.mode",   "mode",           &row_nrs_mode);
             // R330: nrs1.on is the author's "Pass 1 scale (NRS)" On/Off radio, nrs.scale is the live
             // slider under "Neural scale (our own path)". BOTH already exist in 0.4.0 and both write
@@ -938,6 +1129,14 @@ namespace mgpu::psimple
             row("pass2.network",   "pass 2 network",    &row_pass2_net);
             row("pass2.resolution","pass 2 resolution", &row_pass2_res);
             row("fg.gpu1",         "frame generation on the neural card", &row_fg_gpu1);
+            // [PORT FG-PANEL 2026-11-24] the three rows 0.5.1 had, registered here so the
+            // lines already present in panel_simple.txt stop being skipped unknowns.
+            row("fg.dlss",         "DLSS frame generation", &row_fg_dlss);
+            row("fg.fsr",          "FSR frame generation",  &row_fg_fsr);
+            row("fg.xess",         "XeSS frame generation", &row_fg_xess);
+            // [R141r 2026-11-25] the `fg.hud` line panel_simple.txt already had now has a drawer, so
+            // the panel stops reporting it as an unknown id and the overlay becomes toggleable live.
+            row("fg.hud",          "frame rate overlay", &row_fg_hud);
             row("pass.best",       "defaults",          &row_pass_best);
             row("sr.enable",       "DLSS on GPU 1",&row_sr_enable);
             row("sr.quality",      "DLSS quality", &row_sr_quality);

@@ -28,7 +28,8 @@ namespace mgpu::t119
     // probe::mode_from_ini hands over the buffer it already read.
     void load(const char *buf, std::size_t n);
 
-    bool scene_handle_set();     // SceneHandleSet=1          R300b  calibrator takes any latched scene handle
+    bool scene_handle_set();bool mvec_contract();     // MVecContract=0: the contract's evaluate copy is off (the barrier route is the writer)
+     // SceneHandleSet=1          R300b  calibrator takes any latched scene handle
     bool feature_diag();         // FeatureDiag=1             R300f1 + R300f2
     bool temporal_active();      // any temporal / jitter key on (see t119_keys.cpp)
     mgpu::tdiag::config temporal_config();

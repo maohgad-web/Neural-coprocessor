@@ -44,6 +44,17 @@ and the overlay could not be used at the same time:
   `panel_simple.txt`, beside the add-on. `CTRL+ALT+F4` switches between it and the full panel. Opt-in via
   `PanelSimple`.
 
+- **[PR #84](https://github.com/maohgad-web/Neural-coprocessor/pull/84) re-derived on 0.6.0 (2026-11).** The
+  same work, ported onto the 0.6.0 tree after it replaced 0.5.1 - one block at a time, each block committed with
+  its own acceptance line. What it covers: the depth lane (the format-family table that lets an 8-byte
+  depth+stencil declaration feed a 4-byte lane, plus the four-layer net and `DepthCarry`), the vector lane (the
+  provider label, the merge rule, the copy-queue and keep accounting), the game's own frame generation
+  (`SignalAt=3` and the conditional gate), mode 0's mouse/focus/visibility policy (the layered hit-test window
+  from Magpie), the during-play readout and the live frame-generation switches in the simple panel. The two
+  conclusions from #84 still hold: flicker follows the vectors, and artefacts follow the depth. The vector
+  sieve is in as a gauge only - three attempts to let it choose the handle failed, and on a game without a
+  vector contract it never had a source to choose from.
+
 - **The alternative routes to the game's DLSS and FSR calls (0.6.0: R377 `NgxHook`, R381 `FfxHook`, R382).**
   NO1950's inline hooks on NGX and on the FidelityFX API, each as its own module. They read depth, vectors and the
   game's own settings at the game's upscaler call, and keep the count of the game's FSR calls apart from the bridge's

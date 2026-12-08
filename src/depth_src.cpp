@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "depth_src.hpp"
+#include "depth_sel.hpp"      // [S1b 2026-11-25] the four-layer net's glue, 0.5.1's DF-2, wired again
 #include "diag.hpp"
 #include "gpu1_context.hpp"   // stream_depth_from_game, depth_lane_t
 #include "mgpu_ini_parser.hpp"
@@ -25,6 +26,13 @@ std::atomic<bool> g_contract{false};        // R382: DepthContract=1 (N01950's k
 std::atomic<unsigned> g_assumed_state{0xC0u};   // DepthSourceState, mode 1 only
 
 std::atomic<unsigned long long> g_attempts{0}, g_copies{0}, g_sealed{0};
+// [S1d 2026-11-25] WHICH DOOR REFUSED, ONE COUNTER PER DOOR. The old totals line reported the last three
+// refusals as one number ("stream not live, lane busy or slot already filled"), which is exactly the kind of
+// derived count this project forbids: 10% of a run's depth attempts landed there and none of them could be
+// attributed. Codes match stream_depth_from_game's `why`.
+std::atomic<unsigned long long> g_why[7] = {};
+std::atomic<unsigned long long> g_ref_funnel{0};   // [S1b] the funnel said NONE / held a different handle
+int g_refuse = 0;   // set by record(): 1 multisampled, 2 format, 3 size, 4 funnel-none, 5 funnel-hold
 std::atomic<unsigned long long> g_ref_fmt{0}, g_ref_size{0}, g_ref_ms{0}, g_ref_state{0}, g_ref_life{0}, g_not_live{0};
 std::atomic<bool> g_said_fmt{false}, g_said_size{false}, g_said_ms{false}, g_said_state{false}, g_said_life{false}, g_said_first{false};
 
@@ -34,9 +42,9 @@ ID3D12Resource *g_last_res = nullptr;
 unsigned g_last_w = 0u, g_last_h = 0u, g_last_fmt = 0u;
 DXGI_FORMAT g_last_copy_fmt = DXGI_FORMAT_UNKNOWN;
 
-bool read_ini(int &mode, unsigned &state, bool &have, bool &contract)
+bool read_ini(int &mode, unsigned &state, bool &have, bool &contract, int &funnel, int &follow)
 {
-    mode = 0; state = 0xC0u; have = false; contract = false;
+    mode = 0; state = 0xC0u; have = false; contract = false; funnel = -1; follow = -1;
     static const int anchor = 0;
     HMODULE hm = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -62,6 +70,14 @@ bool read_ini(int &mode, unsigned &state, bool &have, bool &contract)
     if (dc != nullptr && atoi(dc) == 1) { contract = true; have = true; }
     const char *sv = mgpu::config::find(buf.data(), got, "DepthSourceState");
     if (sv != nullptr) { const unsigned long x = strtoul(sv, nullptr, 16); if (x != 0ul && x <= 0xFFFFFul) state = (unsigned)x; }
+    // [S1b 2026-11-25] 0.5.1's two funnel keys, back. Absent = -1 so the caller can apply the ONE default
+    // that matters: the funnel is a GAUGE here and it must not be switchable off by a missing line (the
+    // 0.5.1 tree defaulted DepthFunnel to 1 for the same reason). DepthFollowContract is the posture:
+    // 1 = copy the handle the game declared this frame, never a held one.
+    const char *fv = mgpu::config::find(buf.data(), got, "DepthFunnel");
+    if (fv != nullptr) { const int x = atoi(fv); if (x >= 0 && x <= 1) funnel = x; }
+    const char *fo = mgpu::config::find(buf.data(), got, "DepthFollowContract");
+    if (fo != nullptr) { const int x = atoi(fo); if (x >= 0 && x <= 1) follow = x; }
     return true;
 }
 
@@ -71,8 +87,19 @@ bool same_family(unsigned lane_fmt, unsigned src_fmt)
     switch ((DXGI_FORMAT)lane_fmt)
     {
     case DXGI_FORMAT_R32_FLOAT:
+        // [0.5.1 NICE parity, DF-3c] The game declares its depth as the 8-byte
+        // depth+stencil family (19/20/21), but the plane that is copied is the
+        // 4-byte depth plane: GetCopyableFootprints() below returns format 39
+        // (R32_TYPELESS) for it, and the destination footprint follows that, so
+        // the copy is a 4-byte depth-plane copy into this R32 lane. 0.5.1's
+        // guard was byte-width (bsrc == blane) and accepted exactly this; the
+        // symbolic list here was too narrow. Three symbols, no format
+        // conversion, no lane change.
         return src_fmt == (unsigned)DXGI_FORMAT_R32_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT;
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS ||
+               src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_R16_UNORM:
         return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D16_UNORM ||
                src_fmt == (unsigned)DXGI_FORMAT_R16_UNORM;
@@ -104,9 +131,41 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     job &j = *static_cast<job *>(ctx);
     const D3D12_RESOURCE_DESC d = j.res->GetDesc();
     char l[420];
+    // ---- [S1b 2026-11-25] THE FOUR-LAYER NET DECIDES WHICH DECLARED HANDLE IS COPIED ----
+    //
+    // 0.5.1's DF-2. The 0.6.0 port moved the depth entry into this file and left the sieve behind: the three
+    // headers are byte-identical to 0.5.1's but nothing ever called them, so [R801] and the declared-change
+    // count have been missing since the port. Behaviour here is ZERO CHANGE BY CONSTRUCTION:
+    // DepthFollowContract defaults to 1, which makes every branch return the handle the game declared on
+    // this call. What it adds is the one number this title needs: does the game alternate two depth handles
+    // of the same shape (0.5.1 measured a flip 1900 times in 1913 frames)?
+    //
+    // If the funnel ever hands back a DIFFERENT handle (DepthFollowContract=0), this file REFUSES it and
+    // counts the refusal. Substituting another frame's handle for this frame's declaration is forbidden by
+    // the transport-only rule (2026-11-21), and the 19:13 dumps could not exclude a GetDesc on exactly such
+    // a handle. A refused frame takes the tap, exactly as a funnel NONE does.
+    {
+        std::uint64_t use_h = (std::uint64_t)(uintptr_t)j.res;
+        unsigned use_state = j.state;
+        const char *route_name = (j.route == 1) ? "dlss-evaluate" : (j.route == 3 ? "fsr-dispatch" : "sl-tag");
+        const unsigned aw = (j.box_w != 0u) ? j.box_w : (unsigned)d.Width;
+        const unsigned ah = (j.box_h != 0u) ? j.box_h : (unsigned)d.Height;
+        if (!mgpu::depthsel::decide(use_h, aw, ah, (unsigned)d.Format, j.state, route_name, use_h, use_state))
+        {
+            g_refuse = 4;
+            return false;
+        }
+        if (use_h != (std::uint64_t)(uintptr_t)j.res)
+        {
+            g_refuse = 5;
+            return false;
+        }
+        j.state = use_state;
+    }
     if (d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.SampleDesc.Count != 1u)
     {
         g_ref_ms.fetch_add(1, std::memory_order_relaxed);
+        g_refuse = 1;
         say_once(g_said_ms, "[MGPU][R376] DepthSource: the game's depth is multisampled or not a 2D texture - not copied, "
                             "the tap carries depth for these frames. Said once; the count is on the periodic line.");
         return false;
@@ -114,6 +173,7 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     if (!same_family(ln.format, (unsigned)d.Format))
     {
         g_ref_fmt.fetch_add(1, std::memory_order_relaxed);
+        g_refuse = 2;
         if (!g_said_fmt.exchange(true))
         {
             snprintf(l, sizeof l, "[MGPU][R376] DepthSource: the game's depth is format %u and the depth lane is format %u - "
@@ -130,6 +190,7 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     if (!exact && !boxed)
     {
         g_ref_size.fetch_add(1, std::memory_order_relaxed);
+        g_refuse = 3;
         if (!g_said_size.exchange(true))
         {
             snprintf(l, sizeof l, "[MGPU][R376] DepthSource: the game's depth is %ux%u (image %ux%u) and the depth lane is %ux%u - "
@@ -201,7 +262,15 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
 void attempt(job &j)
 {
     const unsigned long long n = g_attempts.fetch_add(1, std::memory_order_relaxed) + 1ull;
-    if (mgpu::gpu1::stream_depth_from_game(&record, &j)) g_copies.fetch_add(1, std::memory_order_relaxed);
+    int why = 0;
+    g_refuse = 0;
+    if (mgpu::gpu1::stream_depth_from_game(&record, &j, &why)) g_copies.fetch_add(1, std::memory_order_relaxed);
+    else
+    {
+        if (why > 0 && why < 7) g_why[why].fetch_add(1, std::memory_order_relaxed);   // [S1d] per door
+        if (why == 6 && (g_refuse == 4 || g_refuse == 5))
+            g_ref_funnel.fetch_add(1, std::memory_order_relaxed);                     // [S1b] the sieve refused
+    }
     if (n % 1200ull == 0ull)
     {
         char l[520];
@@ -215,14 +284,36 @@ void attempt(job &j)
                      g_ref_size.load(std::memory_order_relaxed) - g_ref_ms.load(std::memory_order_relaxed) -
                      g_ref_state.load(std::memory_order_relaxed) - g_ref_life.load(std::memory_order_relaxed));
         mgpu::diag::info(l);
+        // [S1d 2026-11-25] the same 1200 attempts, split by the door that refused. New tag, old line untouched:
+        // the old sentence still says "stream not live, lane busy or slot already filled", which is precisely
+        // the lump this one resolves, and a reader of the old format still parses everything before it.
+        char l2[560];
+        snprintf(l2, sizeof l2,
+                 "[MGPU][R376b] depth refusals by door (same %llu attempts): not-armed %llu | lock-busy %llu | "
+                 "lane-down %llu | lane-empty %llu | slot-already-filled %llu | callback-refused %llu "
+                 "(of which the sieve refused %llu; the rest are multisampled/format/size, counted above).",
+                 n,
+                 g_why[1].load(std::memory_order_relaxed), g_why[2].load(std::memory_order_relaxed),
+                 g_why[3].load(std::memory_order_relaxed), g_why[4].load(std::memory_order_relaxed),
+                 g_why[5].load(std::memory_order_relaxed), g_why[6].load(std::memory_order_relaxed),
+                 g_ref_funnel.load(std::memory_order_relaxed));
+        mgpu::diag::info(l2);
     }
 }
 }   // namespace
 
 void init()
 {
-    int m = 0; unsigned st = 0xC0u; bool have = false, contract = false;
-    (void)read_ini(m, st, have, contract);
+    int m = 0; unsigned st = 0xC0u; bool have = false, contract = false; int fun = -1, fol = -1;
+    (void)read_ini(m, st, have, contract, fun, fol);
+    // [S1b] THE FOUR-LAYER NET, ARMED BEFORE ANY ROUTE CAN FIRE. DepthFunnel defaults to 1 and
+    // DepthFollowContract to 1: with both at the default the decision returns the declared handle and the
+    // bytes below are identical to a build without this block - so arming it by default changes no frame,
+    // while leaving it off by default would make the one gauge it prints silently disappear (the exact
+    // failure this project hit with [R486] and MVecFunnel).
+    const bool funnel_on = (fun < 0) ? true : (fun != 0);
+    const bool follow_on = (fol < 0) ? true : (fol != 0);
+    mgpu::depthsel::init(funnel_on, follow_on);
     g_contract.store(contract, std::memory_order_release);
     g_present.store(have, std::memory_order_release);
     g_assumed_state.store(st, std::memory_order_release);
@@ -248,8 +339,8 @@ bool wants_fsr() { return g_mode.load(std::memory_order_relaxed) == 4 || g_contr
 void read_live()
 {
     if (!g_present.load(std::memory_order_relaxed)) return;
-    int m = 0; unsigned st = 0xC0u; bool have = false, contract = false;
-    if (!read_ini(m, st, have, contract) || !have) return;
+    int m = 0; unsigned st = 0xC0u; bool have = false, contract = false; int fun = -1, fol = -1;
+    if (!read_ini(m, st, have, contract, fun, fol) || !have) return;
     g_contract.store(contract, std::memory_order_release);
     g_assumed_state.store(st, std::memory_order_release);
     const int was = g_mode.exchange(m, std::memory_order_acq_rel);
