@@ -439,9 +439,6 @@ int mvec_tap_live();   // R278b: tap mode the first-launch learning turned on (0
 void set_mvec_neighbours(int cur, int next_same, int next_class);   // R278f: from probe, via dllmain
 int mvec_candidate_request();   // R278f: the learning's live switch (-1 = none)
 bool stream_producing();   // R278f-r: the stream has sealed a frame (lock-free)
-void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt, bool *tail);   // R436: this arm's vector lane, and whether it has the tail copy (render thread, no lock)
-void set_mvec_arm_hold(bool on);    // R436d: the arm waits for Ray Reconstruction's two-channel vector texture (one atomic; pt_vectors bounds it)
-void set_mvec_tail_only(bool on);   // R436b: the path-tracing vectors are in force - the tail of the frame carries them, no judge window (one atomic)
 bool ngx_probe_at_start();                  // NgxProbeAtStart=1 (default 0: deferred)
 void note_game_d3d12();                     // R282: dllmain, the LUID-proved D3D12 game chain
 bool ngx_probe_scene_hold_decide(char *why, size_t n);   // R282: once; true = hold the probe for the game's scene

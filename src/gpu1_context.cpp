@@ -621,20 +621,6 @@ void r315_note(int on, unsigned long long fires)
 // pair is known right. The fallback verdict is therefore the evaluate route (today's path).
 enum { R315_WINDOW = 0, R315_TAIL = 1, R315_EVALUATE = 2 };
 static std::atomic<int> g_r315_phase{R315_WINDOW};
-// R436b: the path-tracing vectors are in force (dllmain says so every frame). The source is then a buffer the game
-// does not declare to DLSS: the copy at the DLSS call takes the DECLARED buffer, the lane refuses it, and it can
-// neither deliver nor be the judge's reference. The tail of the frame carries the vectors and no window opens.
-// R436e: dllmain SAYS it each frame (g_r436_tail_in); stream_on_finish_effects takes it and clears it at its top, so a
-// frame in which dllmain did not pass by (tags, no table) is a frame without it. g_r436_tail is what was taken, for
-// the consumer's own check on the bridge thread.
-static std::atomic<bool> g_r436_tail{false};
-static std::atomic<bool> g_r436_tail_in{false};
-void set_mvec_tail_only(bool on) { g_r436_tail_in.store(on, std::memory_order_relaxed); }
-// R436d: Ray Reconstruction is running and its two-channel vector texture is not in the census yet (the census runs
-// every few seconds). The arm waits for it instead of laying the lane out for the four-channel buffer the game
-// declares: the lane is laid out once per launch. Bounded by pt_vectors' own timer; does not count as the arm's hold.
-static std::atomic<bool> g_r436_hold_in{false};   // R436e: said per frame and taken per frame, as g_r436_tail_in
-void set_mvec_arm_hold(bool on) { g_r436_hold_in.store(on, std::memory_order_relaxed); }
 // R323 (HistoryGate=1): dllmain's per-game-frame fact - did the game's own DLSS evaluate for this
 // frame (1), not (0), or is there no table on this title to tell (-1). Stamped on the seal's slot by
 // the producer; the consumer sends DLSSNR.Reset=1 on every pass for a frame without, and once more on
@@ -10059,6 +10045,12 @@ namespace
         // slots; a frame whose slots cannot be trusted falls back to the
         // default for that frame and is counted.
         unsigned cv_nr = 0, cv_sr = 0;
+        // R438 (0.6.1, NRVectorsXY=1): when the vectors the game declares are FOUR-channel (Ray Reconstruction: path
+        // tracing), DLSS-NR is handed their x,y in a two-channel texture - cv_out, written by the chain kernel with
+        // one frame in the path - on every frame. Source, scale, copy and timing stay the game's NGX contract.
+        bool cv_xy = false;                       // in force this arm (key set AND the lane is four-channel)
+        bool cv_xy_said = false;
+        unsigned long long cv_xy_built = 0;
         static const unsigned CV_MAX = 3;         // skipped frames chained (4 frames in the path)
         ID3D12Resource *cv_prev[CV_MAX] = {};     // skipped frames' vectors, the game's format
         ID3D12Resource *cv_out = nullptr;         // the chained field, R32G32_FLOAT
@@ -15199,6 +15191,9 @@ namespace
             {
                 const char *k = ini_find(cb, "NRVectors");
                 if (k != nullptr && strncmp(k, "chain", 5) == 0) s.cv_nr = 1u;
+                k = ini_find(cb, "NRVectorsXY");   // R438: decided below, once the lane's format is known
+                s.cv_xy = (k != nullptr && *k == '1');
+                s.cv_xy_said = false; s.cv_xy_built = 0;
                 k = ini_find(cb, "SRVectors");
                 if (k != nullptr && strncmp(k, "multiply", 8) == 0)   s.cv_sr = 1u;
                 else if (k != nullptr && strncmp(k, "chain", 5) == 0) s.cv_sr = 2u;
@@ -15444,7 +15439,21 @@ namespace
 
         // R217: chain needs the game's vectors on every frame (MVec mode 3)
         // and every frame sent (Stride=0). Built last, like R216.
-        if (SUCCEEDED(h) && (s.cv_nr == 1u || s.cv_sr == 2u))
+        if (s.cv_xy)
+        {   // R438: only a four-channel lane needs it. DXGI 2 / 10 / 11 / 13: RGBA32F, RGBA16F, RGBA16 UNORM, SNORM.
+            const bool four = (s.mvec_mode == 3) && (s.mvec_format == 2u || s.mvec_format == 10u ||
+                                                     s.mvec_format == 11u || s.mvec_format == 13u);
+            snprintf(line, sizeof line, four
+                     ? "[MGPU][R438] NRVectorsXY=1: the vectors the game declares are four-channel (fmt=%u, %ux%u). DLSS-NR is "
+                       "handed their x,y in a two-channel texture (R32G32_FLOAT) on every frame; source, scale and timing "
+                       "are the game's, as before."
+                     : "[MGPU][R438] NRVectorsXY=1: the vector lane is fmt=%u (%ux%u), not four-channel - nothing to do, "
+                       "DLSS-NR is handed the vectors as they are.",
+                     s.mvec_format, s.mvec_w, s.mvec_h);
+            mgpu::diag::info(line);
+            s.cv_xy = four;
+        }
+        if (SUCCEEDED(h) && (s.cv_nr == 1u || s.cv_sr == 2u || s.cv_xy))
         {
             const char *why = nullptr;
             if (s.stride_max != 0u) why = "Stride is on, so the skipped frames never reach GPU 1";
@@ -15460,6 +15469,12 @@ namespace
                 mgpu::diag::warn(line);
                 s.cv_nr = 0u;
                 if (s.cv_sr == 2u) s.cv_sr = 0u;
+                if (s.cv_xy)   // R438
+                {
+                    s.cv_xy = false;
+                    mgpu::diag::warn("[MGPU][R438] NRVectorsXY is OFF for this run for the reason above: DLSS-NR is handed "
+                                     "the game's four-channel vectors as they are.");
+                }
             }
         }
 
@@ -21172,15 +21187,6 @@ unsigned long long game_effects_frames()
 // must not re-pick a different buffer on its own after this - the ring is laid out.
 bool stream_producing() { return str().produced_a.load(std::memory_order_acquire) != 0ull; }
 
-// R436: what this arm's vector lane was laid out for (fmt 0: no vector lane). Game render thread, no lock: the three
-// are written at the arm on that thread (stream_on_finish_effects below) and stream_mvec_copy reads them the same way.
-void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt, bool *tail)
-{
-    const stream_state &s = str();
-    *w = s.mvec_w; *h = s.mvec_h; *fmt = (s.mvec_mode == 3) ? s.mvec_format : 0u;
-    *tail = (s.mvec2_off != 0);   // R436b: the copy at the tail of the frame exists on this arm (MVecBarrierSource=2)
-}
-
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                               unsigned long long rtv_handle,
                               unsigned long long depth_handle,
@@ -21307,23 +21313,6 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // (correct, the costlier route) until a new verdict on the new buffer, then the cheap route again.
     // The consumer's own compare stays as it was; this is the same re-open, issued where the change is
     // seen. Key absent / 1: mvec2_off is 0, one compare.
-    const bool r436_tail_now = g_r436_tail_in.exchange(false, std::memory_order_relaxed);   // R436e: this frame's word, or none
-    const bool r436_hold     = g_r436_hold_in.exchange(false, std::memory_order_relaxed);   // R436d / R436e
-    g_r436_tail.store(r436_tail_now, std::memory_order_relaxed);
-    mgpu::calibrator::set_vectors_in_pixels(r436_tail_now);   // R436f: the scale handed to the model with that texture is 1, 1
-    if (r436_tail_now && s.mvec2_off != 0 && mvec_handle != 0ull)
-    {   // R436b: see g_r436_tail. Run 1 of 2026-12-08: the window stayed open for a minute of gameplay with the
-        // DLSS-call copy refused on every frame (fmt 10 against a lane of fmt 34) - no vectors at all.
-        if (g_r315_phase.load(std::memory_order_relaxed) != R315_TAIL)
-        {
-            g_r315_phase.store(R315_TAIL, std::memory_order_relaxed);
-            mgpu::calibrator::set_eval_copy(0);
-            mgpu::diag::info("[MGPU][R436] the tail of the frame carries the vectors while the path-tracing vectors are in "
-                             "force: no copy at the DLSS call (it takes the buffer the game declares), no judge window.");
-        }
-        s.r315_judge_handle = mvec_handle;
-    }
-    else
     if (s.mvec2_off != 0 && mvec_handle != 0ull && s.r315_judge_handle != 0ull &&
         mvec_handle != s.r315_judge_handle && g_r315_phase.load(std::memory_order_relaxed) != R315_WINDOW)
     {
@@ -21651,13 +21640,13 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
-        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED || r436_hold))
+        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
             // candidate is being written, no source yet), the hold does not count: the decision
             // is coming and is bounded by the module's own give-up. A title with no such
             // candidate, a contract title and D3D11 never set this - their hold is as before.
-            if (!g_mvec_x_deciding.load(std::memory_order_relaxed) && !r436_hold) ++s.mvec_arm_waits;
+            if (!g_mvec_x_deciding.load(std::memory_order_relaxed)) ++s.mvec_arm_waits;
             s.hold_lane = 2;                      // R146: live, this frame
             if (!s.mvec_arm_logged)
             {
@@ -26246,7 +26235,6 @@ void stream_poll()
                     const unsigned long long pub = s.mvec_pub_handle.load(std::memory_order_relaxed);
                     const int ph = g_r315_phase.load(std::memory_order_relaxed);
                     if (ph != R315_WINDOW && pub != 0ull && s.r315_judge_handle != 0ull &&
-                        !g_r436_tail.load(std::memory_order_relaxed) &&   // R436b: no window while the path-tracing vectors are in force
                         (pub != s.r315_judge_handle || f >= s.r315_recheck_at))
                     {
                         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);
@@ -26855,6 +26843,25 @@ void stream_poll()
                         vr_mark(s, 18u);
                     }
                 }
+                // R438: the x,y of this frame's vectors into the two-channel field. The chain kernel with n = 1 reads
+                // gV0.xy and writes it; nothing else. A frame the chain already built keeps the chain's field.
+                bool r438_ran = false;
+                if (s.cv_xy && !cv_ran && s.cv_pso != nullptr && mvec_here)
+                {
+                    cv_dispatch(s, ii, 1u);
+                    barrier(s.nl, s.cv_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                    r438_ran = true;
+                    ++s.cv_xy_built;
+                    if (!s.cv_xy_said)
+                    {
+                        s.cv_xy_said = true;
+                        char xl[200];
+                        snprintf(xl, sizeof xl, "[MGPU][R438] first two-channel vector field built at f=%llu; from here every "
+                                 "frame with vectors.", f);
+                        mgpu::diag::info(xl);
+                    }
+                }
                 const bool cv_nr_on = cv_ran && s.cv_nr != 0u;
                 // R300a1 / R300a7 (T1.19, any temporal key only). Keys absent: nothing is called and tdec / jout
                 // keep their inert values - k = the live multiply, no reset, bind, the author's R104 jitter.
@@ -27134,7 +27141,7 @@ void stream_poll()
                         // R217: the chained field on a late frame, in place of
                         // R87's multiply - not for a strip's own count.
                         const bool cv_here = cv_nr_on && !own_el;
-                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : s.tex_mvec_r[ii]);
+                        s.nr_params->Set("DLSSNR.MVec", (cv_here || r438_ran) ? s.cv_out : s.tex_mvec_r[ii]);   // R438: the two-channel x,y (the scale's multiply below is unchanged)
                         // R87: scaled by the frames that actually elapsed. With
                         // a consumer that never falls behind this multiplies by
                         // 1.0 and the evaluate is byte-identical to R83's.
@@ -28042,7 +28049,7 @@ void stream_poll()
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 }
 
-                if (cv_ran)   // R217: back to its resting state
+                if (cv_ran || r438_ran)   // R217: back to its resting state (R438: its field too)
                     barrier(s.nl, s.cv_out, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                             D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
                 ID3D12Resource *const vr_keep = s.nr_final;   // R216
