@@ -79,7 +79,7 @@ void init()
     g_on.store(on, std::memory_order_relaxed);
     if (on)
         mgpu::diag::info("[MGPU][R436] PTVectors=1: while the game's Ray Reconstruction feature (path tracing) is running, the "
-                         "vectors handed to DLSS-NR are the census's velocity buffer (two-channel float, the size of the "
+                         "vectors handed to DLSS-NR are Ray Reconstruction's own two-channel copy of the game's vectors (the size of the "
                          "vectors the game declares), not the buffer the game declares for Ray Reconstruction. In force when "
                          "the stream is armed with path tracing on, or after the panel's Path Tracing button.");
 }
@@ -102,7 +102,7 @@ const char *status()
     case ST_IN_FORCE: return "Path-tracing vectors: in use.";
     case ST_BUTTON:   return "Path tracing was turned on after the start: press Path Tracing (x2) to use its vectors.";
     case ST_LANE:     return "Path-tracing vectors: not in use until the next start (see the log).";
-    case ST_NONE:     return "Path-tracing vectors: no velocity buffer found.";
+    case ST_NONE:     return "Path-tracing vectors: no two-channel vector texture found.";
     default:          return nullptr;
     }
 }
@@ -152,17 +152,17 @@ unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_
             return 0ull;
         }
         // The vector lane is laid out at the arm for one size and one format and refuses any other buffer (the frame
-        // then goes without vectors). So the velocity buffer is the source only if this arm's lane is its shape.
+        // then goes without vectors). So the texture is the source only if this arm's lane is its shape.
         if (lane_w != w || lane_h != h || lane_fmt != FMT_R16G16_FLOAT || !tail_route)
         {
             if (!g_said_lane)
             {
                 g_said_lane = true;
                 char l[420];
-                snprintf(l, sizeof l, "[MGPU][R436] this arm's vector lane is %ux%u fmt=%u, tail copy %s; the velocity buffer is "
+                snprintf(l, sizeof l, "[MGPU][R436] this arm's vector lane is %ux%u fmt=%u, tail copy %s; the two-channel texture is "
                          "%ux%u fmt=%u and is carried by the tail copy (MVecBarrierSource=2, the default). The vectors stay the "
                          "game's until the next arm (with Ray Reconstruction running at the arm the lane is laid out for the "
-                         "velocity buffer).", lane_w, lane_h, lane_fmt, tail_route ? "yes" : "NO", w, h, FMT_R16G16_FLOAT);
+                         "two-channel texture).", lane_w, lane_h, lane_fmt, tail_route ? "yes" : "NO", w, h, FMT_R16G16_FLOAT);
                 mgpu::diag::warn(l);
             }
             g_state.store(ST_LANE, std::memory_order_relaxed);
@@ -187,7 +187,7 @@ unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_
         g_said_handle = like;
         char l[300];
         snprintf(l, sizeof l, "[MGPU][R436] PATH-TRACING VECTORS IN FORCE: Ray Reconstruction is running; the vector source is the "
-                 "census's velocity buffer 0x%llx (%ux%u, R16G16_FLOAT) in place of the buffer the game declares.", like, w, h);
+                 "two-channel texture 0x%llx (%ux%u, R16G16_FLOAT; which one: the [R436] 'taken' line) in place of the buffer the game declares.", like, w, h);
         mgpu::diag::info(l);
     }
     g_state.store(producing ? ST_IN_FORCE : ST_READY, std::memory_order_relaxed);

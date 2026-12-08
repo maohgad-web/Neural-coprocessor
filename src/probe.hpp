@@ -220,8 +220,9 @@ void set_tap_self_enable(bool allowed);
 // DISPLAY extent, which is what the game's own DLSS reports as MVExtent.
 // Re-picked every log dump, so an eviction or a resolution change moves it.
 unsigned long long mvec_source();
-// R436: ask the census for its first eligible two-channel float buffer (R16G16_FLOAT) of this size; the answer is
-// refreshed at every dump and cleared when the buffer goes. Atomics only.
+// R436: ask the census for a two-channel float buffer (R16G16_FLOAT) of this size. The answer, refreshed at every
+// dump: the one whose D3D name holds PrevMvecNondilated (tagged once per candidate at its own barrier); else the one
+// already offered while it is still in the census; else the first. Cleared when the buffer goes. Atomics only.
 void mvec_like_want(unsigned w, unsigned h);
 unsigned long long mvec_like_handle();
 unsigned mvec_eligible_count();   // R278: eligible velocity candidates at the last pick

@@ -2235,6 +2235,15 @@ void set_eval_copy(int mode)
 }
 
 bool g_scale_said = false;
+// R436f: the vectors in the lane are Ray Reconstruction's own two-channel texture (pt_vectors). Its numbers are
+// PIXELS of that texture - run 1b of 2026-12-08, the add-on's own readback: mean x +36.9 while the camera moved,
+// 0 at rest - while the scale the game declares (1707, 960 on that run) is for the four-channel buffer it hands NGX,
+// whose numbers are fractions of the frame. Handing the model that scale with this texture made every vector
+// 1707 / 960 times too long, and the neural frame strobed with the right buffer. So: scale 1, 1 while it is in force.
+// Said by gpu1_context once per frame from the producer (never left standing); read here on the bridge thread.
+std::atomic<bool> g_vec_pixels{false};
+bool g_scale_px_said = false;
+void set_vectors_in_pixels(bool on) { g_vec_pixels.store(on, std::memory_order_relaxed); }
 
 void override_scale(float &sx, float &sy)
 {
@@ -2244,6 +2253,23 @@ void override_scale(float &sx, float &sy)
     if (!read(t)) return;
     if ((t.have & KEY_MV_SCALE) == 0u) return;
     if (t.mv_scale_x == 0.0f || t.mv_scale_y == 0.0f) return;
+
+    if (g_vec_pixels.load(std::memory_order_relaxed))   // R436f
+    {
+        if (!g_scale_px_said)
+        {
+            g_scale_px_said = true;
+            char pl[360];
+            std::snprintf(pl, sizeof pl,
+                "[MGPU][R436] vector scale 1,1 while the path-tracing vectors are in force: Ray Reconstruction's "
+                "two-channel texture holds pixels of itself. The scale the game declares (%.4f,%.4f) is for the "
+                "four-channel buffer it hands NGX and is not applied to it.",
+                (double)t.mv_scale_x, (double)t.mv_scale_y);
+            mgpu::diag::info(pl);
+        }
+        sx = 1.0f; sy = 1.0f;
+        return;
+    }
 
     if (!g_scale_said)
     {

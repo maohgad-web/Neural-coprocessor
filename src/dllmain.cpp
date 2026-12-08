@@ -1554,7 +1554,7 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
                 mgpu::gpu1::ui_set_passes(2u);
                 (void)mgpu::gpu1::ui_ini_write_word("Passes", "2");
                 r411_apply(1, 0, 0, 1, 1, 1, 0, (st.max_passes >= 2u) ? 2u : 1u);   // a one-pass build stays x1
-                mgpu::ptvec::button();   // R436: path tracing was turned on after the arm - the velocity buffer from now
+                mgpu::ptvec::button();   // R436: path tracing was turned on after the arm - Ray Reconstruction's two-channel vectors from now
             }
             ImGui::SameLine();
             ImGui::TextDisabled("Path tracing at x1 flickers slightly.");
@@ -4025,8 +4025,8 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                                 (ct.have & mgpu::calibrator::KEY_MVEC) != 0u)
                             {
                                 // R436 (PTVectors=1 only; else 0 and the line below is the old one): with the game's
-                                // Ray Reconstruction feature running, the census's velocity buffer of the size of the
-                                // vectors the game declares, in place of the buffer it declares.
+                                // Ray Reconstruction feature running, its own two-channel copy of the game's vectors
+                                // (pt_vectors.hpp), in place of the four-channel buffer the game declares.
                                 const bool r436_low = (ct.mv_low_res != 0u);
                                 unsigned r436_lw = 0u, r436_lh = 0u, r436_lf = 0u; bool r436_tail = false;
                                 mgpu::gpu1::stream_mvec_lane(&r436_lw, &r436_lh, &r436_lf, &r436_tail);

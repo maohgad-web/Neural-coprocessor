@@ -21310,6 +21310,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     const bool r436_tail_now = g_r436_tail_in.exchange(false, std::memory_order_relaxed);   // R436e: this frame's word, or none
     const bool r436_hold     = g_r436_hold_in.exchange(false, std::memory_order_relaxed);   // R436d / R436e
     g_r436_tail.store(r436_tail_now, std::memory_order_relaxed);
+    mgpu::calibrator::set_vectors_in_pixels(r436_tail_now);   // R436f: the scale handed to the model with that texture is 1, 1
     if (r436_tail_now && s.mvec2_off != 0 && mvec_handle != 0ull)
     {   // R436b: see g_r436_tail. Run 1 of 2026-12-08: the window stayed open for a minute of gameplay with the
         // DLSS-call copy refused on every frame (fmt 10 against a lane of fmt 34) - no vectors at all.

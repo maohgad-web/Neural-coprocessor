@@ -248,6 +248,9 @@ void log_summary();
 // Sword 1.0/1.0 matched the ini exactly, Plague 1707/960 explained a visual
 // fault the ini's 1.0 was causing.
 void override_scale(float &sx, float &sy);
+// R436f: the lane holds Ray Reconstruction's two-channel texture (pixels of itself): override_scale answers 1, 1.
+// One atomic; gpu1_context says it once per frame from the producer.
+void set_vectors_in_pixels(bool on);
 
 // ---- R106: COPY FROM THE EVALUATE CALL, NOT FROM A BARRIER ----
 //
@@ -284,7 +287,7 @@ int eval_copy_mode();
 // counter the [R101] line prints as eval-copies). Non-zero = the evaluate
 // route has DELIVERED on this title. Lock-free.
 unsigned long long eval_copies();
-bool rr_running();   // R436: the game's scene evaluate last taken came from its Ray Reconstruction feature (id 13). Two relaxed loads.
+bool rr_running();   // R436: the game's scene evaluate last taken came from a Ray Reconstruction feature (id 13) it has created and not released. Up to five relaxed loads.
 // R281. How many of the game's DLSS evaluates the calibrator has read (the
 // same counter the [R101] line prints as captured). Non-zero = the game's
 // scene has started evaluating. own_reflex's Streamline wait reads it once
