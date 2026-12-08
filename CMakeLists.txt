@@ -55,7 +55,6 @@ add_library(mgpu_bridge SHARED
     # gpu1_context hands it D3D12 objects. OFF unless NRInput16=4 is in
     # mgpu.ini: no texture, no kernel, no extra pass.
     src/nr16.cpp
-    src/pass_values.cpp
     # R316: the residual pass module (private test). No gpu1_context type;
     # gpu1_context hands it D3D12 objects and the NGX parameter block. OFF
     # unless ResidualPass=1|2 is in mgpu.ini: no texture, no kernel, no extra pass.
