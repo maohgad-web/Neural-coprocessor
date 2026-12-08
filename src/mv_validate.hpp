@@ -108,5 +108,10 @@ void collect();
 // (gpu1_context's R442 guard on the tail copy). One relaxed load when nothing was seen.
 bool tail_suspect(unsigned long long &f);
 
+// R444: the game frame of the last stop after a wild move (motion of 16 px or more on 6 consecutive evaluates,
+// then a still evaluate within 30 game frames), 0 if none this arm. gpu1_context's held verdict (MVecTailGuard)
+// does not let the TAIL carry until the judge has compared frames after one of these.
+unsigned long long last_stop_frame();
+
 void release();
 }

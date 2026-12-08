@@ -10628,7 +10628,10 @@ namespace
         unsigned long long r315_judge_handle = 0;            // the published handle the verdict was for
         unsigned long long r315_recheck_at = 0;              // periodic re-open (sealed frame)
         bool r442_guard = false;                             // R442 (MVecTailGuard=1): the tail copy is guarded by R443's signature and judged on gameplay frames only
-        unsigned r442_suspects = 0u, r442_ungated = 0u;      // R442: signatures acted on; frames the judge did not count (no depth / no DLSS on the frame)
+        unsigned r442_suspects = 0u, r442_ungated = 0u;
+        unsigned long long r444_stop_f = 0ull;              // R444 (MVecTailGuard=1): the stop after a wild move this window (R440's reading)
+        unsigned r444_after = 0u;                            // R444: judged frames after it
+        bool r444_said = false;                              // R444: the held line, once per window      // R442: signatures acted on; frames the judge did not count (no depth / no DLSS on the frame)
         unsigned long long r315_tail_delivered = 0;          // copies the tail delivered (TAIL phase)
         unsigned r315_decisions = 0;
         bool r315_fmt_said = false;
@@ -21410,6 +21413,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
         s.r315_judged = 0; s.r315_same = 0; s.r315_window_at = 0;
         s.r315_prev_bits.clear(); s.r315_prev_diff = 0;
         s.r315_flat = 0;   // R326
+        if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
         s.r315_judge_handle = mvec_handle;    // the verdict sets it again; no second re-open on the same change
         char rl[300];
         snprintf(rl, sizeof rl, "[MGPU][R324] JUDGE window re-opened at the producer: the published vector buffer changed "
@@ -21919,6 +21923,7 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
                 s.r315_window_at = 0; s.r315_judged = 0; s.r315_same = 0; s.r315_judge_handle = 0;
                 s.r315_prev_bits.clear(); s.r315_prev_diff = 0;   // R315b fix 4
                 s.r315_flat = 0;   // R326
+                if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
                 for (unsigned q = 0; q < stream_state::RING; ++q) s.r315_both[q].store(0u, std::memory_order_relaxed);
                 mgpu::calibrator::set_eval_copy(1);   // R315b fix 3: the reference copy, at the DLSS call, from the first frame
                 mgpu::diag::info("[MGPU][R315] MVecBarrierSource=2: judge window open - the copy at the DLSS call delivers (the bytes "
@@ -26352,6 +26357,7 @@ void stream_poll()
                         s.r315_judged = 0; s.r315_same = 0; s.r315_window_at = f;
                         s.r315_prev_bits.clear(); s.r315_prev_diff = 0;   // R315b fix 4
                         s.r315_flat = 0;   // R326
+                        if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444
                         char wl[260];
                         snprintf(wl, sizeof wl, "[MGPU][R315] JUDGE window re-opened at f=%llu (%s): the DLSS-call copy delivers until the verdict.",
                                  f, pub != s.r315_judge_handle ? "the published vector buffer changed" : "periodic re-check");
@@ -26470,6 +26476,12 @@ void stream_poll()
                             else
                             {
                             ++s.r315_judged;
+                            if (s.r442_guard)
+                            {   // R444: the stop after a wild move (R440's reading), and how many judged frames came after it
+                                const unsigned long long r444_sf = mgpu::mvv::last_stop_frame();
+                                if (r444_sf != 0ull && r444_sf >= s.r315_window_at && r444_sf > s.r444_stop_f) { s.r444_stop_f = r444_sf; s.r444_after = 0u; }
+                                if (s.r444_stop_f != 0ull && f > s.r444_stop_f) ++s.r444_after;
+                            }
                             // R315b fix 4. same = identical, OR a small (< 1%) FIXED set: >= 90% of this frame's differing
                             // samples were differing in the previous judged frame too (a deterministic write to a fixed
                             // region after DLSS - a HUD / weapon mask - not stale motion, which moves with the scene).
@@ -26491,9 +26503,30 @@ void stream_poll()
                                          gx0, gx1, gy0, gy1, n ? 100.0 * (double)flat_same / (double)n : 0.0, s.r315_flat);
                                 mgpu::diag::info(jl);
                             }
-                            if (s.r315_judged >= R315_WINDOW_N)
+                            // R444 (MVecTailGuard=1 only): a verdict for the TAIL is not given until the judge has compared 6 frames
+                            // after a stop that followed a wild move - the frames where the tail held other content in every run
+                            // (A, B, E: the first such stop, one frame after it). Until then the window stays open, the counts
+                            // keep running over every judged frame, and the DLSS-call copy delivers. A verdict against the tail is
+                            // given at 24 frames as before. Without R440's reading (MVecValidate off) there is no stop to wait for:
+                            // the 0.6.0 verdict at 24 frames.
+                            const unsigned r444_den = s.r442_guard ? s.r315_judged : R315_WINDOW_N;
+                            const bool r444_tail = (s.r315_same * 10u >= r444_den * 9u);
+                            const bool r444_hold = s.r442_guard && r444_tail && s.r315_judged >= R315_WINDOW_N &&
+                                                   mgpu::mvv::active() && s.r444_after < 6u;
+                            if (r444_hold && !s.r444_said)
                             {
-                                const bool tail_ok = (s.r315_same * 10u >= R315_WINDOW_N * 9u);
+                                s.r444_said = true;
+                                char hl[360];
+                                snprintf(hl, sizeof hl, "[MGPU][R444] VERDICT HELD at f=%llu: %u of %u judged frames identical, but no stop after a wild "
+                                                        "move has been judged yet (that is where the tail held other content in every run). The DLSS-call "
+                                                        "copy carries, the judge keeps counting; the verdict comes 6 judged frames after such a stop.",
+                                         f, s.r315_same, s.r315_judged);
+                                mgpu::diag::info(hl);
+                            }
+                            if (s.r315_judged >= R315_WINDOW_N && !r444_hold)
+                            {
+                                const bool tail_ok = r444_tail;
+                                if (s.r442_guard) { s.r444_stop_f = 0ull; s.r444_after = 0u; s.r444_said = false; }   // R444: per window
                                 g_r315_phase.store(tail_ok ? R315_TAIL : R315_EVALUATE, std::memory_order_relaxed);
                                 mgpu::calibrator::set_eval_copy(tail_ok ? 0 : 1);   // R315b fix 3: the DLSS-call copy stops only when the tail carries
                                 s.r315_judge_handle = pub; s.r315_recheck_at = f + 18000ull; ++s.r315_decisions;
@@ -26502,7 +26535,7 @@ void stream_poll()
                                 snprintf(dl, sizeof dl,
                                          "[MGPU][R315] VERDICT #%u at f=%llu: %u of %u judged frames byte-identical between the copy at the DLSS "
                                          "call and the tail of the frame -> %s. Re-judged if the published buffer changes, and every 18000 frames.",
-                                         s.r315_decisions, f, s.r315_same, R315_WINDOW_N,
+                                         s.r315_decisions, f, s.r315_same, r444_den,
                                          tail_ok ? "the TAIL carries the vectors from here (the DLSS-call copy and its two barriers stop)"
                                                  : "the DLSS-CALL copy carries, as today (the tail is not what DLSS consumed on this title)");
                                 mgpu::diag::info(dl);

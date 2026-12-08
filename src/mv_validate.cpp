@@ -197,6 +197,29 @@ const char kHLSL[] =
     "    gState[p] = st;\n"
     "  }\n"
     "  acc_end(gi);\n"
+    "}\n"
+    // ---- R445 LAND: the frame-level landing. Runs after PRE on the same list, reads PRE's counters: when the
+    // evaluate before was still (flag 16, the CPU knows it from the evaluate before's reading) and this one has
+    // under 1 % static texels with a fifth leaving the frame (R443's signature, now on the GPU, before the model
+    // is handed anything), the texture is not this frame's: the validated copy becomes the zero field whole,
+    // off-screen texels included (flag 32 = this evaluate hands the validated copy). Counter 22 = the signature
+    // fired, 23 = the frame was zeroed whole. No flag 16: the kernel is a no-op.
+    "[numthreads(8, 8, 1)]\n"
+    "void CS_Land(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "  if ((gFlags & 16u) == 0u) return;\n"
+    "  uint n = gCnt.Load(0u);\n"
+    "  uint ns = gCnt.Load(4u);\n"
+    "  uint no = gCnt.Load(36u);\n"
+    "  bool sig = (n != 0u) && (ns * 100u < n) && (no * 5u >= n);\n"
+    "  if (!sig) return;\n"
+    "  bool whole = ((gFlags & 32u) != 0u);\n"
+    "  if (whole && id.x < gMW && id.y < gMH) gOut[id.xy] = float2(0.0, 0.0);\n"
+    "  if (id.x == 0u && id.y == 0u)\n"
+    "  {\n"
+    "    gCnt.InterlockedAdd(88u, 1u);\n"
+    "    if (whole) gCnt.InterlockedAdd(92u, 1u);\n"
+    "  }\n"
     "}\n";
 
 typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *,
@@ -228,6 +251,7 @@ struct rec
     unsigned cand = 0u;               // 0 as handed, 1 validated, 2 the zero field (what the model was handed)
     unsigned n = 0u, n_static = 0u, n_ok = 0u, n_zero = 0u, n_out = 0u;
     unsigned n_flat = 0u, n_d8 = 0u, n_d64 = 0u, n_d512 = 0u;   // R443
+    unsigned n_sig = 0u, n_whole = 0u;                           // R445: the kernel saw the signature / zeroed the frame whole
     double m = 0.0;                   // mean |d| (vector px)
     double gain_ok = 1.0;             // e_follow / e_stay over the ok texels (below 1: following explains)
     double gain_zero = 1.0;           // the same over the zeroed texels (above 1: following does not)
@@ -242,7 +266,7 @@ std::atomic<unsigned> g_rebuilds{0u};
 
 ID3D12Device *g_dev = nullptr;        // borrowed
 ID3D12RootSignature *g_rs = nullptr;
-ID3D12PipelineState *g_pso_pre = nullptr, *g_pso_post = nullptr;
+ID3D12PipelineState *g_pso_pre = nullptr, *g_pso_post = nullptr, *g_pso_land = nullptr;   // R445: land
 ID3D12DescriptorHeap *g_heap = nullptr;
 UINT g_inc = 0;
 ID3D12Resource *g_lumg[2] = {};       // the game's luminance, R32F, ping-pong
@@ -288,6 +312,22 @@ double g_win_flat = 0.0, g_win_d8 = 0.0, g_win_d64 = 0.0, g_win_d512 = 0.0;   //
 unsigned g_prev_n = 0u; unsigned long long g_prev_f = 0ull; double g_prev_m = 0.0, g_prev_static = 0.0;   // R443: the evaluate before
 std::atomic<bool> g_suspect{false};                                       // R443: set at the signature, read and cleared by tail_suspect()
 unsigned g_suspect_n = 0u; unsigned long long g_suspect_f = 0ull;
+unsigned g_win_sig = 0u, g_win_whole = 0u, g_whole_n = 0u;                 // R445: per window, and this arm
+// R444: the stop after a wild move, for the held verdict. Motion = m >= STOP_MOVE px on STOP_RUN consecutive
+// evaluates; the stop = the first still evaluate (>= 90 % static, under 1 px) within STOP_GAP game frames of it.
+const double STOP_MOVE = 16.0; const unsigned STOP_RUN = 6u; const unsigned long long STOP_GAP = 30ull;
+unsigned g_mov_run = 0u; unsigned long long g_last_mov_f = 0ull; unsigned g_stop_n = 0u;
+std::atomic<unsigned long long> g_stop_f{0ull};
+// R447 (MVecValidateGuard=1, mode 2): the validated copy stands down when the test is clearly wrong on this title. In
+// motion (m >= GUARD_MOVE px, most texels moving, the picture not flat, no signature frame), the test zeroing most of the
+// moving texels is a scale or a test that does not fit, not a game handing garbage on every frame. A leaky count:
+// +1 on such an evaluate, -1 on a motion evaluate the test follows, held on the rest; at GUARD_N the game's vectors are
+// handed as they are, said once per stand-down, re-judged after GUARD_REJUDGE evaluates, on a scale change and on a
+// pass rebuild. Off: as built.
+bool g_guard = false;                 // the key
+const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
+unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
+unsigned g_guard_n = 0u; double g_guard_zero = 0.0, g_guard_ok = 0.0; unsigned g_guard_acc = 0u;   // the evidence, for the line
 
 // the landing (mode 3)
 unsigned g_cand = 0u;                 // the candidate handed now
@@ -321,9 +361,9 @@ bool module_dir(wchar_t *path, size_t n)
     return true;
 }
 
-int read_keys(float &stat, float &rest)
+int read_keys(float &stat, float &rest, bool &guard)
 {
-    stat = 0.20f; rest = 0.50f;
+    stat = 0.20f; rest = 0.50f; guard = false;
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     if (!module_dir(dir, MAX_PATH)) return 0;
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
@@ -342,6 +382,8 @@ int read_keys(float &stat, float &rest)
     if (v != nullptr) { const double d = strtod(v, nullptr); if (std::isfinite(d) && d >= 0.0 && d <= 8.0) stat = (float)d; }
     v = mgpu::config::find(buf.data(), got, "MVecValidateRest");
     if (v != nullptr) { const double d = strtod(v, nullptr); if (std::isfinite(d) && d >= 0.0 && d <= 64.0) rest = (float)d; }
+    v = mgpu::config::find(buf.data(), got, "MVecValidateGuard");   // R447
+    if (v != nullptr && atoi(v) == 1) guard = true;
     return m;
 }
 
@@ -502,7 +544,7 @@ void release_all()
     relt(g_read); relt(g_zup); relt(g_cnt);
     relt(g_zero); relt(g_out); relt(g_state); relt(g_lumn);
     relt(g_lumg[0]); relt(g_lumg[1]);
-    relt(g_heap); relt(g_pso_pre); relt(g_pso_post); relt(g_rs);
+    relt(g_heap); relt(g_pso_pre); relt(g_pso_post); relt(g_pso_land); relt(g_rs);
     g_dev = nullptr;
     g_lumg_state[0] = g_lumg_state[1] = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     g_out_state = g_zero_state = g_cnt_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -520,6 +562,9 @@ void release_all()
     g_win_flat = g_win_d8 = g_win_d64 = g_win_d512 = 0.0;
     g_prev_n = 0u; g_prev_f = 0ull; g_prev_m = g_prev_static = 0.0;
     g_suspect.store(false, std::memory_order_relaxed); g_suspect_n = 0u; g_suspect_f = 0ull;
+    g_win_sig = g_win_whole = g_whole_n = 0u;                                                   // R445
+    g_mov_run = 0u; g_last_mov_f = 0ull; g_stop_n = 0u; g_stop_f.store(0ull, std::memory_order_relaxed);   // R444
+    g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
     g_rebuilds_seen = 0u; g_sig_sx = g_sig_sy = 0.0f;
@@ -600,6 +645,7 @@ bool build(char *why, size_t n)
     if (FAILED(hr)) { snprintf(why, n, "the root signature could not be built (0x%08X)", (unsigned)hr); return false; }
     if (!compile_one(compile, "CS_Pre", &g_pso_pre, why, n)) return false;
     if (!compile_one(compile, "CS_Post", &g_pso_post, why, n)) return false;
+    if (!compile_one(compile, "CS_Land", &g_pso_land, why, n)) return false;   // R445
 
     D3D12_DESCRIPTOR_HEAP_DESC hd{};
     hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
@@ -643,7 +689,7 @@ void csv_open()
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu\\mgpu_wave_%04u%02u%02u_%02u%02u%02u.csv", dir,
                  (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay, (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     if (_wfopen_s(&g_csv, path, L"wb") != 0) { g_csv = nullptr; return; }
-    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512\n");
+    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512,sig,whole\n");
 }
 
 const char *cand_name(unsigned c) { return (c == 0u) ? "as handed" : (c == 1u) ? "validated" : "the zero field"; }
@@ -658,8 +704,9 @@ void say_wave(unsigned long long f)
                      "followed %.1f%%, zeroed %.1f%%, out %.1f%%, flat %.1f%%; length over 8 px %.1f%%, over 64 px %.1f%%, over 512 px %.1f%%; "
                      "motion m %.2f px (clamped at 64); following explains %.2f of staying on the "
                      "followed texels, %.2f on the zeroed; ok-share per evaluate %.2f..%.2f, %u of %u consecutive pairs differ "
-                     "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm. At rest, by evaluates since the stop (n, rho, phi, beta):",
-                     f, g_win_n, cand_name(g_cand),
+                     "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm, by the kernel %u frame(s) this window, "
+                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s. At rest, by evaluates since the stop (n, rho, phi, beta):",
+                     f, g_win_n, (g_mode == 1) ? "as handed" : (g_mode == 2) ? ((g_guard && g_guard_down) ? "as handed, validation stood down" : "validated") : cand_name(g_cand),   // R445: the label said the calibrator's candidate in mode 2
                      (g_win_n != 0u) ? 100.0 * g_win_static / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_ok / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_zero / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_out / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_flat / g_win_n : 0.0,
@@ -669,7 +716,7 @@ void say_wave(unsigned long long f)
                      (g_win_gain_n != 0u) ? g_win_gain_ok / g_win_gain_n : 0.0, (g_win_gain_n != 0u) ? g_win_gain_zero / g_win_gain_n : 0.0,
                      g_win_ok_min, g_win_ok_max, g_win_alt, g_win_pairs,
                      (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "",
-                     g_suspect_n);
+                     g_suspect_n, g_win_sig, g_win_whole, g_whole_n, g_stop_n, g_guard_n, g_guard_down ? " - DOWN NOW" : "");
     for (int i = 0; i < 7 && w > 0 && (size_t)w + 80u < sizeof l; ++i)
     {
         const bin &b = g_bins[i];
@@ -688,6 +735,53 @@ void say_wave(unsigned long long f)
     g_win_static = g_win_ok = g_win_zero = g_win_out = g_win_m = 0.0;
     g_win_ok_min = 1.0; g_win_ok_max = 0.0; g_win_gain_ok = g_win_gain_zero = 0.0; g_win_gain_n = 0u;
     g_win_flat = g_win_d8 = g_win_d64 = g_win_d512 = 0.0;
+    g_win_sig = g_win_whole = 0u;   // R445
+}
+
+// R447
+void guard_restart(const char *why, unsigned long long f)
+{
+    const bool was = g_guard_down;
+    g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_acc = 0u; g_guard_zero = g_guard_ok = 0.0;
+    if (was)
+    {
+        char l[260];
+        snprintf(l, sizeof l, "[MGPU][R447] the validated copy is handed again at game frame %llu (%s); the guard judges again.", f, why);
+        mgpu::diag::info(l);
+    }
+}
+
+void guard_step(const rec &r)
+{
+    if (!g_guard || r.n == 0u) return;
+    if (g_guard_down)
+    {
+        if (g_evals >= g_guard_until) guard_restart("re-judge", r.f);
+        return;
+    }
+    const double moving = (double)(r.n - r.n_static);
+    const bool motion = r.m >= GUARD_MOVE && moving >= 0.5 * (double)r.n;
+    const bool structured = r.n_flat * 2u < r.n;
+    const bool signature = r.n_out * 5u >= r.n || r.n_sig != 0u;   // a frame that is not this frame's is what the test is for
+    if (!motion || !structured || signature) return;
+    const double zero_m = (double)r.n_zero / moving, ok_m = (double)r.n_ok / moving;
+    if (zero_m >= 0.5 && ok_m <= 0.4)
+    {
+        ++g_guard_run; ++g_guard_acc; g_guard_zero += zero_m; g_guard_ok += ok_m;
+        if (g_guard_run >= GUARD_N)
+        {
+            g_guard_down = true; g_guard_until = g_evals + GUARD_REJUDGE; ++g_guard_n;
+            char l[420];
+            snprintf(l, sizeof l, "[MGPU][R447] VALIDATION STOOD DOWN at game frame %llu: in motion the test zeroed %.0f%% of the moving texels "
+                     "and followed %.0f%% over %u evaluates with structure - the vector scale or the test does not fit this title. The game's "
+                     "vectors are handed as they are (MVecValidate=1 behaviour); re-judged in %llu evaluates, on a scale change, on a pass rebuild. "
+                     "%u time(s) this arm.", r.f, 100.0 * g_guard_zero / (double)g_guard_acc, 100.0 * g_guard_ok / (double)g_guard_acc,
+                     g_guard_acc, GUARD_REJUDGE, g_guard_n);
+            mgpu::diag::warn(l);
+            g_guard_run = 0u; g_guard_acc = 0u; g_guard_zero = g_guard_ok = 0.0;
+        }
+    }
+    else if (ok_m >= 0.6 && g_guard_run != 0u) --g_guard_run;
 }
 
 void land_restart(const char *why, unsigned long long f)
@@ -735,8 +829,8 @@ void land_step(const rec &r)
 bool arm(const arm_info &i)
 {
     release_all();
-    float stat = 0.2f, rest = 0.5f;
-    const int mode = read_keys(stat, rest);
+    float stat = 0.2f, rest = 0.5f; bool guard = false;
+    const int mode = read_keys(stat, rest, guard);
     if (mode == 0) return false;   // key absent or 0: the module does not exist
     char l[1000];
     if (i.dev == nullptr || i.W < 64u || i.H < 64u || i.mw < 16u || i.mh < 16u)
@@ -762,7 +856,7 @@ bool arm(const arm_info &i)
         release_all();
         return false;
     }
-    g_mode = mode; g_stat = stat; g_rest = rest;
+    g_mode = mode; g_stat = stat; g_rest = rest; g_guard = guard && (mode == 2);   // R447: mode 2 only
     csv_open();
     g_up.store(true, std::memory_order_release);
     snprintf(l, sizeof l,
@@ -773,7 +867,8 @@ bool arm(const arm_info &i)
              "motion under %.2f px. It never holds a frame, takes no lock, rebuilds nothing.",
              mode, g_mw, g_mh, (int)i.mv_fmt, (double)stat,
              (mode == 1) ? "1: measure only, the model is handed what it was."
-             : (mode == 2) ? "2: the model is handed the validated copy."
+             : (mode == 2) ? (g_guard ? "2: the model is handed the validated copy; MVecValidateGuard=1 (R447): it stands down to the game's vectors when in motion the test zeroes most moving texels."
+                                       : "2: the model is handed the validated copy.")
                            : "3: the calibrator - 'as handed', 'validated' and 'the zero field' are judged at rest, the steadiest is handed, it stops.",
              WAVE_WIN, (double)rest);
     mgpu::diag::info(l);
@@ -827,6 +922,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     if (g_sig_sx != 0.0f && (std::fabs(bsx - g_sig_sx) > 1e-3f * std::fabs(g_sig_sx) || std::fabs(bsy - g_sig_sy) > 1e-3f * std::fabs(g_sig_sy)))
     {
         if (g_mode == 3) land_restart("the vector scale changed", fr.f);
+        if (g_guard) guard_restart("the vector scale changed", fr.f);   // R447
         g_have_a = false;
     }
     g_sig_sx = bsx; g_sig_sy = bsy;
@@ -835,6 +931,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     {
         g_rebuilds_seen = rb;
         if (g_mode == 3 && g_land_state != 0u) land_restart("a pass was rebuilt", fr.f);
+        if (g_guard) guard_restart("a pass was rebuilt", fr.f);   // R447
     }
     // the kept frame is "the frame before" only when it is the evaluate before this one, el game frames back
     const bool have_a = g_have_a && el < 64u && fr.f > g_have_f && (fr.f - g_have_f) == (unsigned long long)el;
@@ -863,7 +960,14 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     consts_t c{};
     c.mw = g_mw; c.mh = g_mh; c.W = g_W; c.H = g_H;
     c.sx = fr.sx; c.sy = fr.sy; c.stat = g_stat; c.alpha = 0.70f;
-    c.flags = (g_init_done ? 0u : 1u) | (have_a ? 2u : 0u) | (g_hdr ? 8u : 0u);
+    // what the model is handed this evaluate (R445 needs it before the kernels run)
+    unsigned hand = 0u;
+    if (g_mode == 2) hand = (g_guard && g_guard_down) ? 0u : 1u;   // R447: stood down = the game's vectors as they are
+    else if (g_mode == 3) hand = g_cand;
+    if (!have_a && hand == 1u) hand = 0u;   // no frame before: nothing was validated; the game's vectors as they are
+    // R445: the evaluate before was still and this is the very next game frame (its reading came in collect())
+    const bool prev_still = have_a && el == 1u && g_prev_n != 0u && g_prev_f + 1ull == fr.f && g_prev_static >= 0.90 && g_prev_m < 1.0;
+    c.flags = (g_init_done ? 0u : 1u) | (have_a ? 2u : 0u) | (g_hdr ? 8u : 0u) | (prev_still ? 16u : 0u) | ((prev_still && hand == 1u) ? 32u : 0u);
     c.eps = 0.004f * 9.0f;      // one 8-bit step over the 3x3 box
     c.dark = 0.10f;
     c.floor_ = 0.004f;          // one 8-bit step
@@ -880,6 +984,13 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     uav_barrier(cl, g_state);
     uav_barrier(cl, g_lumg[wr]);
     if (!g_init_done) uav_barrier(cl, g_zero);
+    if (prev_still)
+    {   // R445: the frame-level landing reads PRE's counters; same constants, same table
+        cl->SetPipelineState(g_pso_land);
+        cl->Dispatch((g_mw + 7u) / 8u, (g_mh + 7u) / 8u, 1u);
+        uav_barrier(cl, g_out);
+        uav_barrier(cl, g_cnt);
+    }
     // what the model may be handed rests readable until the next pre()
     transition(cl, g_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_out_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
     transition(cl, g_zero, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE); g_zero_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -891,11 +1002,6 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     g_pending = true; g_post_ran = false;
     g_rd = wr; g_have_a = true; g_have_f = fr.f;
 
-    // what the model is handed this evaluate
-    unsigned hand = 0u;
-    if (g_mode == 2) hand = 1u;
-    else if (g_mode == 3) hand = g_cand;
-    if (!have_a && hand == 1u) hand = 0u;   // no frame before: nothing was validated; the game's vectors as they are
     g_cur.cand = hand;
     return cand_tex(hand);
 }
@@ -970,6 +1076,8 @@ void collect()
     rec &r = g_cur;
     r.n = cnt[0]; r.n_static = cnt[1]; r.n_ok = cnt[2]; r.n_zero = cnt[3]; r.n_out = cnt[9];
     r.n_flat = cnt[18]; r.n_d8 = cnt[19]; r.n_d64 = cnt[20]; r.n_d512 = cnt[21];   // R443
+    r.n_sig = cnt[22]; r.n_whole = cnt[23];   // R445
+    if (r.n_whole != 0u) ++g_whole_n;
     r.m = (r.n != 0u) ? (double)cnt[4] / 16.0 / (double)r.n : 0.0;
     r.gain_ok = (cnt[5] != 0u && r.n_ok != 0u) ? (double)cnt[6] / ((double)cnt[5] - (double)cnt[8] + 1.0) : 1.0;
     r.gain_zero = (cnt[8] != 0u) ? (double)cnt[7] / ((double)cnt[8] + 1.0) : 1.0;
@@ -1000,17 +1108,29 @@ void collect()
         }
     }
     g_prev_n = r.n; g_prev_f = r.f; g_prev_m = r.m; g_prev_static = (r.n != 0u) ? (double)r.n_static / (double)r.n : 0.0;
+    // R444: the stop after a wild move, offered to gpu1_context (last_stop_frame) for the held verdict
+    if (r.m >= STOP_MOVE) { if (++g_mov_run >= STOP_RUN) g_last_mov_f = r.f; }
+    else
+    {
+        g_mov_run = 0u;
+        if (g_last_mov_f != 0ull && r.n != 0u && r.n_static * 10u >= r.n * 9u && r.m < 1.0)
+        {
+            if (r.f >= g_last_mov_f && r.f - g_last_mov_f <= STOP_GAP) { g_stop_f.store(r.f, std::memory_order_release); ++g_stop_n; }
+            g_last_mov_f = 0ull;
+        }
+    }
 
     // the file
     if (g_csv != nullptr)
     {
-        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f\n",
+        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f,%u,%u\n",
                 g_evals, r.f, r.elapsed, r.cand, r.m, r.r,
                 (r.n != 0u) ? (double)r.n_static / r.n : 0.0, (r.n != 0u) ? (double)r.n_ok / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_zero / r.n : 0.0, (r.n != 0u) ? (double)r.n_out / r.n : 0.0,
                 r.gain_ok, r.gain_zero, r.rho, r.phi, r.beta, r.rho_mov, r.n_rest, r.n_mov,
                 (r.n != 0u) ? (double)r.n_flat / r.n : 0.0, (r.n != 0u) ? (double)r.n_d8 / r.n : 0.0,
-                (r.n != 0u) ? (double)r.n_d64 / r.n : 0.0, (r.n != 0u) ? (double)r.n_d512 / r.n : 0.0);
+                (r.n != 0u) ? (double)r.n_d64 / r.n : 0.0, (r.n != 0u) ? (double)r.n_d512 / r.n : 0.0,
+                r.n_sig, r.n_whole);
         if ((++g_csv_rows % 60u) == 0u) fflush(g_csv);
     }
     // the window
@@ -1023,6 +1143,8 @@ void collect()
         g_win_static += (double)r.n_static / r.n; g_win_ok += (double)r.n_ok / r.n;
         g_win_zero += (double)r.n_zero / r.n; g_win_out += (double)r.n_out / r.n; g_win_m += r.m;
         g_win_flat += (double)r.n_flat / r.n; g_win_d8 += (double)r.n_d8 / r.n; g_win_d64 += (double)r.n_d64 / r.n; g_win_d512 += (double)r.n_d512 / r.n;   // R443
+        if (r.n_sig != 0u) ++g_win_sig;       // R445
+        if (r.n_whole != 0u) ++g_win_whole;
         if (moving >= 0.05 * r.n)   // the alternation test needs motion on the texels
         {
             if (ok_m < g_win_ok_min) g_win_ok_min = ok_m;
@@ -1046,6 +1168,12 @@ void collect()
     }
     if ((g_evals % WAVE_WIN) == 0ull) say_wave(r.f);
     land_step(r);
+    guard_step(r);   // R447
+}
+
+unsigned long long last_stop_frame()
+{
+    return active() ? g_stop_f.load(std::memory_order_acquire) : 0ull;   // R444
 }
 
 bool tail_suspect(unsigned long long &f)

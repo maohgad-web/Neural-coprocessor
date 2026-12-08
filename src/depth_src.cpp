@@ -66,13 +66,20 @@ bool read_ini(int &mode, unsigned &state, bool &have, bool &contract)
 }
 
 // Formats CopyTextureRegion may copy into the lane's footprint: the lane's own typeless family, one plane.
+// R446 (0.7.0): for a 32-bit float lane, the depth PLANE of a depth + stencil resource too (R32G8X24_TYPELESS 19,
+// D32_FLOAT_S8X24_UINT 20, R32_FLOAT_X8X24_TYPELESS 21): plane 0 is a 32-bit float per texel, copied by itself with
+// subresource 0 and the footprint format the device gives for it. Seen on Phantom Blade Zero (format 19) through
+// DepthContract=1 / DepthSource=4 on an AMD card: 'refused: format' on every frame, the tap carrying. A 24-bit
+// depth + stencil (R24G8 44, D24_UNORM_S8 45) is another width and stays refused for a 32-bit lane.
 bool same_family(unsigned lane_fmt, unsigned src_fmt)
 {
     switch ((DXGI_FORMAT)lane_fmt)
     {
     case DXGI_FORMAT_R32_FLOAT:
         return src_fmt == (unsigned)DXGI_FORMAT_R32_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT ||
-               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT;
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT ||
+               src_fmt == (unsigned)DXGI_FORMAT_R32G8X24_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D32_FLOAT_S8X24_UINT ||   // R446
+               src_fmt == (unsigned)DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS;
     case DXGI_FORMAT_R16_UNORM:
         return src_fmt == (unsigned)DXGI_FORMAT_R16_TYPELESS || src_fmt == (unsigned)DXGI_FORMAT_D16_UNORM ||
                src_fmt == (unsigned)DXGI_FORMAT_R16_UNORM;
@@ -153,7 +160,7 @@ bool record(void *ctx, const mgpu::gpu1::depth_lane_t &ln)
     D3D12_TEXTURE_COPY_LOCATION src{}, dst{};
     src.pResource = j.res;
     src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
-    src.SubresourceIndex = 0;
+    src.SubresourceIndex = 0;   // mip 0, slice 0, plane 0: for a depth + stencil resource (R446) this is the depth plane alone
     dst.pResource = ln.dst;
     dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
     dst.PlacedFootprint.Offset = ln.offset;
