@@ -59,6 +59,8 @@
 #include "producer_gpu_timers.hpp"   // R300h (Dom, T1.16)
 #include "nr16.hpp"       // R208: experimental FP16 input path. Off unless NRInput16=4
 #include "residual.hpp"   // R316: the residual pass module (own keys, ResidualPass=1|2). Off unless set
+#include "pass_values.hpp"    // R422: a pass's own tuning values (ToneStrength2 etc.). Off unless such a line exists
+#include "mv_validate.hpp"    // R440: the vectors validated against the game's pair of frames, and the wave (MVecValidate=1|2|3). Off without the key
 #include "dx11_producer.hpp" // R408: SignalAt is D3D12-only - the DX11 producer keeps the effects-time signal
 #include "gpu0_stage.hpp" // R333: StageCopy, GPU 0 async staging (Dave's OPT5 design). Off unless StageCopy=1
 #include "lat_split.hpp"   // R402: LatSplit=1, read-only
@@ -9972,6 +9974,11 @@ namespace
         unsigned nr_reset_mask = 0u;             // R363: Reset=1 on the first evaluate of each recreated pass
         unsigned nr_res_req_mask = 0u;           // R364: ui_set_resolution -> bridge thread, one bit per pass
         unsigned nr_res_want_mask = 0u;          // R364: the wanted state per pass (bit set = Residual)
+        // R441: a pass's own values from the panel (R422), handed to the bridge thread under cs like R364's masks
+        unsigned r441_req_mask = 0u;             // passes whose own values changed
+        unsigned r441_rebuild_mask = 0u;         // passes to rebuild after the change (a released slider, a button)
+        bool     r441_on[MAX_PASSES] = {};       // the panel's switch per pass
+        mgpu::passvalues::own r441_want[MAX_PASSES];
         void *nr_cre_v = nullptr;                // CreateFeature entry, stashed at arm for R361
         // R212: the foveated pass 2, read at arm. p2r_on false = the 0.2.5
         // chain, untouched. The region is in output pixels, multiples of 8.
@@ -12104,6 +12111,8 @@ namespace {
         if (s.ds_heap != nullptr) { s.ds_heap->Release(); s.ds_heap = nullptr; }
         mgpu::nr16::release();   // R208: same point, same reason
         mgpu::residual::release();   // R316: same point, same reason
+        mgpu::passvalues::release();   // R422: same point (it holds no object: its values are forgotten)
+        mgpu::mvv::release();          // R440: same point, same reason
         // R216: same point, same reason.
         if (s.vr_pso_g != nullptr) { s.vr_pso_g->Release(); s.vr_pso_g = nullptr; }
         if (s.vr_pso   != nullptr) { s.vr_pso->Release();   s.vr_pso   = nullptr; }
@@ -14108,6 +14117,31 @@ namespace
         return s.structure_cap;
     }
 
+    // ---- R422: a pass's own tuning values (pass_values.cpp) --------------------------------------
+    // The module holds no type of this file. What is here is the stream's tuning group carried across as
+    // plain data, and the one call that every CreateFeature site makes. With no per-pass line in mgpu.ini
+    // (ToneStrength2, SkinStrength2 ...) each call site is one relaxed load.
+    static_assert(stream_state::MAX_PASSES == mgpu::passvalues::MAX_PASSES,
+                  "the per-pass values count passes as the stream does");
+
+    // R422: the tuning group as it is now (the panel moves it live): what a pass with no value of its own gets
+    // while the group is on.
+    static mgpu::passvalues::group r422_group(const stream_state &s)
+    {
+        mgpu::passvalues::group g;
+        g.on = s.tuning_on;
+        g.tone = s.tone_strength; g.structure = r406_structure(s); g.skin = s.skin_strength; g.style = s.style;
+        g.automask = s.auto_mask;
+        return g;
+    }
+
+    // R422: what pass i's CreateFeature is handed besides the stream's own values. One line at each of the
+    // three create sites (the arm's loop, R363's recreate, the NRScale recreate). Nothing without the key.
+    static void r4_before_create(const stream_state &s, unsigned i)
+    {
+        if (mgpu::passvalues::any()) mgpu::passvalues::write(s.nr_params, i, r422_group(s));
+    }
+
     // R361: recreate pass 1's feature on the bridge thread (inside the open consume list, before the
     // frame's evaluates), when a live x1 <-> x2 switch changed its effective network. The old handle is
     // PARKED behind the stream fence (nrs_park_now's list, handle only) and released by nrs_tick_retired
@@ -14164,6 +14198,7 @@ namespace
         s.nr_params->Set("DLSSNR.Width",  (unsigned int)cw);
         s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
         s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)want);
+        r4_before_create(s, i);   // R422: the pass's own values at create too (nothing without the key)
         arm_sentinel_set();
         unsigned long seh_code = 0ul;
         const NVSDK_NGX_Result rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nr_cre_v, s.nl,
@@ -14185,6 +14220,7 @@ namespace
                      i + 1u, why, was, want, cw, chh,
                      (fq.QuadPart > 0) ? (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)fq.QuadPart : 0.0);
             mgpu::diag::info(l);
+            mgpu::mvv::pass_rebuilt();   // R440: a landed calibrator judges again (one relaxed load without the key)
         }
         else
         {
@@ -14237,6 +14273,7 @@ namespace
             s.nr_params->Set("DLSSNR.Height", (unsigned int)chh);
             s.nr_preset_built[i] = r361_eff_preset(s, i, s.passes);   // R361
             if (s.nr_preset_any) s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)s.nr_preset_built[i]);   // R349: a recreated feature keeps its pass's hint
+            r4_before_create(s, i);   // R422: as the arm's create loop and R363's recreate
             unsigned long seh_code = 0ul;
             rr = ngx_create_guarded((ngx_pf_create_seh_fn)s.nrs_cre_v, s.nl,
                                     (NVSDK_NGX_Feature)NVSDK_NGX_Feature_Reserved18,
@@ -15322,6 +15359,15 @@ namespace
             (void)mgpu::residual::arm(ndev, s.width, s.height, nrfmt, s.nr_built,
                                       s.nrs_on, rsd_rw, rsd_rh, rsd_why, ini_read_srgb_input());
         }
+        // R440: the vectors validated against the game's pair of frames, and the wave. Reads MVecValidate itself:
+        // no line or 0 = nothing is built. Needs the vector lane (MVec=3 armed); never fails the arm.
+        if (SUCCEEDED(h) && s.mvec_mode == 3 && s.mvec_w != 0u && s.mvec_h != 0u)
+        {
+            mgpu::mvv::arm_info mvi;
+            mvi.dev = ndev; mvi.W = s.width; mvi.H = s.height; mvi.mw = s.mvec_w; mvi.mh = s.mvec_h;
+            mvi.mv_fmt = (DXGI_FORMAT)s.mvec_format; mvi.colour_fmt = (DXGI_FORMAT)s.format;
+            (void)mgpu::mvv::arm(mvi);
+        }
         // R341: DLSS Frame Generation on the neural card. Reads FrameGen itself; absent = nothing.
         if (SUCCEEDED(h))
         {
@@ -15578,6 +15624,10 @@ namespace
                 mgpu::diag::info("[MGPU][OURS][NRS] create-time block: Color/Output on the work scratch, "
                                  "subrects at the work extent (step 2)");
             }
+            {   // R422: a pass's own tuning values. Reads its keys itself, and what the block holds for those values
+                // before anything writes them. With no per-pass line: nothing is read, nothing is written.
+                mgpu::passvalues::arm(s.nr_params, s.nr_built, 0u, r422_group(s));
+            }
             mgpu::residual::bind_create(s.nr_params);   // R316: no-op unless the module is on
             arm_sentinel_set();
             for (unsigned i = 0; i < s.nr_built; ++i)   // R350: nr_built (2 unless Passes=3 / 4), not the capacity
@@ -15606,6 +15656,7 @@ namespace
                 s.nr_preset_built[i] = r361_hint;
                 if (s.nr_preset_any)   // R349: the create-time hint, per feature
                     s.nr_params->Set("DLSSNR.Hint.Render.Preset", (unsigned int)r361_hint);
+                r4_before_create(s, i);   // R422: the pass's own values at create too (nothing without the key)
                 const LARGE_INTEGER t0 = [] { LARGE_INTEGER v{}; QueryPerformanceCounter(&v); return v; }();
                 {
                     char am[200];
@@ -19160,6 +19211,12 @@ void ui_read(ui_state &out)
     out.skin_strength      = s.skin_strength;
     out.style              = s.style;
     out.auto_mask          = s.auto_mask;
+    out.pass2_own          = s.r441_on[1];   // R441
+    out.pass2_tone         = s.r441_want[1].tone;
+    out.pass2_structure    = s.r441_want[1].structure;
+    out.pass2_skin         = s.r441_want[1].skin;
+    out.pass2_style        = s.r441_want[1].style;
+    out.pass2_mask         = s.r441_want[1].automask;
 
     out.passes      = s.passes;
     out.max_passes  = s.nr_built;   // R350: the panel offers the passes that have a feature (2 unless Passes=3 / 4)
@@ -19562,6 +19619,88 @@ void ui_set_tuning_value(int which, float v)
         else if (which == 4) (void)ui_ini_write("AutoMask", (v != 0.0f) ? 1 : 0);
         (void)ui_ini_write("Tuning", 1);
     }
+}
+
+// R441: a pass's own tuning values from the panel (R422's module does the writing on the bridge thread; the panel
+// only hands it the request under cs, as R364's buttons do). The ini writes run after the lock scope (R342e).
+void ui_set_pass_own(unsigned pass, bool on)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    mgpu::passvalues::own w;
+    bool persist = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        s.r441_on[pass] = on;
+        if (on)
+        {   // its own copy of the group's five values, so the controls start where the group is
+            w.have = mgpu::passvalues::TONE | mgpu::passvalues::STRUCTURE | mgpu::passvalues::SKIN |
+                     mgpu::passvalues::STYLE | mgpu::passvalues::AUTOMASK;
+            w.tone = s.tone_strength; w.structure = s.structure_strength; w.skin = s.skin_strength;
+            w.style = s.style; w.automask = s.auto_mask;
+            s.tuning_on = true;   // the other passes keep the group's values the panel shows
+        }
+        s.r441_want[pass] = w;
+        s.r441_req_mask |= (1u << pass);
+        s.r441_rebuild_mask |= (1u << pass);
+        ++s.intensity_edits;
+        persist = on && (s.nrs_on || mgpu::t119::panel_persist());
+    }
+    if (persist)
+    {
+        char k[40];
+        snprintf(k, sizeof k, "ToneStrength%u", pass + 1u);      (void)ui_ini_write_float(k, w.tone);
+        snprintf(k, sizeof k, "StructureStrength%u", pass + 1u); (void)ui_ini_write_float(k, w.structure);
+        snprintf(k, sizeof k, "SkinStrength%u", pass + 1u);      (void)ui_ini_write_float(k, w.skin);
+        snprintf(k, sizeof k, "Style%u", pass + 1u);             (void)ui_ini_write_float(k, w.style);
+        snprintf(k, sizeof k, "AutoMask%u", pass + 1u);          (void)ui_ini_write(k, w.automask ? 1 : 0);
+        (void)ui_ini_write("Tuning", 1);
+    }
+}
+
+void ui_set_pass_value(unsigned pass, int which, float v, bool rebuild)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    bool persist = false;
+    {
+        std::lock_guard<std::mutex> lk(s.cs);
+        if (!s.r441_on[pass]) return;
+        mgpu::passvalues::own &w = s.r441_want[pass];
+        switch (which)
+        {
+        case 0: w.tone = v;      w.have |= mgpu::passvalues::TONE; break;
+        case 1: w.structure = v; w.have |= mgpu::passvalues::STRUCTURE; break;
+        case 2: w.skin = v;      w.have |= mgpu::passvalues::SKIN; break;
+        case 3: w.style = v;     w.have |= mgpu::passvalues::STYLE; break;
+        case 4: w.automask = (v != 0.0f); w.have |= mgpu::passvalues::AUTOMASK; break;
+        default: return;
+        }
+        s.r441_req_mask |= (1u << pass);
+        if (rebuild) s.r441_rebuild_mask |= (1u << pass);
+        s.tuning_on = true;
+        ++s.intensity_edits;
+        persist = s.nrs_on || mgpu::t119::panel_persist();
+    }
+    if (persist)
+    {
+        char k[40];
+        const char *stem = (which == 0) ? "ToneStrength" : (which == 1) ? "StructureStrength"
+                         : (which == 2) ? "SkinStrength" : (which == 3) ? "Style" : "AutoMask";
+        snprintf(k, sizeof k, "%s%u", stem, pass + 1u);
+        if (which == 4) (void)ui_ini_write(k, (v != 0.0f) ? 1 : 0); else (void)ui_ini_write_float(k, v);
+        (void)ui_ini_write("Tuning", 1);
+    }
+}
+
+void ui_pass_value_release(unsigned pass)
+{
+    stream_state &s = str();
+    if (pass >= stream_state::MAX_PASSES) return;
+    std::lock_guard<std::mutex> lk(s.cs);
+    if (!s.r441_on[pass]) return;
+    s.r441_req_mask |= (1u << pass);
+    s.r441_rebuild_mask |= (1u << pass);
 }
 
 // P8.0. Live from the panel. Nothing is created or destroyed - the texture
@@ -23968,6 +24107,7 @@ static void seal_consume(stream_state &s, unsigned long long f, unsigned slot,
         }
         if (run_nr && !s.profile && s.sc_on != 0u && s.sc_read != nullptr && s.sc_prev != nullptr && !s.sc_done)   // R338
             r338_score_and_step(s);
+        if (run_nr && !s.profile && mgpu::mvv::active()) mgpu::mvv::collect();   // R440: the counters this list ran, into the wave
 
         if (got.magic != SEAL_MAGIC || got.seal_version != SEAL_VERSION)
         {
@@ -26893,6 +27033,49 @@ void stream_poll()
                         if (m & (1u << i)) r363_recreate_pass(s, i, r361_eff_preset(s, i, s.passes), "panel");
                 }
                 if (!s.nrs_live && s.nrs_park_n != 0u) nrs_tick_retired(s);   // R361: free parked handles (NRScale ticks its own)
+                if (s.r441_req_mask != 0u)                          // R441: the panel's own values for a pass (R422)
+                {
+                    const unsigned m = s.r441_req_mask, rb = s.r441_rebuild_mask;
+                    s.r441_req_mask = 0u; s.r441_rebuild_mask = 0u;
+                    for (unsigned i = 0; i < s.nr_built && i < stream_state::MAX_PASSES; ++i)
+                    {
+                        if (!(m & (1u << i))) continue;
+                        mgpu::passvalues::set(i, s.r441_want[i]);   // written before every evaluate of pass i from here on
+                        if (rb & (1u << i))
+                        {
+                            char pl[300];
+                            const mgpu::passvalues::own &w = s.r441_want[i];
+                            snprintf(pl, sizeof pl, "[MGPU][R441] pass %u %s: tone %.2f structure %.2f skin %.2f style %.0f automask %u - the pass is rebuilt so the model reads them at create as well as at the evaluate.",
+                                     i + 1u, (w.have != 0u) ? "has its own values" : "takes the group's values again",
+                                     w.tone, w.structure, w.skin, w.style, w.automask ? 1u : 0u);
+                            mgpu::diag::info(pl);
+                            r363_recreate_pass(s, i, r361_eff_preset(s, i, s.passes), "panel: pass values", true);
+                        }
+                    }
+                }
+                // R440 (MVecValidate=1|2|3 only; one relaxed load without it): the picked game frame, its vectors as the
+                // lane holds them and the scale the model is about to be handed, tested texel by texel against the game
+                // frame evaluated before. On the plain full-frame shape only, and only when the game's own buffer is what
+                // the model would be handed (not a chained field). What comes back is handed in place of the lane's texture:
+                // same size, same units, same subrect, format R16G16_FLOAT; null = as before.
+                ID3D12Resource *r440_tex = nullptr;
+                if (mgpu::mvv::active())
+                {
+                    const unsigned r440_why = (s.profile ? 1u : 0u) | (s.sr_ready ? 2u : 0u) | ((vr_c || vr_wh) ? 4u : 0u) |
+                                              ((p1f_on || p2f_on || s.p2r_on) ? 8u : 0u) | ((ew != s.width || eh != s.height) ? 16u : 0u);
+                    if (r440_why != 0u) mgpu::mvv::shape_skip(r440_why);
+                    else if (mvec_here && !cv_nr_on)
+                    {
+                        float r440_sx = s.mvec_scale_x, r440_sy = s.mvec_scale_y;
+                        mgpu::calibrator::override_scale(r440_sx, r440_sy);   // R105: the same scale the bind below hands
+                        mgpu::mvv::pre_frame r440_f;
+                        r440_f.game = s.tex_in[ii]; r440_f.mv = s.tex_mvec_r[ii];
+                        r440_f.sx = r440_sx * mv_el_frame; r440_f.sy = r440_sy * mv_el_frame;
+                        r440_f.elapsed = (unsigned)mv_elapsed; r440_f.parity = ii; r440_f.f = gnow;
+                        r440_f.dlss = ((int)s.slot_dlss[slot].load(std::memory_order_acquire) != 0);
+                        r440_tex = mgpu::mvv::pre(s.nl, r440_f);
+                    }
+                }
                 for (unsigned pi = 0; pi < npass; ++pi)
                 {
                     if (s.nr_handle[pi] == nullptr) break;   // R361: only after a failed recreate (nr_ok is already false for the next frame)
@@ -27068,7 +27251,7 @@ void stream_poll()
                         // R217: the chained field on a late frame, in place of
                         // R87's multiply - not for a strip's own count.
                         const bool cv_here = cv_nr_on && !own_el;
-                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : s.tex_mvec_r[ii]);
+                        s.nr_params->Set("DLSSNR.MVec", cv_here ? s.cv_out : ((r440_tex != nullptr) ? r440_tex : s.tex_mvec_r[ii]));   // R440: the validated copy when the module hands one
                         // R87: scaled by the frames that actually elapsed. With
                         // a consumer that never falls behind this multiplies by
                         // 1.0 and the evaluate is byte-identical to R83's.
@@ -27224,6 +27407,8 @@ void stream_poll()
                         s.nr_params->Set("DLSSNR.Style",                  s.style);
                         s.nr_params->Set("DLSSNR.UseAutoMask", s.auto_mask ? 1u : 0u);
                     }
+                    if (mgpu::passvalues::any())   // R422: this pass's own values (ToneStrength2 etc.) after the group's, before the Set. lines
+                        mgpu::passvalues::write(s.nr_params, pi, r422_group(s));
                     // P6.2: whatever the ini named, verbatim, before every
                     // evaluate. Applied AFTER Intensity so a Set.DLSSNR.Intensity
                     // line deliberately wins - that is the escape hatch if the
@@ -28007,6 +28192,10 @@ void stream_poll()
                 }
 
                 if (s.ts_ok) s.nl->EndQuery(s.tsheap, D3D12_QUERY_TYPE_TIMESTAMP, 3);
+
+                // R440: the wave's neural side - the final picture of this frame against the one before, on the texels the
+                // test classed. Nothing happens unless pre() ran this frame. The output rests in UNORDERED_ACCESS and is left so.
+                if (mgpu::mvv::active() && final_pass_ok && !cv_ran && s.nr_final != nullptr) mgpu::mvv::post(s.nl, s.nr_final, ii);
 
                 // ---- the readback probe's per-frame hook -------------------------
                 // Runs in EVERY configuration, not just ours: collect the pair recorded

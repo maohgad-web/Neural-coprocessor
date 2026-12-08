@@ -507,6 +507,9 @@ struct ui_state
     float tone_strength = 1.0f, structure_strength = 1.0f, skin_strength = 1.0f,
           style = 0.0f;
     float structure_in_use = 1.0f;   // R406: the structure the model is handed (the cap with x2+ and a light last pass)
+    // R441: pass 2's own values (R422's per-pass values, set from the panel). pass2_own false = pass 2 takes the group's.
+    bool  pass2_own = false, pass2_mask = true;
+    float pass2_tone = 1.0f, pass2_structure = 1.0f, pass2_skin = 1.0f, pass2_style = 0.0f;
     // P8.0: 0 = off (no DLSSNR.MVec bound - the control arm and what every
     // published measurement ran under), 1 = a synthetic constant field.
     int   mvec_mode = 0;
@@ -691,6 +694,15 @@ void ui_set_tuning(bool on);
 
 // which: 0 tone, 1 structure, 2 skin, 3 style, 4 auto-mask (0.0/1.0).
 void ui_set_tuning_value(int which, float v);
+
+// R441: a pass's OWN tuning values (R422), from the panel. pass is 0-based (1 = pass 2). ui_set_pass_own(pass, true)
+// gives the pass its own copy of the group's five values; false hands it back to the group. ui_set_pass_value sets
+// one of them (which as above); the bridge thread writes it before every evaluate of that pass, and with
+// rebuild (a released slider, a button) also rebuilds the pass so the model reads it at create. Enabling a pass's own
+// values enables the group (Tuning), as touching a group control does. Persisted as ToneStrength2 etc. with the group's keys.
+void ui_set_pass_own(unsigned pass, bool on);
+void ui_set_pass_value(unsigned pass, int which, float v, bool rebuild);
+void ui_pass_value_release(unsigned pass);
 
 // P8.0. The motion vector field handed to DLSS-NR.
 //

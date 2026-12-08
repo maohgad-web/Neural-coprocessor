@@ -1336,6 +1336,39 @@ static void draw_mgpu_overlay(reshade::api::effect_runtime *)
     }
     ImGui::TextDisabled("Washed or flat colour? Take tone down - 0.00 fixed it on the dev rig.");
 
+    // R441: pass 2's own values (R422). Off: pass 2 takes the group's values above.
+    if (st.max_passes >= 2u)
+    {
+        ImGui::SeparatorText("Pass 2");
+        bool p2own = st.pass2_own;
+        if (ImGui::Checkbox("pass 2: its own values", &p2own)) mgpu::gpu1::ui_set_pass_own(1u, p2own);
+        if (st.pass2_own)
+        {
+            int p2s = (int)(st.pass2_style + 0.5f);
+            ImGui::TextUnformatted("style");
+            ImGui::SameLine();
+            if (ImGui::RadioButton("A##p2", &p2s, 0)) mgpu::gpu1::ui_set_pass_value(1u, 3, 0.0f, true);
+            ImGui::SameLine();
+            if (ImGui::RadioButton("B##p2", &p2s, 1)) mgpu::gpu1::ui_set_pass_value(1u, 3, 1.0f, true);
+            ImGui::SameLine();
+            if (ImGui::RadioButton("C##p2", &p2s, 2)) mgpu::gpu1::ui_set_pass_value(1u, 3, 2.0f, true);
+            float p2v = st.pass2_tone;
+            if (ImGui::SliderFloat("tone##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 0, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            p2v = st.pass2_structure;
+            if (ImGui::SliderFloat("structure##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 1, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            p2v = st.pass2_skin;
+            if (ImGui::SliderFloat("skin##p2", &p2v, 0.0f, 2.0f, "%.2f")) mgpu::gpu1::ui_set_pass_value(1u, 2, p2v, false);
+            if (ImGui::IsItemDeactivatedAfterEdit()) mgpu::gpu1::ui_pass_value_release(1u);
+            bool p2m = st.pass2_mask;
+            if (ImGui::Checkbox("auto mask##p2", &p2m)) mgpu::gpu1::ui_set_pass_value(1u, 4, p2m ? 1.0f : 0.0f, true);
+            ImGui::TextDisabled("Pass 2 is rebuilt when a control is released. Pass 1 keeps the group's values above.");
+        }
+        else
+            ImGui::TextDisabled("Off: pass 2 takes the group's values above.");
+    }
+
     // ---- Passes ----
     ImGui::SeparatorText("Passes");
     int passes = (int)st.passes;
