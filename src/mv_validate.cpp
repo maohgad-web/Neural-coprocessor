@@ -127,6 +127,11 @@ const char kHLSL[] =
     "      if ((st & 2u) != 0u) { cls = 2u; outv = float2(0.0, 0.0); }\n"
     "      else { cls = 0u; st |= 8u; }\n"
     "    }\n"
+    // R448: in motion (flag 64: the evaluate before moved) a failed texel is counted as zeroed - the wave and the
+    // CSV read as before - but handed as the game gave it: a zero on a texel that moved tells the model it stood
+    // still and the model trails history onto it; the game's wrong vector the model's own history check rejects.
+    // At rest the zeroing stands (the partial garbage of a still frame); R445 takes a whole frame regardless.
+    "    if (cls == 2u && (gFlags & 64u) != 0u) outv = v;\n"
     "    gOut[p] = outv;\n"
     "    gState[p] = st;\n"
     "    uint dq = (uint)(min(dl, 64.0) * 16.0 + 0.5);\n"
@@ -325,6 +330,7 @@ std::atomic<unsigned long long> g_stop_f{0ull};
 // handed as they are, said once per stand-down, re-judged after GUARD_REJUDGE evaluates, on a scale change and on a
 // pass rebuild. Off: as built.
 bool g_guard = false;                 // the key
+bool g_motion_zero = false;           // R448 (MVecValidateMotion=1): the per-texel zeroing in motion too; absent = at rest only
 const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
 unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
 unsigned g_guard_n = 0u; double g_guard_zero = 0.0, g_guard_ok = 0.0; unsigned g_guard_acc = 0u;   // the evidence, for the line
@@ -361,9 +367,9 @@ bool module_dir(wchar_t *path, size_t n)
     return true;
 }
 
-int read_keys(float &stat, float &rest, bool &guard)
+int read_keys(float &stat, float &rest, bool &guard, bool &motion)
 {
-    stat = 0.20f; rest = 0.50f; guard = false;
+    stat = 0.20f; rest = 0.50f; guard = false; motion = false;
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     if (!module_dir(dir, MAX_PATH)) return 0;
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
@@ -384,6 +390,8 @@ int read_keys(float &stat, float &rest, bool &guard)
     if (v != nullptr) { const double d = strtod(v, nullptr); if (std::isfinite(d) && d >= 0.0 && d <= 64.0) rest = (float)d; }
     v = mgpu::config::find(buf.data(), got, "MVecValidateGuard");   // R447
     if (v != nullptr && atoi(v) == 1) guard = true;
+    v = mgpu::config::find(buf.data(), got, "MVecValidateMotion");  // R448
+    if (v != nullptr && atoi(v) == 1) motion = true;
     return m;
 }
 
@@ -564,6 +572,7 @@ void release_all()
     g_suspect.store(false, std::memory_order_relaxed); g_suspect_n = 0u; g_suspect_f = 0ull;
     g_win_sig = g_win_whole = g_whole_n = 0u;                                                   // R445
     g_mov_run = 0u; g_last_mov_f = 0ull; g_stop_n = 0u; g_stop_f.store(0ull, std::memory_order_relaxed);   // R444
+    g_motion_zero = false;   // R448
     g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
@@ -829,8 +838,8 @@ void land_step(const rec &r)
 bool arm(const arm_info &i)
 {
     release_all();
-    float stat = 0.2f, rest = 0.5f; bool guard = false;
-    const int mode = read_keys(stat, rest, guard);
+    float stat = 0.2f, rest = 0.5f; bool guard = false, motion = false;
+    const int mode = read_keys(stat, rest, guard, motion);
     if (mode == 0) return false;   // key absent or 0: the module does not exist
     char l[1000];
     if (i.dev == nullptr || i.W < 64u || i.H < 64u || i.mw < 16u || i.mh < 16u)
@@ -857,6 +866,7 @@ bool arm(const arm_info &i)
         return false;
     }
     g_mode = mode; g_stat = stat; g_rest = rest; g_guard = guard && (mode == 2);   // R447: mode 2 only
+    g_motion_zero = motion;   // R448
     csv_open();
     g_up.store(true, std::memory_order_release);
     snprintf(l, sizeof l,
@@ -867,8 +877,10 @@ bool arm(const arm_info &i)
              "motion under %.2f px. It never holds a frame, takes no lock, rebuilds nothing.",
              mode, g_mw, g_mh, (int)i.mv_fmt, (double)stat,
              (mode == 1) ? "1: measure only, the model is handed what it was."
-             : (mode == 2) ? (g_guard ? "2: the model is handed the validated copy; MVecValidateGuard=1 (R447): it stands down to the game's vectors when in motion the test zeroes most moving texels."
-                                       : "2: the model is handed the validated copy.")
+             : (mode == 2) ? (g_guard ? (g_motion_zero ? "2: the model is handed the validated copy, zeroing in motion too (MVecValidateMotion=1); MVecValidateGuard=1 (R447): it stands down to the game's vectors when in motion the test zeroes most moving texels."
+                                                       : "2: the model is handed the validated copy - zeroed per texel at rest, whole on a frame that is not this frame's, the game's own in motion (R448); MVecValidateGuard=1 (R447) on.")
+                                       : (g_motion_zero ? "2: the model is handed the validated copy, zeroing in motion too (MVecValidateMotion=1)."
+                                                       : "2: the model is handed the validated copy - zeroed per texel at rest, whole on a frame that is not this frame's, the game's own in motion (R448)."))
                            : "3: the calibrator - 'as handed', 'validated' and 'the zero field' are judged at rest, the steadiest is handed, it stops.",
              WAVE_WIN, (double)rest);
     mgpu::diag::info(l);
@@ -967,7 +979,10 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     if (!have_a && hand == 1u) hand = 0u;   // no frame before: nothing was validated; the game's vectors as they are
     // R445: the evaluate before was still and this is the very next game frame (its reading came in collect())
     const bool prev_still = have_a && el == 1u && g_prev_n != 0u && g_prev_f + 1ull == fr.f && g_prev_static >= 0.90 && g_prev_m < 1.0;
-    c.flags = (g_init_done ? 0u : 1u) | (have_a ? 2u : 0u) | (g_hdr ? 8u : 0u) | (prev_still ? 16u : 0u) | ((prev_still && hand == 1u) ? 32u : 0u);
+    // R448: the evaluate before was in motion (its reading came in collect()); no per-texel zeroing on this one unless asked
+    const bool prev_moving = !g_motion_zero && have_a && g_prev_n != 0u && g_prev_m >= 4.0;
+    c.flags = (g_init_done ? 0u : 1u) | (have_a ? 2u : 0u) | (g_hdr ? 8u : 0u) | (prev_still ? 16u : 0u) | ((prev_still && hand == 1u) ? 32u : 0u) |
+              (prev_moving ? 64u : 0u);
     c.eps = 0.004f * 9.0f;      // one 8-bit step over the 3x3 box
     c.dark = 0.10f;
     c.floor_ = 0.004f;          // one 8-bit step
