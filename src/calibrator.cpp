@@ -233,9 +233,27 @@ unsigned long long g_r376_last_frame = 0xFFFFFFFFFFFFFFFFull;   // R376: the dep
 // fall back to accepting any handle and SAY SO in the log rather than
 // pretending we filtered.
 std::atomic<unsigned long long> g_sr_handle{0};
-// R436: the handle the game created for Ray Reconstruction (0 = none), and the handle of the last scene evaluate taken.
-std::atomic<unsigned long long> g_rr_handle{0};
+// R436: the handles the game has created for Ray Reconstruction and not released (0 = a free slot), and the handle
+// of the last scene evaluate taken. Written on the game's NGX thread(s) only; atomics, no lock.
+//   - added at the create of a feature 13;
+//   - taken out at ReleaseFeature (before the real release, as R180 does), and at the create of ANOTHER feature
+//     that NGX hands the same handle value to - a released handle's value comes back (the latch's "reused" count);
+//   - the last-taken handle is cleared with it, so a released feature is never "the one being evaluated".
+std::atomic<unsigned long long> g_rr[4];
 std::atomic<unsigned long long> g_taken_handle{0};
+void rr_add(unsigned long long h)
+{
+    if (h == 0ull) return;
+    for (auto &s : g_rr) if (s.load(std::memory_order_relaxed) == h) return;
+    for (auto &s : g_rr) { unsigned long long z = 0ull; if (s.compare_exchange_strong(z, h, std::memory_order_relaxed)) return; }
+    g_rr[0].store(h, std::memory_order_relaxed);   // more than four live at once: the first slot gives way
+}
+void rr_remove(unsigned long long h)
+{
+    if (h == 0ull) return;
+    for (auto &s : g_rr) { unsigned long long e = h; (void)s.compare_exchange_strong(e, 0ull, std::memory_order_relaxed); }
+    unsigned long long t = h; (void)g_taken_handle.compare_exchange_strong(t, 0ull, std::memory_order_relaxed);
+}
 // ---- R300b / T1.10 MVEC COVERAGE (Dom; SceneHandleSet=1 only) ----
 // Measured on Starfield (his run C): the game creates and releases DLSS features while running
 // (creates=1..7). g_sr_handle is set at CREATE and never moved at RELEASE, so when the feature the game
@@ -869,6 +887,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_release(NVSDK_NGX_Handle *h)
         }
     }
     unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+    rr_remove((unsigned long long)(uintptr_t)h);   // R436
 
     // R300b (SceneHandleSet=1 only): g_sr_handle must not outlive its feature. If the one just released was
     // it, move it to a scene feature that is still live (0 if none), never left on a dead handle.
@@ -1011,7 +1030,9 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
         latch_scene_handle((unsigned long long)(uintptr_t)(*out));
         g_handle_known.store(true, std::memory_order_relaxed);
         if ((unsigned int)id == FEATURE_ID_RAY_RECONSTRUCTION)   // R436
-            g_rr_handle.store((unsigned long long)(uintptr_t)(*out), std::memory_order_relaxed);
+            rr_add((unsigned long long)(uintptr_t)(*out));
+        else
+            rr_remove((unsigned long long)(uintptr_t)(*out));   // this handle value was a Ray Reconstruction feature's once
 
         // THE ONE PLACE THE CREATE FLAGS ARE GUARANTEED TO EXIST. Read here,
         // from the block the game just used, before anything else touches it.
@@ -1150,6 +1171,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_release11(NVSDK_NGX_Handle *h)
 {
     g_releases.fetch_add(1, std::memory_order_relaxed);
     unlatch_scene_handle((unsigned long long)(uintptr_t)h);
+    rr_remove((unsigned long long)(uintptr_t)h);   // R436
     if (g_real_release11 == nullptr)
     {
         HMODULE ngx = ngx_module();
@@ -2174,8 +2196,10 @@ int eval_copy_mode()
 
 bool rr_running()   // R436: the scene evaluate last taken came from the Ray Reconstruction feature
 {
-    const unsigned long long h = g_rr_handle.load(std::memory_order_relaxed);
-    return h != 0ull && g_taken_handle.load(std::memory_order_relaxed) == h;
+    const unsigned long long t = g_taken_handle.load(std::memory_order_relaxed);
+    if (t == 0ull) return false;
+    for (const auto &s : g_rr) if (s.load(std::memory_order_relaxed) == t) return true;
+    return false;
 }
 
 unsigned long long eval_copies()   // R280o

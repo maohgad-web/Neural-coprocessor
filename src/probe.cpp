@@ -87,6 +87,7 @@ struct cand
     std::atomic<unsigned long long> e;  // mvec: appearances in a barrier
     std::atomic<unsigned int> last_old; // mvec: last barrier's before-state
     std::atomic<unsigned int> last_new; // mvec: last barrier's after-state
+    std::atomic<unsigned int> tag;      // R436c, mvec: 0 not asked, 1 asked, 2 its D3D name holds PrevMvecNondilated
 };
 
 struct lane
@@ -193,6 +194,39 @@ std::atomic<unsigned long long> g_mvec_src;        // the identified velocity bu
 // R436: the size asked for (0 = none) and the first eligible R16G16_FLOAT buffer of that size at the last dump (0 = none)
 std::atomic<unsigned> g_like_w{0}, g_like_h{0};
 std::atomic<unsigned long long> g_like_handle{0};
+// R436c: the D3D debug name of a resource, as plain ASCII ("" = none, or the object could not be asked). Ray
+// Reconstruction names its own textures (nv.sl.tex2d.resource.dlssd.PrevMvecNondilated ...); that name is how the
+// one two-channel vector texture is told from its neighbours of the same size and format. Called ONCE per census
+// candidate, from the barrier hook, on the thread that is transitioning that resource at that moment (so it is
+// alive), never from dump() and never per frame. Guarded all the same: the object is another module's.
+static bool r436_name_raw(void *res, wchar_t *w, unsigned *bytes, char *a, unsigned *abytes)
+{
+    static const GUID kNameW = { 0x4cca5fd8, 0x921f, 0x42c8, { 0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41 } };   // WKPDID_D3DDebugObjectNameW
+    static const GUID kNameA = { 0x429b8c22, 0x9188, 0x4b0c, { 0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00 } };   // WKPDID_D3DDebugObjectName
+    __try
+    {
+        ID3D12Object *o = static_cast<ID3D12Object *>(res);
+        UINT n = *bytes;
+        if (SUCCEEDED(o->GetPrivateData(kNameW, &n, w))) { *bytes = n; *abytes = 0u; return true; }
+        UINT m = *abytes;
+        if (SUCCEEDED(o->GetPrivateData(kNameA, &m, a))) { *abytes = m; *bytes = 0u; return true; }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+static void r436_name(unsigned long long h, char *out, unsigned n)
+{
+    out[0] = '\0';
+    if (h == 0ull || n < 2u) return;
+    wchar_t w[160]; char a[160];
+    unsigned wb = (unsigned)sizeof w, ab = (unsigned)sizeof a;
+    if (!r436_name_raw(reinterpret_cast<void *>(static_cast<uintptr_t>(h)), w, &wb, a, &ab)) return;
+    unsigned k = 0;
+    if (wb != 0u) { const unsigned c = wb / (unsigned)sizeof(wchar_t); for (unsigned i = 0; i < c && k + 1u < n && w[i] != 0; ++i) out[k++] = (w[i] >= 32 && w[i] < 127) ? (char)w[i] : '?'; }
+    else          { for (unsigned i = 0; i < ab && k + 1u < n && a[i] != 0; ++i) out[k++] = (a[i] >= 32 && a[i] < 127) ? a[i] : '?'; }
+    out[k] = '\0';
+}
+
 std::atomic<unsigned long long> g_mvec_copies;     // handed over
 std::atomic<unsigned long long> g_r315_fires{0};   // R315: barrier-route fires on the PUBLISHED source (MVecBarrierSource=1)
 std::atomic<bool> g_r315_transition{true};         // R315b: gpu1's answer - fire at the transition (false = the tail carries)
@@ -1050,6 +1084,7 @@ void add_candidate(lane &L, unsigned long long handle, unsigned int w,
             L.t[i].width = w; L.t[i].height = h; L.t[i].format = fmt;
             L.t[i].a.store(0, std::memory_order_relaxed);
             L.t[i].b.store(0, std::memory_order_relaxed);
+            L.t[i].tag.store(0u, std::memory_order_relaxed);   // R436c: a new resource in an old slot
             L.t[i].handle = handle;      // published LAST
             return;
         }
@@ -1064,6 +1099,7 @@ void add_candidate(lane &L, unsigned long long handle, unsigned int w,
     L.t[n].width  = w;
     L.t[n].height = h;
     L.t[n].format = fmt;
+    L.t[n].tag.store(0u, std::memory_order_relaxed);   // R436c
     L.t[n].a.store(0, std::memory_order_relaxed);
     L.t[n].b.store(0, std::memory_order_relaxed);
     L.n.store(n + 1, std::memory_order_release);
@@ -1590,6 +1626,16 @@ void on_barrier(reshade::api::command_list *cl, uint32_t count,
         const int ci = find_index(g_mvec, res[k].handle);
         if (ci < 0) continue;
         g_mvec.t[ci].e.fetch_add(1, std::memory_order_relaxed);
+        // R436c: once per candidate, only while PTVectors is asking for a two-channel buffer, only format 34: is this
+        // Ray Reconstruction's two-channel copy of the game's vectors? Asked here because the resource is being
+        // transitioned on this thread right now. One relaxed load on every other barrier.
+        if (g_mvec.t[ci].tag.load(std::memory_order_relaxed) == 0u && g_mvec.t[ci].format == 34u &&
+            g_like_w.load(std::memory_order_relaxed) != 0u)
+        {
+            char r436_nm[160];
+            r436_name(res[k].handle, r436_nm, (unsigned)sizeof r436_nm);
+            g_mvec.t[ci].tag.store(strstr(r436_nm, "PrevMvecNondilated") != nullptr ? 2u : 1u, std::memory_order_relaxed);
+        }
         g_bar_matched.fetch_add(1, std::memory_order_relaxed);
         if (old_states != nullptr)
             g_mvec.t[ci].last_old.store(
@@ -2207,38 +2253,6 @@ void sem_scan()
     }
 }
 
-// R436c: the D3D debug name of a resource, as plain ASCII ("" = none, or the object could not be asked). Ray
-// Reconstruction names its own textures (nv.sl.tex2d.resource.dlssd.PrevMvecNondilated ...); that name is how the
-// one two-channel vector texture is told from its neighbours of the same size and format. Called only when a
-// buffer is chosen anew, never per frame. Guarded: the object is another module's and may be on its way out.
-static bool r436_name_raw(void *res, wchar_t *w, unsigned *bytes, char *a, unsigned *abytes)
-{
-    static const GUID kNameW = { 0x4cca5fd8, 0x921f, 0x42c8, { 0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41 } };   // WKPDID_D3DDebugObjectNameW
-    static const GUID kNameA = { 0x429b8c22, 0x9188, 0x4b0c, { 0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00 } };   // WKPDID_D3DDebugObjectName
-    __try
-    {
-        ID3D12Object *o = static_cast<ID3D12Object *>(res);
-        UINT n = *bytes;
-        if (SUCCEEDED(o->GetPrivateData(kNameW, &n, w))) { *bytes = n; *abytes = 0u; return true; }
-        UINT m = *abytes;
-        if (SUCCEEDED(o->GetPrivateData(kNameA, &m, a))) { *abytes = m; *bytes = 0u; return true; }
-    }
-    __except (EXCEPTION_EXECUTE_HANDLER) {}
-    return false;
-}
-static void r436_name(unsigned long long h, char *out, unsigned n)
-{
-    out[0] = '\0';
-    if (h == 0ull || n < 2u) return;
-    wchar_t w[160]; char a[160];
-    unsigned wb = (unsigned)sizeof w, ab = (unsigned)sizeof a;
-    if (!r436_name_raw(reinterpret_cast<void *>(static_cast<uintptr_t>(h)), w, &wb, a, &ab)) return;
-    unsigned k = 0;
-    if (wb != 0u) { const unsigned c = wb / (unsigned)sizeof(wchar_t); for (unsigned i = 0; i < c && k + 1u < n && w[i] != 0; ++i) out[k++] = (w[i] >= 32 && w[i] < 127) ? (char)w[i] : '?'; }
-    else          { for (unsigned i = 0; i < ab && k + 1u < n && a[i] != 0; ++i) out[k++] = (a[i] >= 32 && a[i] < 127) ? a[i] : '?'; }
-    out[k] = '\0';
-}
-
 void dump()
 {
     const unsigned long long frames = g_frames.load(std::memory_order_relaxed);
@@ -2313,7 +2327,7 @@ void dump()
             unsigned long long pick = 0, best = 0;
             double best_area = 0.0;
             // R277d: every eligible candidate, for MVecCandidate=N.
-            struct elig { unsigned long long h; double area; unsigned long long e; unsigned w, hh, fmt; };   // R278f-r: format too
+            struct elig { unsigned long long h; double area; unsigned long long e; unsigned w, hh, fmt, tag; };   // R278f-r: format too. R436c: tag
             elig el[16]; unsigned en = 0;
             {
                 const unsigned cn3 = g_mvec.n.load(std::memory_order_acquire);
@@ -2367,7 +2381,7 @@ void dump()
                     //
                     // Count survives only to break a tie between equals.
                     const double area = (double)c.width * (double)c.height;
-                    if (en < 16u) { el[en].h = c.handle; el[en].area = area; el[en].e = ee; el[en].w = c.width; el[en].hh = c.height; el[en].fmt = c.format; ++en; }
+                    if (en < 16u) { el[en].h = c.handle; el[en].area = area; el[en].e = ee; el[en].w = c.width; el[en].hh = c.height; el[en].fmt = c.format; el[en].tag = c.tag.load(std::memory_order_relaxed); ++en; }
                     if (area > best_area || (area == best_area && ee > best))
                     { best_area = area; best = ee; pick = c.handle; }
                 }
@@ -2406,43 +2420,38 @@ void dump()
                 if (lw != 0u && lh != 0u)
                 {   // R436b: the one already offered is kept while it is still in the census. The census's order swaps
                     // two near-equal buffers from one dump to the next; run 1 changed source every 3 s because of it.
+                    // The one named PrevMvecNondilated, if the census has it: there is one at a time, so this holds.
+                    // Else the one already offered while it is still there; else the first. (Run 1: the census's
+                    // order swaps near-equal buffers every dump, and several buffers have this size and format.)
                     const unsigned long long cur = g_like_handle.load(std::memory_order_relaxed);
-                    bool kept = false;
+                    unsigned long long named = 0ull, first = 0ull; bool cur_there = false; unsigned r436_n = 0u;
                     for (unsigned a = 0; a < en; ++a)
                         if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh)
                         {
-                            if (el[a].h == cur) { lk = cur; kept = true; break; }
-                            if (lk == 0ull) lk = el[a].h;
+                            ++r436_n;
+                            if (first == 0ull) first = el[a].h;
+                            if (el[a].h == cur) cur_there = true;
+                            if (el[a].tag == 2u && named == 0ull) named = el[a].h;
                         }
-                    if (!kept && lk != 0ull)
-                    {   // R436c: chosen anew. Several buffers have this size and format while Ray Reconstruction runs
-                        // (run 1, NGX's own log: PrevMvecNondilated, PrevMvecEroded, and a pair that is not NGX's).
-                        // The one that is the game's vectors in two channels is PrevMvecNondilated: taken by name.
-                        // No such name readable: the first one, as before, and the line says so.
-                        char nm[160]; unsigned long long named = 0ull; char named_nm[160] = "";
-                        for (unsigned a = 0; a < en && named == 0ull; ++a)
-                            if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh)
-                            {
-                                r436_name(el[a].h, nm, (unsigned)sizeof nm);
-                                if (strstr(nm, "PrevMvecNondilated") != nullptr) { named = el[a].h; snprintf(named_nm, sizeof named_nm, "%s", nm); }
-                            }
-                        char l[420];
+                    lk = (named != 0ull) ? named : (cur_there ? cur : first);
+                    if (lk != 0ull && lk != cur)
+                    {
+                        char l[360];
                         if (named != 0ull)
-                        {
-                            lk = named;
-                            snprintf(l, sizeof l, "[MGPU][R436] the two-channel vector texture taken: 0x%llx \"%s\" (%ux%u) - Ray "
-                                     "Reconstruction's own two-channel copy of the game's vectors. Held while it exists.", lk, named_nm, lw, lh);
-                        }
+                            snprintf(l, sizeof l, "[MGPU][R436] the two-channel vector texture taken: 0x%llx, named PrevMvecNondilated (%ux%u) - "
+                                     "Ray Reconstruction's own two-channel copy of the game's vectors. Held while it exists.", lk, lw, lh);
                         else
-                        {
-                            r436_name(lk, nm, (unsigned)sizeof nm);
-                            snprintf(l, sizeof l, "[MGPU][R436] no texture named PrevMvecNondilated among the two-channel float buffers of "
-                                     "%ux%u: the first one is taken, 0x%llx \"%s\". It may not be the vectors.", lw, lh, lk, nm);
-                        }
+                            snprintf(l, sizeof l, "[MGPU][R436] none of the %u two-channel float buffer(s) of %ux%u is named PrevMvecNondilated "
+                                     "(yet): the first is taken, 0x%llx. It may not be the vectors; the named one replaces it when seen.",
+                                     r436_n, lw, lh, lk);
                         mgpu::diag::info(l);
                     }
                 }
                 g_like_handle.store(lk, std::memory_order_relaxed);
+                // R436e: stored, THEN looked up again. A resource destroyed on another thread between the snapshot above
+                // and this store is gone from the table (on_destroy_resource zeroes it under its lock, and clears
+                // g_like_handle if it already pointed there): either it cleared the store, or this sees it missing.
+                if (lk != 0ull && find_index(g_mvec, lk) < 0) g_like_handle.store(0ull, std::memory_order_relaxed);
             }
             {   // R278f: snapshot + neighbours of the current pick
                 std::lock_guard<std::mutex> lk(g_snap_cs);
