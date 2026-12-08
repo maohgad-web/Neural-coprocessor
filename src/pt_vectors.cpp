@@ -23,6 +23,7 @@ std::atomic<bool> g_on{false};
 std::atomic<bool> g_button{false};
 
 std::atomic<int> g_state{0};   // for the panel, see status()
+std::atomic<bool> g_hold{false};   // see hold()
 enum { ST_OFF = 0, ST_READY, ST_IN_FORCE, ST_BUTTON, ST_LANE, ST_NONE };
 
 // Game render thread only, from here down.
@@ -35,6 +36,8 @@ unsigned long long g_wanted_since = 0;
 // Wanted and not found for this long: said once.
 const unsigned long long NONE_MS = 10000ull;
 const unsigned FMT_R16G16_FLOAT = 34u;
+// Before the arm, Ray Reconstruction running, the texture not in the census yet: the arm is asked to wait this long.
+const unsigned long long HOLD_MS = 7000ull;
 
 bool ini_path(wchar_t *path, size_t n)
 {
@@ -86,6 +89,11 @@ void button()
     g_button.store(true, std::memory_order_relaxed);
 }
 
+bool hold()
+{
+    return g_hold.load(std::memory_order_relaxed);
+}
+
 const char *status()
 {
     switch (g_state.load(std::memory_order_relaxed))
@@ -99,9 +107,10 @@ const char *status()
     }
 }
 
-unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_w, unsigned lane_h, unsigned lane_fmt)
+unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_w, unsigned lane_h, unsigned lane_fmt,
+                          bool tail_route)
 {
-    if (!g_on.load(std::memory_order_relaxed)) return 0ull;
+    if (!g_on.load(std::memory_order_relaxed)) return 0ull;   // g_hold is never set with the key off
 
     const unsigned long long now = GetTickCount64();
     const bool rr = mgpu::calibrator::rr_running();
@@ -113,6 +122,8 @@ unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_
         if (g_wanted_since == 0ull) g_wanted_since = now;
     }
     else g_wanted_since = 0ull;
+    g_hold.store(!producing && rr && like == 0ull && g_wanted_since != 0ull && now - g_wanted_since < HOLD_MS,
+                 std::memory_order_relaxed);
 
     if (producing != g_was_producing)
     {
@@ -142,15 +153,16 @@ unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_
         }
         // The vector lane is laid out at the arm for one size and one format and refuses any other buffer (the frame
         // then goes without vectors). So the velocity buffer is the source only if this arm's lane is its shape.
-        if (lane_w != w || lane_h != h || lane_fmt != FMT_R16G16_FLOAT)
+        if (lane_w != w || lane_h != h || lane_fmt != FMT_R16G16_FLOAT || !tail_route)
         {
             if (!g_said_lane)
             {
                 g_said_lane = true;
-                char l[360];
-                snprintf(l, sizeof l, "[MGPU][R436] this arm's vector lane is %ux%u fmt=%u; the velocity buffer is %ux%u fmt=%u. "
-                         "The vectors stay the game's until the next arm (with Ray Reconstruction running at the arm the lane "
-                         "is laid out for the velocity buffer).", lane_w, lane_h, lane_fmt, w, h, FMT_R16G16_FLOAT);
+                char l[420];
+                snprintf(l, sizeof l, "[MGPU][R436] this arm's vector lane is %ux%u fmt=%u, tail copy %s; the velocity buffer is "
+                         "%ux%u fmt=%u and is carried by the tail copy (MVecBarrierSource=2, the default). The vectors stay the "
+                         "game's until the next arm (with Ray Reconstruction running at the arm the lane is laid out for the "
+                         "velocity buffer).", lane_w, lane_h, lane_fmt, tail_route ? "yes" : "NO", w, h, FMT_R16G16_FLOAT);
                 mgpu::diag::warn(l);
             }
             g_state.store(ST_LANE, std::memory_order_relaxed);

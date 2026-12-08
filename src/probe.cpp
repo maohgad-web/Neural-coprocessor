@@ -2207,6 +2207,38 @@ void sem_scan()
     }
 }
 
+// R436c: the D3D debug name of a resource, as plain ASCII ("" = none, or the object could not be asked). Ray
+// Reconstruction names its own textures (nv.sl.tex2d.resource.dlssd.PrevMvecNondilated ...); that name is how the
+// one two-channel vector texture is told from its neighbours of the same size and format. Called only when a
+// buffer is chosen anew, never per frame. Guarded: the object is another module's and may be on its way out.
+static bool r436_name_raw(void *res, wchar_t *w, unsigned *bytes, char *a, unsigned *abytes)
+{
+    static const GUID kNameW = { 0x4cca5fd8, 0x921f, 0x42c8, { 0x85, 0x66, 0x70, 0xca, 0xf2, 0xa9, 0xb7, 0x41 } };   // WKPDID_D3DDebugObjectNameW
+    static const GUID kNameA = { 0x429b8c22, 0x9188, 0x4b0c, { 0x87, 0x42, 0xac, 0xb0, 0xbf, 0x85, 0xc2, 0x00 } };   // WKPDID_D3DDebugObjectName
+    __try
+    {
+        ID3D12Object *o = static_cast<ID3D12Object *>(res);
+        UINT n = *bytes;
+        if (SUCCEEDED(o->GetPrivateData(kNameW, &n, w))) { *bytes = n; *abytes = 0u; return true; }
+        UINT m = *abytes;
+        if (SUCCEEDED(o->GetPrivateData(kNameA, &m, a))) { *abytes = m; *bytes = 0u; return true; }
+    }
+    __except (EXCEPTION_EXECUTE_HANDLER) {}
+    return false;
+}
+static void r436_name(unsigned long long h, char *out, unsigned n)
+{
+    out[0] = '\0';
+    if (h == 0ull || n < 2u) return;
+    wchar_t w[160]; char a[160];
+    unsigned wb = (unsigned)sizeof w, ab = (unsigned)sizeof a;
+    if (!r436_name_raw(reinterpret_cast<void *>(static_cast<uintptr_t>(h)), w, &wb, a, &ab)) return;
+    unsigned k = 0;
+    if (wb != 0u) { const unsigned c = wb / (unsigned)sizeof(wchar_t); for (unsigned i = 0; i < c && k + 1u < n && w[i] != 0; ++i) out[k++] = (w[i] >= 32 && w[i] < 127) ? (char)w[i] : '?'; }
+    else          { for (unsigned i = 0; i < ab && k + 1u < n && a[i] != 0; ++i) out[k++] = (a[i] >= 32 && a[i] < 127) ? a[i] : '?'; }
+    out[k] = '\0';
+}
+
 void dump()
 {
     const unsigned long long frames = g_frames.load(std::memory_order_relaxed);
@@ -2372,7 +2404,44 @@ void dump()
                 const unsigned lw = g_like_w.load(std::memory_order_relaxed), lh = g_like_h.load(std::memory_order_relaxed);
                 unsigned long long lk = 0ull;
                 if (lw != 0u && lh != 0u)
-                    for (unsigned a = 0; a < en; ++a) if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh) { lk = el[a].h; break; }
+                {   // R436b: the one already offered is kept while it is still in the census. The census's order swaps
+                    // two near-equal buffers from one dump to the next; run 1 changed source every 3 s because of it.
+                    const unsigned long long cur = g_like_handle.load(std::memory_order_relaxed);
+                    bool kept = false;
+                    for (unsigned a = 0; a < en; ++a)
+                        if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh)
+                        {
+                            if (el[a].h == cur) { lk = cur; kept = true; break; }
+                            if (lk == 0ull) lk = el[a].h;
+                        }
+                    if (!kept && lk != 0ull)
+                    {   // R436c: chosen anew. Several buffers have this size and format while Ray Reconstruction runs
+                        // (run 1, NGX's own log: PrevMvecNondilated, PrevMvecEroded, and a pair that is not NGX's).
+                        // The one that is the game's vectors in two channels is PrevMvecNondilated: taken by name.
+                        // No such name readable: the first one, as before, and the line says so.
+                        char nm[160]; unsigned long long named = 0ull; char named_nm[160] = "";
+                        for (unsigned a = 0; a < en && named == 0ull; ++a)
+                            if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh)
+                            {
+                                r436_name(el[a].h, nm, (unsigned)sizeof nm);
+                                if (strstr(nm, "PrevMvecNondilated") != nullptr) { named = el[a].h; snprintf(named_nm, sizeof named_nm, "%s", nm); }
+                            }
+                        char l[420];
+                        if (named != 0ull)
+                        {
+                            lk = named;
+                            snprintf(l, sizeof l, "[MGPU][R436] the two-channel vector texture taken: 0x%llx \"%s\" (%ux%u) - Ray "
+                                     "Reconstruction's own two-channel copy of the game's vectors. Held while it exists.", lk, named_nm, lw, lh);
+                        }
+                        else
+                        {
+                            r436_name(lk, nm, (unsigned)sizeof nm);
+                            snprintf(l, sizeof l, "[MGPU][R436] no texture named PrevMvecNondilated among the two-channel float buffers of "
+                                     "%ux%u: the first one is taken, 0x%llx \"%s\". It may not be the vectors.", lw, lh, lk, nm);
+                        }
+                        mgpu::diag::info(l);
+                    }
+                }
                 g_like_handle.store(lk, std::memory_order_relaxed);
             }
             {   // R278f: snapshot + neighbours of the current pick

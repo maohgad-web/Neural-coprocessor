@@ -31,9 +31,15 @@ void button();
 
 // Game render thread, once per frame, where a contract title's vector source is set. `producing`: the stream is armed
 // and producing. `w`, `h`: the size of the vector buffer the game declares. `lane_*`: what this arm's vector lane was
-// laid out for (gpu1::stream_mvec_lane). Returns the handle to use in place of the game's, or 0 = not in force (the
+// laid out for and whether it has the tail copy (gpu1::stream_mvec_lane). Returns the handle to use in place of the game's, or 0 = not in force (the
 // caller hands the game's, as before).
-unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_w, unsigned lane_h, unsigned lane_fmt);
+unsigned long long source(bool producing, unsigned w, unsigned h, unsigned lane_w, unsigned lane_h, unsigned lane_fmt,
+                          bool tail_route);
+
+// Any thread. Ray Reconstruction is running, the stream is not armed yet and the texture has not been found yet:
+// the arm should wait (a few seconds at most), so the lane is laid out for the texture and not for the buffer the
+// game declares. False with the key off.
+bool hold();
 
 // For the panel, any thread: one line on what the module is doing, or nullptr (key off, or no Ray Reconstruction).
 const char *status();

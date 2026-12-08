@@ -621,6 +621,16 @@ void r315_note(int on, unsigned long long fires)
 // pair is known right. The fallback verdict is therefore the evaluate route (today's path).
 enum { R315_WINDOW = 0, R315_TAIL = 1, R315_EVALUATE = 2 };
 static std::atomic<int> g_r315_phase{R315_WINDOW};
+// R436b: the path-tracing vectors are in force (dllmain says so every frame). The source is then a buffer the game
+// does not declare to DLSS: the copy at the DLSS call takes the DECLARED buffer, the lane refuses it, and it can
+// neither deliver nor be the judge's reference. The tail of the frame carries the vectors and no window opens.
+static std::atomic<bool> g_r436_tail{false};
+void set_mvec_tail_only(bool on) { g_r436_tail.store(on, std::memory_order_relaxed); }
+// R436d: Ray Reconstruction is running and its two-channel vector texture is not in the census yet (the census runs
+// every few seconds). The arm waits for it instead of laying the lane out for the four-channel buffer the game
+// declares: the lane is laid out once per launch. Bounded by pt_vectors' own timer; does not count as the arm's hold.
+static std::atomic<bool> g_r436_hold{false};
+void set_mvec_arm_hold(bool on) { g_r436_hold.store(on, std::memory_order_relaxed); }
 // R323 (HistoryGate=1): dllmain's per-game-frame fact - did the game's own DLSS evaluate for this
 // frame (1), not (0), or is there no table on this title to tell (-1). Stamped on the seal's slot by
 // the producer; the consumer sends DLSSNR.Reset=1 on every pass for a frame without, and once more on
@@ -21160,10 +21170,11 @@ bool stream_producing() { return str().produced_a.load(std::memory_order_acquire
 
 // R436: what this arm's vector lane was laid out for (fmt 0: no vector lane). Game render thread, no lock: the three
 // are written at the arm on that thread (stream_on_finish_effects below) and stream_mvec_copy reads them the same way.
-void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt)
+void stream_mvec_lane(unsigned *w, unsigned *h, unsigned *fmt, bool *tail)
 {
     const stream_state &s = str();
     *w = s.mvec_w; *h = s.mvec_h; *fmt = (s.mvec_mode == 3) ? s.mvec_format : 0u;
+    *tail = (s.mvec2_off != 0);   // R436b: the copy at the tail of the frame exists on this arm (MVecBarrierSource=2)
 }
 
 void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
@@ -21292,6 +21303,19 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
     // (correct, the costlier route) until a new verdict on the new buffer, then the cheap route again.
     // The consumer's own compare stays as it was; this is the same re-open, issued where the change is
     // seen. Key absent / 1: mvec2_off is 0, one compare.
+    if (g_r436_tail.load(std::memory_order_relaxed) && s.mvec2_off != 0 && mvec_handle != 0ull)
+    {   // R436b: see g_r436_tail. Run 1 of 2026-12-08: the window stayed open for a minute of gameplay with the
+        // DLSS-call copy refused on every frame (fmt 10 against a lane of fmt 34) - no vectors at all.
+        if (g_r315_phase.load(std::memory_order_relaxed) != R315_TAIL)
+        {
+            g_r315_phase.store(R315_TAIL, std::memory_order_relaxed);
+            mgpu::calibrator::set_eval_copy(0);
+            mgpu::diag::info("[MGPU][R436] the tail of the frame carries the vectors while the path-tracing vectors are in "
+                             "force: no copy at the DLSS call (it takes the buffer the game declares), no judge window.");
+        }
+        s.r315_judge_handle = mvec_handle;
+    }
+    else
     if (s.mvec2_off != 0 && mvec_handle != 0ull && s.r315_judge_handle != 0ull &&
         mvec_handle != s.r315_judge_handle && g_r315_phase.load(std::memory_order_relaxed) != R315_WINDOW)
     {
@@ -21619,13 +21643,14 @@ void stream_on_finish_effects(void *cmd_list_v, void *cmd_queue_v,
             mgpu::diag::warn(nv);
             s.mvec_mode = 1;
         }
-        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED))
+        const bool r436_hold = g_r436_hold.load(std::memory_order_relaxed);   // R436d
+        if (s.mvec_mode == 3 && (mvec_handle == 0 || s.mvec_stable < STABLE_NEED || r436_hold))
         {
             // R280j: while the virtual-target module is deciding WITH EVIDENCE (a four-channel
             // candidate is being written, no source yet), the hold does not count: the decision
             // is coming and is bounded by the module's own give-up. A title with no such
             // candidate, a contract title and D3D11 never set this - their hold is as before.
-            if (!g_mvec_x_deciding.load(std::memory_order_relaxed)) ++s.mvec_arm_waits;
+            if (!g_mvec_x_deciding.load(std::memory_order_relaxed) && !r436_hold) ++s.mvec_arm_waits;
             s.hold_lane = 2;                      // R146: live, this frame
             if (!s.mvec_arm_logged)
             {
@@ -26214,6 +26239,7 @@ void stream_poll()
                     const unsigned long long pub = s.mvec_pub_handle.load(std::memory_order_relaxed);
                     const int ph = g_r315_phase.load(std::memory_order_relaxed);
                     if (ph != R315_WINDOW && pub != 0ull && s.r315_judge_handle != 0ull &&
+                        !g_r436_tail.load(std::memory_order_relaxed) &&   // R436b: no window while the path-tracing vectors are in force
                         (pub != s.r315_judge_handle || f >= s.r315_recheck_at))
                     {
                         g_r315_phase.store(R315_WINDOW, std::memory_order_relaxed);

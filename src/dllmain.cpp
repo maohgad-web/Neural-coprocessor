@@ -4028,11 +4028,13 @@ static void on_reshade_finish_effects(reshade::api::effect_runtime *runtime,
                                 // Ray Reconstruction feature running, the census's velocity buffer of the size of the
                                 // vectors the game declares, in place of the buffer it declares.
                                 const bool r436_low = (ct.mv_low_res != 0u);
-                                unsigned r436_lw = 0u, r436_lh = 0u, r436_lf = 0u;
-                                mgpu::gpu1::stream_mvec_lane(&r436_lw, &r436_lh, &r436_lf);
+                                unsigned r436_lw = 0u, r436_lh = 0u, r436_lf = 0u; bool r436_tail = false;
+                                mgpu::gpu1::stream_mvec_lane(&r436_lw, &r436_lh, &r436_lf, &r436_tail);
                                 const unsigned long long r436 = mgpu::ptvec::source(mgpu::gpu1::stream_producing(),
                                     r436_low ? ct.render_w : ct.display_w, r436_low ? ct.render_h : ct.display_h,
-                                    r436_lw, r436_lh, r436_lf);
+                                    r436_lw, r436_lh, r436_lf, r436_tail);
+                                mgpu::gpu1::set_mvec_tail_only(r436 != 0ull);   // R436b: then the tail of the frame carries them
+                                mgpu::gpu1::set_mvec_arm_hold(mgpu::ptvec::hold());   // R436d: the arm waits for the texture, a few seconds at most
                                 mgpu::probe::set_mvec_override(r436 != 0ull ? r436 : ct.mvec);
                             }
                         }
