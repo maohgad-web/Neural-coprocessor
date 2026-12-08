@@ -284,6 +284,7 @@ int eval_copy_mode();
 // counter the [R101] line prints as eval-copies). Non-zero = the evaluate
 // route has DELIVERED on this title. Lock-free.
 unsigned long long eval_copies();
+bool rr_running();   // R436: the game's scene evaluate last taken came from its Ray Reconstruction feature (id 13). Two relaxed loads.
 // R281. How many of the game's DLSS evaluates the calibrator has read (the
 // same counter the [R101] line prints as captured). Non-zero = the game's
 // scene has started evaluating. own_reflex's Streamline wait reads it once

@@ -74,6 +74,20 @@
 //     Each carrying pass owns its scratch pair, work extent (one recipe for both),
 //     tracked states and counters; kernels, root signature and heap are shared.
 //     "One residual path at a time" stands: NRScale set = NRScale wins.
+//   - R423 (0.5.1 discovery): ResidualGuides, read at arm with the keys above; live through set_guides.
+//       ResidualGuides      absent or 0: as before. The vectors and the depth go to the model at their
+//                           own size and the vector scale is multiplied by work / native.
+//                           1: the vectors and the depth at their own size, the vector scale as the
+//                           caller set it (not multiplied).
+//                           2: the vectors and the depth are point-resampled to the work extent
+//                           before the evaluate and the vector scale is the caller's x work / the
+//                           vectors' own region - every guide has the size of the colour the model
+//                           is handed. The caller's own guides are bound again after the evaluate.
+//     Why three: with the work colour at 0.75 of native, a title's guides are either LARGER than the
+//     work colour (guides at display size) or SMALLER (guides at render size), and public work on
+//     this model (OptiScaler's DLSS-NR fork, read for facts only) reports that it reads the scale in
+//     pixels of the vector texture it is handed and wants guides at the working size. Which of the
+//     three is right per title is settled on the picture and by the strobe calibrator, not here.
 //   - OFF COSTS: one file read at arm, then one relaxed load per evaluate.
 //   - Holds no gpu1_context type: gpu1_context hands it D3D12 objects, the
 //     NGX parameter block and plain values. Everything runs on the bridge
@@ -129,7 +143,9 @@ void bind_create(NVSDK_NGX_Parameter *p, unsigned pi);
 // Before the evaluate of carrying pass `pi`. `anchor` is the pass's input, in
 // NON_PIXEL_SHADER_RESOURCE. Records the downsample on `cl`, binds the scratch
 // pair, the work extent and the scaled vector scale on `p`. `parity` picks the
-// descriptor set.
+// descriptor set. R423: with ResidualGuides=2 the vectors and the depth the caller
+// bound on `p` (both in NON_PIXEL_SHADER_RESOURCE, as the model reads them) are
+// read here and replaced on `p` by copies at the work extent until after().
 void before(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NGX_Parameter *p,
             ID3D12Resource *anchor);
 
@@ -145,6 +161,11 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
 
 // From stream_release, when the GPU no longer uses the stream's resources.
 void release();
+
+// R423: ResidualGuides as it is now, and its live setter (bridge thread, between frames). Values other
+// than 1 and 2 are 0.
+int guides();
+void set_guides(int m);
 
 // R364: live Residual (on) / Native (off) for one pass, on the bridge thread between frames; the caller then
 // recreates that pass's feature at the new extent. `line` receives the one log line to print (info on success,

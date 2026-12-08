@@ -233,6 +233,9 @@ unsigned long long g_r376_last_frame = 0xFFFFFFFFFFFFFFFFull;   // R376: the dep
 // fall back to accepting any handle and SAY SO in the log rather than
 // pretending we filtered.
 std::atomic<unsigned long long> g_sr_handle{0};
+// R436: the handle the game created for Ray Reconstruction (0 = none), and the handle of the last scene evaluate taken.
+std::atomic<unsigned long long> g_rr_handle{0};
+std::atomic<unsigned long long> g_taken_handle{0};
 // ---- R300b / T1.10 MVEC COVERAGE (Dom; SceneHandleSet=1 only) ----
 // Measured on Starfield (his run C): the game creates and releases DLSS features while running
 // (creates=1..7). g_sr_handle is set at CREATE and never moved at RELEASE, so when the feature the game
@@ -699,6 +702,7 @@ NVSDK_NGX_Result NVSDK_CONV hook_evaluate(ID3D12GraphicsCommandList *cl,
                     g_sr_handle.load(std::memory_order_relaxed)) ||
                    (r307_on && is_latched_scene_handle(hvv));   // R300b
         if (take && hsi >= 0) g_hs[hsi].taken.fetch_add(1, std::memory_order_relaxed);
+        if (take) g_taken_handle.store(hvv, std::memory_order_relaxed);   // R436: which scene feature the game is evaluating
 
         // Latch mode stops reading once it has a table with the fields that
         // matter. Live mode never stops, which is the whole point: a
@@ -1006,6 +1010,8 @@ static void after_create(NVSDK_NGX_Feature id, NVSDK_NGX_Parameter *p,
                           std::memory_order_relaxed);
         latch_scene_handle((unsigned long long)(uintptr_t)(*out));
         g_handle_known.store(true, std::memory_order_relaxed);
+        if ((unsigned int)id == FEATURE_ID_RAY_RECONSTRUCTION)   // R436
+            g_rr_handle.store((unsigned long long)(uintptr_t)(*out), std::memory_order_relaxed);
 
         // THE ONE PLACE THE CREATE FLAGS ARE GUARANTEED TO EXIST. Read here,
         // from the block the game just used, before anything else touches it.
@@ -2164,6 +2170,12 @@ bool game_ngx_init_seen()
 int eval_copy_mode()
 {
     return g_eval_copy_mode.load(std::memory_order_relaxed);
+}
+
+bool rr_running()   // R436: the scene evaluate last taken came from the Ray Reconstruction feature
+{
+    const unsigned long long h = g_rr_handle.load(std::memory_order_relaxed);
+    return h != 0ull && g_taken_handle.load(std::memory_order_relaxed) == h;
 }
 
 unsigned long long eval_copies()   // R280o

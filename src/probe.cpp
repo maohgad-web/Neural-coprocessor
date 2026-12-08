@@ -190,6 +190,9 @@ std::atomic<unsigned long long> g_bar_ns;          // what barrier costs us
 typedef void (*mvec_hook_fn)(void *cmd_list_native, unsigned long long resource);
 mvec_hook_fn g_mvec_hook = nullptr;
 std::atomic<unsigned long long> g_mvec_src;        // the identified velocity buffer
+// R436: the size asked for (0 = none) and the first eligible R16G16_FLOAT buffer of that size at the last dump (0 = none)
+std::atomic<unsigned> g_like_w{0}, g_like_h{0};
+std::atomic<unsigned long long> g_like_handle{0};
 std::atomic<unsigned long long> g_mvec_copies;     // handed over
 std::atomic<unsigned long long> g_r315_fires{0};   // R315: barrier-route fires on the PUBLISHED source (MVecBarrierSource=1)
 std::atomic<bool> g_r315_transition{true};         // R315b: gpu1's answer - fire at the transition (false = the tail carries)
@@ -1734,6 +1737,8 @@ void on_destroy_resource(reshade::api::device *device,
     { g_mv_target.store(0ull, std::memory_order_relaxed); ++hit; }
     if (g_mvec_src.load(std::memory_order_relaxed) == h)
     { g_mvec_src.store(0ull, std::memory_order_relaxed); ++hit; }
+    if (g_like_handle.load(std::memory_order_relaxed) == h)   // R436: a buffer that is gone is not offered again
+        g_like_handle.store(0ull, std::memory_order_relaxed);
     if (g_semC_res.load(std::memory_order_relaxed) == h)
     { g_semC_res.store(0ull, std::memory_order_relaxed); ++hit; }
     if (g_turn_res.load(std::memory_order_relaxed) == h)
@@ -2363,6 +2368,13 @@ void dump()
                     for (unsigned a = 0; a < en; ++a) if (el[a].h == forced) { pick = forced; break; }
             }
             g_mvec_elig_n.store(en, std::memory_order_relaxed);   // R278
+            {   // R436: the first eligible two-channel float buffer (R16G16_FLOAT = 34) of the size asked for
+                const unsigned lw = g_like_w.load(std::memory_order_relaxed), lh = g_like_h.load(std::memory_order_relaxed);
+                unsigned long long lk = 0ull;
+                if (lw != 0u && lh != 0u)
+                    for (unsigned a = 0; a < en; ++a) if (el[a].fmt == 34u && el[a].w == lw && el[a].hh == lh) { lk = el[a].h; break; }
+                g_like_handle.store(lk, std::memory_order_relaxed);
+            }
             {   // R278f: snapshot + neighbours of the current pick
                 std::lock_guard<std::mutex> lk(g_snap_cs);
                 g_snap_n = en;
@@ -3529,6 +3541,16 @@ void mvec_pick_live(int idx)
 unsigned long long mvec_source()
 {
     return g_mvec_src.load(std::memory_order_relaxed);
+}
+
+// R436
+void mvec_like_want(unsigned w, unsigned h)
+{
+    g_like_w.store(w, std::memory_order_relaxed); g_like_h.store(h, std::memory_order_relaxed);
+}
+unsigned long long mvec_like_handle()
+{
+    return g_like_handle.load(std::memory_order_relaxed);
 }
 
 // R280: mvec_extract's two calls. offer: a two-channel scene-sized candidate an

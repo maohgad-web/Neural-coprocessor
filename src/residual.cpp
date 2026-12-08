@@ -179,6 +179,33 @@ const char kHLSL[] =
     "  gU0[id.xy] = float4(result, nativeAlpha);\n"
     "}\n";
 
+// R423 (ResidualGuides=2 only): one guide (the vectors, or the depth) point-resampled from its own
+// region to the work extent. Nearest texel, no blend: a vector or a depth averaged across an edge is
+// neither surface's. The constants are the shared block's ten values under the names they have here
+// (consts_t: native_w/h = the source region, depth_w/h = the destination, mode / has_depth = the
+// region's base).
+const char kGuideHLSL[] =
+    "cbuffer C : register(b0)\n"
+    "{\n"
+    "  uint  gSrcW;   uint  gSrcH;\n"
+    "  uint  gDstW;   uint  gDstH;\n"
+    "  float gF0;     float gF1;\n"
+    "  uint  gBaseX;  float gF2;\n"
+    "  uint  gBaseY;  uint  gPad;\n"
+    "};\n"
+    "Texture2D<float4>   gT0 : register(t0);\n"
+    "RWTexture2D<float4> gU0 : register(u0);\n"
+    "[numthreads(8, 8, 1)]\n"
+    "void CS_Guide(uint3 id : SV_DispatchThreadID)\n"
+    "{\n"
+    "  if (id.x >= gDstW || id.y >= gDstH) return;\n"
+    "  float fx = ((float)id.x + 0.5) * (float)gSrcW / (float)gDstW;\n"
+    "  float fy = ((float)id.y + 0.5) * (float)gSrcH / (float)gDstH;\n"
+    "  int cx = (int)gBaseX + clamp((int)floor(fx), 0, (int)gSrcW - 1);\n"
+    "  int cy = (int)gBaseY + clamp((int)floor(fy), 0, (int)gSrcH - 1);\n"
+    "  gU0[id.xy] = gT0.Load(int3(cx, cy, 0));\n"
+    "}\n";
+
 typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *,
                                          ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT,
                                          ID3DBlob **, ID3DBlob **);
@@ -203,6 +230,15 @@ struct pass_set
     D3D12_RESOURCE_STATES sout_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     // per-evaluate memory (set in before, used in after)
     float mvx0 = 1.0f, mvy0 = 1.0f;
+    float mvx1 = 1.0f, mvy1 = 1.0f;   // R423: the scale this evaluate was handed (mvx0 x work / native with ResidualGuides absent)
+    // R423 (ResidualGuides=2 only): the guides at the work extent, made the first time they are needed
+    ID3D12Resource *gmv = nullptr;    // the vectors, R32G32_FLOAT
+    ID3D12Resource *gdp = nullptr;    // the depth, R32_FLOAT
+    D3D12_RESOURCE_STATES gmv_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    D3D12_RESOURCE_STATES gdp_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    bool g2_mv = false, g2_dp = false;            // this evaluate's vectors / depth are ours: put the caller's back in after()
+    ID3D12Resource *mv0 = nullptr, *dp0 = nullptr;   // the caller's own (borrowed for the evaluate)
+    unsigned mvb[4] = {}, dpb[4] = {};            // their regions as the caller had them: base x, base y, width, height
     unsigned long long evals = 0ull;
     unsigned fails = 0u;
     bool said_bind = false;
@@ -224,6 +260,7 @@ float    g_gain = 1.0f;
 float    g_sharp = 0.0f;
 float    g_color = 0.90f;
 unsigned g_mode = 1u;
+int      g_guides = 0;        // R423: ResidualGuides 0 (as before) / 1 / 2; live through set_guides
 
 // geometry
 unsigned g_nw = 0, g_nh = 0;  // native
@@ -245,6 +282,13 @@ ID3D12PipelineState  *g_res   = nullptr;
 ID3D12DescriptorHeap *g_heap  = nullptr;
 UINT                  g_inc   = 0;
 DXGI_FORMAT           g_fmt   = DXGI_FORMAT_UNKNOWN;
+// R423 (ResidualGuides=2 only): the guide kernel and its own heap, built the first time they are needed.
+// Per pass per parity two dispatches (vectors, depth) of five slots each, the shared table's shape.
+ID3D12PipelineState  *g_guide = nullptr;
+ID3D12DescriptorHeap *g_heap2 = nullptr;
+bool                  g_guide_tried = false;
+bool                  g_guide_said_mv = false, g_guide_said_dp = false;
+const UINT GUIDE_SLOTS_PER_PARITY = 10u;
 
 // one heap, per pass two parities, disjoint slot ranges per dispatch. The root
 // table is 4 SRVs then 1 UAV at offset 4, for both kernels, so each dispatch owns
@@ -281,11 +325,16 @@ void release_all()
     u = g_res;  rel(u); g_res  = nullptr;
     u = g_rs;   rel(u); g_rs   = nullptr;
     u = g_heap; rel(u); g_heap = nullptr;
+    u = g_guide; rel(u); g_guide = nullptr;   // R423
+    u = g_heap2; rel(u); g_heap2 = nullptr;
+    g_guide_tried = false; g_guide_said_mv = false; g_guide_said_dp = false;
     for (unsigned i = 0; i < MAX_SETS; ++i)
     {
         pass_set &ps = g_set[i];
         u = ps.sin;  rel(u); ps.sin  = nullptr;
         u = ps.sout; rel(u); ps.sout = nullptr;
+        u = ps.gmv;  rel(u); ps.gmv  = nullptr;   // R423
+        u = ps.gdp;  rel(u); ps.gdp  = nullptr;
         ps = pass_set{};
     }
     g_dev = nullptr;
@@ -338,6 +387,11 @@ void read_look(const char *buf, size_t got)
     g_color  = key_float(buf, got, "ResidualColor", 0.90f, 0.0f, 1.0f);
     g_mode   = key_flag(buf, got, "ResidualMode") ? 1u
              : ((mgpu::config::find(buf, got, "ResidualMode") != nullptr) ? 0u : 1u);
+    {   // R423: ResidualGuides=1|2; no line or any other value = 0, the behaviour before the key
+        const char *gv = mgpu::config::find(buf, got, "ResidualGuides");
+        const int g = (gv != nullptr) ? atoi(gv) : 0;
+        g_guides = (g == 1 || g == 2) ? g : 0;
+    }
 }
 
 // Returns the raw ResidualPass value (-1 absent) and fills g_set[i].on / g_nrs / g_pass2.
@@ -354,6 +408,7 @@ int read_keys()
     for (unsigned i = 0; i < MAX_SETS; ++i) g_passn[i] = 0u;   // R350
     g_scale = 0.75f; g_render = false; g_depth = false;
     g_gain = 1.0f; g_sharp = 0.0f; g_color = 0.90f; g_mode = 1u;
+    g_guides = 0;   // R423
     wchar_t path[MAX_PATH];
     if (!ini_path(path, MAX_PATH)) return -1;
     FILE *f = nullptr;
@@ -665,6 +720,221 @@ void bind_scratch(NVSDK_NGX_Parameter *p, const pass_set &ps)
     p->Set("DLSSNR.OutputSubrectWidth",  (unsigned int)ps.ww);
     p->Set("DLSSNR.OutputSubrectHeight", (unsigned int)ps.wh);
 }
+
+// ---- R423: ResidualGuides=2 ----
+// A vector resource whose first two channels are floats, or UNKNOWN.
+DXGI_FORMAT vector_view_format(DXGI_FORMAT f)
+{
+    switch (f)
+    {
+    case DXGI_FORMAT_R16G16_FLOAT:
+    case DXGI_FORMAT_R16G16_TYPELESS:          return DXGI_FORMAT_R16G16_FLOAT;
+    case DXGI_FORMAT_R32G32_FLOAT:
+    case DXGI_FORMAT_R32G32_TYPELESS:          return DXGI_FORMAT_R32G32_FLOAT;
+    case DXGI_FORMAT_R16G16B16A16_FLOAT:
+    case DXGI_FORMAT_R16G16B16A16_TYPELESS:    return DXGI_FORMAT_R16G16B16A16_FLOAT;
+    case DXGI_FORMAT_R32G32B32A32_FLOAT:
+    case DXGI_FORMAT_R32G32B32A32_TYPELESS:    return DXGI_FORMAT_R32G32B32A32_FLOAT;
+    default:                                   return DXGI_FORMAT_UNKNOWN;
+    }
+}
+
+// The guide kernel and its heap, once per arm. A failure is said once and leaves ResidualGuides=2
+// doing what 0 does.
+bool guide_ready()
+{
+    if (g_guide != nullptr && g_heap2 != nullptr) return true;
+    if (g_guide_tried || g_dev == nullptr || g_rs == nullptr) return false;
+    g_guide_tried = true;
+    char line[700];
+    HMODULE dc = LoadLibraryW(L"d3dcompiler_47.dll");
+    pfn_d3dcompile compile = (dc != nullptr) ? (pfn_d3dcompile)GetProcAddress(dc, "D3DCompile") : nullptr;
+    ID3DBlob *cs = nullptr, *err = nullptr;
+    HRESULT hr = (compile != nullptr)
+                   ? compile(kGuideHLSL, strlen(kGuideHLSL), "residual_guide", nullptr, nullptr, "CS_Guide", "cs_5_0", 0, 0, &cs, &err)
+                   : E_FAIL;
+    if (FAILED(hr) || cs == nullptr)
+    {
+        snprintf(line, sizeof line, "[MGPU][RSD][R423] ResidualGuides=2: the guide kernel did not compile (0x%08X %.400s) - the guides "
+                 "stay as they are, as ResidualGuides=0.", (unsigned)hr, (err != nullptr) ? (const char *)err->GetBufferPointer() : "");
+        mgpu::diag::error(line);
+        if (err != nullptr) err->Release();
+        if (cs != nullptr) cs->Release();
+        return false;
+    }
+    if (err != nullptr) err->Release();
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd{};
+    pd.pRootSignature = g_rs;
+    pd.CS.pShaderBytecode = cs->GetBufferPointer();
+    pd.CS.BytecodeLength = cs->GetBufferSize();
+    hr = g_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&g_guide));
+    cs->Release();
+    if (SUCCEEDED(hr))
+    {
+        D3D12_DESCRIPTOR_HEAP_DESC hd{};
+        hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+        hd.NumDescriptors = MAX_SETS * 2u * GUIDE_SLOTS_PER_PARITY;
+        hd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+        hr = g_dev->CreateDescriptorHeap(&hd, IID_PPV_ARGS(&g_heap2));
+    }
+    if (FAILED(hr))
+    {
+        IUnknown *u = g_guide; rel(u); g_guide = nullptr;
+        u = g_heap2; rel(u); g_heap2 = nullptr;
+        snprintf(line, sizeof line, "[MGPU][RSD][R423] ResidualGuides=2: the guide pass could not be built (0x%08X) - the guides stay "
+                 "as they are, as ResidualGuides=0.", (unsigned)hr);
+        mgpu::diag::error(line);
+        return false;
+    }
+    return true;
+}
+
+D3D12_CPU_DESCRIPTOR_HANDLE cpu_slot2(unsigned pi, unsigned parity, unsigned slot)
+{
+    D3D12_CPU_DESCRIPTOR_HANDLE h = g_heap2->GetCPUDescriptorHandleForHeapStart();
+    h.ptr += (((SIZE_T)pi * 2u + (SIZE_T)(parity & 1u)) * GUIDE_SLOTS_PER_PARITY + slot) * g_inc;
+    return h;
+}
+
+D3D12_GPU_DESCRIPTOR_HANDLE gpu_slot2(unsigned pi, unsigned parity, unsigned slot)
+{
+    D3D12_GPU_DESCRIPTOR_HANDLE g = g_heap2->GetGPUDescriptorHandleForHeapStart();
+    g.ptr += (((UINT64)pi * 2u + (UINT64)(parity & 1u)) * GUIDE_SLOTS_PER_PARITY + slot) * g_inc;
+    return g;
+}
+
+// A scratch guide at the work extent, made on first need. Its state is UNORDERED_ACCESS between evaluates.
+bool guide_tex(ID3D12Resource *&t, D3D12_RESOURCE_STATES &state, unsigned w, unsigned h, DXGI_FORMAT fmt)
+{
+    if (t != nullptr) return true;
+    if (FAILED(make_tex(g_dev, w, h, fmt, &t)) || t == nullptr) { t = nullptr; return false; }
+    state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    return true;
+}
+
+// One guide: `src` (NON_PIXEL_SHADER_RESOURCE, as the caller bound it for the model) region b -> dst (dw x dh).
+void guide_dispatch(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, unsigned which,
+                    ID3D12Resource *src, DXGI_FORMAT sfmt, const unsigned b[4],
+                    ID3D12Resource *dst, DXGI_FORMAT dfmt, unsigned dw, unsigned dh)
+{
+    const unsigned base = which * 5u;
+    for (unsigned k = 0u; k <= 3u; ++k) write_srv(cpu_slot2(pi, parity, base + k), src, sfmt);   // t1..t3 not read; valid anyway
+    write_uav(cpu_slot2(pi, parity, base + 4u), dst, dfmt);
+    ID3D12DescriptorHeap *heaps[1] = { g_heap2 };
+    cl->SetDescriptorHeaps(1, heaps);
+    cl->SetComputeRootSignature(g_rs);
+    cl->SetPipelineState(g_guide);
+    consts_t c{};
+    c.native_w = b[2]; c.native_h = b[3]; c.depth_w = dw; c.depth_h = dh;
+    c.mode = b[0]; c.has_depth = b[1];
+    cl->SetComputeRoot32BitConstants(0, 10, &c, 0);
+    cl->SetComputeRootDescriptorTable(1, gpu_slot2(pi, parity, base));
+    cl->Dispatch((dw + 7u) / 8u, (dh + 7u) / 8u, 1u);
+}
+
+// ResidualGuides=2, in before(): whatever vectors and depth the caller bound for this evaluate are
+// replaced by copies at the work extent, so every guide has the size of the colour the model is handed.
+// kx / ky come back as work / the vectors' own region when the vectors were resampled (the model reads
+// the scale in pixels of the vector texture it is handed); otherwise they are left as the caller set them.
+void guides_resample(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NGX_Parameter *p,
+                     pass_set &ps, float &kx, float &ky)
+{
+    if (!guide_ready()) return;
+    char l[420];
+    ID3D12Resource *mv = nullptr;
+    (void)p->Get("DLSSNR.MVec", &mv);
+    if (mv != nullptr)
+    {
+        const D3D12_RESOURCE_DESC md = mv->GetDesc();
+        const DXGI_FORMAT vf = vector_view_format(md.Format);
+        unsigned b[4] = { 0u, 0u, 0u, 0u };
+        (void)p->Get("DLSSNR.MVecSubrectBaseX", &b[0]);
+        (void)p->Get("DLSSNR.MVecSubrectBaseY", &b[1]);
+        (void)p->Get("DLSSNR.MVecSubrectWidth", &b[2]);
+        (void)p->Get("DLSSNR.MVecSubrectHeight", &b[3]);
+        if (b[2] == 0u || b[3] == 0u) { b[0] = 0u; b[1] = 0u; b[2] = (unsigned)md.Width; b[3] = md.Height; }
+        const bool fits = ((UINT64)b[0] + b[2] <= md.Width && b[1] + b[3] <= md.Height);
+        const bool srv_ok = (md.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+        if (vf != DXGI_FORMAT_UNKNOWN && fits && srv_ok && guide_tex(ps.gmv, ps.gmv_state, ps.ww, ps.wh, DXGI_FORMAT_R32G32_FLOAT))
+        {
+            transition(cl, ps.gmv, ps.gmv_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            guide_dispatch(cl, pi, parity, 0u, mv, vf, b, ps.gmv, DXGI_FORMAT_R32G32_FLOAT, ps.ww, ps.wh);
+            transition(cl, ps.gmv, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ps.gmv_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ps.mv0 = mv; for (unsigned k = 0; k < 4u; ++k) ps.mvb[k] = b[k];
+            ps.g2_mv = true;
+            p->Set("DLSSNR.MVec", ps.gmv);
+            p->Set("DLSSNR.MVecSubrectBaseX", 0u);
+            p->Set("DLSSNR.MVecSubrectBaseY", 0u);
+            p->Set("DLSSNR.MVecSubrectWidth",  (unsigned int)ps.ww);
+            p->Set("DLSSNR.MVecSubrectHeight", (unsigned int)ps.wh);
+            kx = (float)ps.ww / (float)b[2];
+            ky = (float)ps.wh / (float)b[3];
+            if (!g_guide_said_mv)
+            {
+                g_guide_said_mv = true;
+                snprintf(l, sizeof l, "[MGPU][RSD][R423] ResidualGuides=2 pass %u: the vectors (%ux%u region of %llux%u, fmt %d) are "
+                         "resampled to the work size %ux%u; the scale the model gets is the caller's x %.4f / %.4f. Said once.",
+                         pi + 1u, b[2], b[3], (unsigned long long)md.Width, md.Height, (int)md.Format, ps.ww, ps.wh,
+                         (double)kx, (double)ky);
+                mgpu::diag::info(l);
+            }
+        }
+        else if (!g_guide_said_mv)
+        {
+            g_guide_said_mv = true;
+            snprintf(l, sizeof l, "[MGPU][RSD][R423] ResidualGuides=2 pass %u: the vectors are NOT resampled (fmt %d, region %u,%u %ux%u "
+                     "of %llux%u, srv=%d) - they stay as they are with the scale ResidualGuides=0 gives. Said once.",
+                     pi + 1u, (int)md.Format, b[0], b[1], b[2], b[3], (unsigned long long)md.Width, md.Height, srv_ok ? 1 : 0);
+            mgpu::diag::warn(l);
+        }
+    }
+    ID3D12Resource *dp = nullptr;
+    (void)p->Get("DLSSNR.Depth", &dp);
+    if (dp != nullptr)
+    {
+        const D3D12_RESOURCE_DESC dd = dp->GetDesc();
+        const DXGI_FORMAT df = depth_view_format(dd.Format);
+        unsigned b[4] = { 0u, 0u, 0u, 0u };
+        (void)p->Get("DLSSNR.DepthSubrectBaseX", &b[0]);
+        (void)p->Get("DLSSNR.DepthSubrectBaseY", &b[1]);
+        (void)p->Get("DLSSNR.DepthSubrectWidth", &b[2]);
+        (void)p->Get("DLSSNR.DepthSubrectHeight", &b[3]);
+        if (b[2] == 0u || b[3] == 0u) { b[0] = 0u; b[1] = 0u; b[2] = (unsigned)dd.Width; b[3] = dd.Height; }
+        const bool fits = ((UINT64)b[0] + b[2] <= dd.Width && b[1] + b[3] <= dd.Height);
+        const bool srv_ok = (dd.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) == 0;
+        if (df != DXGI_FORMAT_UNKNOWN && fits && srv_ok && guide_tex(ps.gdp, ps.gdp_state, ps.ww, ps.wh, DXGI_FORMAT_R32_FLOAT))
+        {
+            transition(cl, ps.gdp, ps.gdp_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+            guide_dispatch(cl, pi, parity, 1u, dp, df, b, ps.gdp, DXGI_FORMAT_R32_FLOAT, ps.ww, ps.wh);
+            transition(cl, ps.gdp, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+            ps.gdp_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+            ps.dp0 = dp; for (unsigned k = 0; k < 4u; ++k) ps.dpb[k] = b[k];
+            ps.g2_dp = true;
+            p->Set("DLSSNR.Depth", ps.gdp);
+            p->Set("DLSSNR.DepthSubrectBaseX", 0u);
+            p->Set("DLSSNR.DepthSubrectBaseY", 0u);
+            p->Set("DLSSNR.DepthSubrectWidth",  (unsigned int)ps.ww);
+            p->Set("DLSSNR.DepthSubrectHeight", (unsigned int)ps.wh);
+            if (!g_guide_said_dp)
+            {
+                g_guide_said_dp = true;
+                snprintf(l, sizeof l, "[MGPU][RSD][R423] ResidualGuides=2 pass %u: the depth (%ux%u region of %llux%u, fmt %d) is "
+                         "resampled to the work size %ux%u. Said once.",
+                         pi + 1u, b[2], b[3], (unsigned long long)dd.Width, dd.Height, (int)dd.Format, ps.ww, ps.wh);
+                mgpu::diag::info(l);
+            }
+        }
+        else if (!g_guide_said_dp)
+        {
+            g_guide_said_dp = true;
+            snprintf(l, sizeof l, "[MGPU][RSD][R423] ResidualGuides=2 pass %u: the depth is NOT resampled (fmt %d, region %u,%u %ux%u of "
+                     "%llux%u, srv=%d) - it stays as it is. Said once.",
+                     pi + 1u, (int)dd.Format, b[0], b[1], b[2], b[3], (unsigned long long)dd.Width, dd.Height, srv_ok ? 1 : 0);
+            mgpu::diag::warn(l);
+        }
+    }
+}
 } // namespace
 
 bool arm(ID3D12Device *dev, unsigned width, unsigned height, DXGI_FORMAT fmt,
@@ -972,8 +1242,16 @@ void before(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_N
     ps.mvx0 = 1.0f; ps.mvy0 = 1.0f;
     (void)p->Get("DLSSNR.MVecScaleX", &ps.mvx0);
     (void)p->Get("DLSSNR.MVecScaleY", &ps.mvy0);
-    p->Set("DLSSNR.MVecScaleX", ps.mvx0 * ((float)ps.ww / (float)g_nw));
-    p->Set("DLSSNR.MVecScaleY", ps.mvy0 * ((float)ps.wh / (float)g_nh));
+    // R423 (ResidualGuides, discovery). No line or 0: kx / ky are work / native and the two Sets below
+    // hand the model exactly what they did before the key existed. 1: the guides as they are with the
+    // caller's own scale. 2: the guides resampled to the work extent, the scale in the pixels of that copy.
+    float kx = (float)ps.ww / (float)g_nw, ky = (float)ps.wh / (float)g_nh;
+    ps.g2_mv = false; ps.g2_dp = false;
+    if (g_guides == 1) { kx = 1.0f; ky = 1.0f; }
+    else if (g_guides == 2) guides_resample(cl, pi, parity, p, ps, kx, ky);
+    ps.mvx1 = ps.mvx0 * kx; ps.mvy1 = ps.mvy0 * ky;
+    p->Set("DLSSNR.MVecScaleX", ps.mvx1);
+    p->Set("DLSSNR.MVecScaleY", ps.mvy1);
 }
 
 void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NGX_Parameter *p,
@@ -1070,8 +1348,8 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
                  pi + 1u,
                  evaluate_ok ? "SUCCESS" : "FAILED (see the P4.1 EvaluateFeature line)",
                  (anchor == dst) ? 1 : 0,
-                 (double)(ps.mvx0 * ((float)ps.ww / (float)g_nw)),
-                 (double)(ps.mvy0 * ((float)ps.wh / (float)g_nh)),
+                 (double)ps.mvx1,   // R423: what before() set; mvx0 x work / native with ResidualGuides absent
+                 (double)ps.mvy1,
                  (depth != nullptr) ? "bound" : (g_depth ? "none this evaluate" : "off"),
                  ps.ww, ps.wh);
         mgpu::diag::info(l);
@@ -1100,6 +1378,43 @@ void after(ID3D12GraphicsCommandList *cl, unsigned pi, unsigned parity, NVSDK_NG
     p->Set("DLSSNR.OutputSubrectHeight", (unsigned int)rh);
     p->Set("DLSSNR.MVecScaleX", ps.mvx0);
     p->Set("DLSSNR.MVecScaleY", ps.mvy0);
+    // R423 (ResidualGuides=2 only): the caller's own vectors and depth back, with their regions; our copies rest.
+    if (ps.g2_mv)
+    {
+        ps.g2_mv = false;
+        p->Set("DLSSNR.MVec", ps.mv0);
+        p->Set("DLSSNR.MVecSubrectBaseX", (unsigned int)ps.mvb[0]);
+        p->Set("DLSSNR.MVecSubrectBaseY", (unsigned int)ps.mvb[1]);
+        p->Set("DLSSNR.MVecSubrectWidth",  (unsigned int)ps.mvb[2]);
+        p->Set("DLSSNR.MVecSubrectHeight", (unsigned int)ps.mvb[3]);
+        ps.mv0 = nullptr;
+        transition(cl, ps.gmv, ps.gmv_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ps.gmv_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+    if (ps.g2_dp)
+    {
+        ps.g2_dp = false;
+        p->Set("DLSSNR.Depth", ps.dp0);
+        p->Set("DLSSNR.DepthSubrectBaseX", (unsigned int)ps.dpb[0]);
+        p->Set("DLSSNR.DepthSubrectBaseY", (unsigned int)ps.dpb[1]);
+        p->Set("DLSSNR.DepthSubrectWidth",  (unsigned int)ps.dpb[2]);
+        p->Set("DLSSNR.DepthSubrectHeight", (unsigned int)ps.dpb[3]);
+        ps.dp0 = nullptr;
+        transition(cl, ps.gdp, ps.gdp_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        ps.gdp_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    }
+}
+
+// R423: ResidualGuides as it is now (0 with no line).
+int guides()
+{
+    return g_guides;
+}
+
+// R423: live. Bridge thread, between frames; the next evaluate of every carrying pass takes it.
+void set_guides(int m)
+{
+    g_guides = (m == 1 || m == 2) ? m : 0;
 }
 
 bool nrs_on()
