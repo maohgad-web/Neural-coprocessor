@@ -103,5 +103,10 @@ void post(ID3D12GraphicsCommandList *cl, ID3D12Resource *out, unsigned parity);
 // After the list has run: the counters into the wave, the file, the lines, the landing.
 void collect();
 
+// R443: true once per detection of the not-this-frame's signature (the evaluate before still, this one every texel
+// moving with a fifth leaving the frame, consecutive game frames), with its game frame. Read and cleared by the caller
+// (gpu1_context's R442 guard on the tail copy). One relaxed load when nothing was seen.
+bool tail_suspect(unsigned long long &f);
+
 void release();
 }

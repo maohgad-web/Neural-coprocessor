@@ -10627,6 +10627,8 @@ namespace
         unsigned long long r315_window_at = 0;               // sealed frame the window opened at
         unsigned long long r315_judge_handle = 0;            // the published handle the verdict was for
         unsigned long long r315_recheck_at = 0;              // periodic re-open (sealed frame)
+        bool r442_guard = false;                             // R442 (MVecTailGuard=1): the tail copy is guarded by R443's signature and judged on gameplay frames only
+        unsigned r442_suspects = 0u, r442_ungated = 0u;      // R442: signatures acted on; frames the judge did not count (no depth / no DLSS on the frame)
         unsigned long long r315_tail_delivered = 0;          // copies the tail delivered (TAIL phase)
         unsigned r315_decisions = 0;
         bool r315_fmt_said = false;
@@ -14944,6 +14946,7 @@ namespace
         // variant at all.
         // P7.9: read once at arm; the panel drives them live afterwards.
         s.tuning_on          = ini_read_flag("Tuning");
+        s.r442_guard         = ini_read_flag("MVecTailGuard");   // R442: absent = the 0.6.0 judge as it is
         s.tone_strength      = ini_read_float("ToneStrength",      1.0f);
         s.structure_strength = ini_read_float("StructureStrength", 1.0f);
         s.structure_cap      = ini_read_float("StructureCap",      1.0f);   // R406a: 0 = no cap
@@ -26319,6 +26322,27 @@ void stream_poll()
                 {
                     const unsigned R315_WINDOW_N = 24u;
                     const unsigned long long pub = s.mvec_pub_handle.load(std::memory_order_relaxed);
+                    // R442 (MVecTailGuard=1 only; one test without it): while the TAIL carries, R443's signature - the handed
+                    // vectors are not this frame's (the evaluate before still, this one every texel moving with a fifth leaving
+                    // the frame, consecutive game frames; seen 142 times at rest on Cyberpunk under path tracing, 2026-12-08) -
+                    // ends the tail at once: the DLSS-call copy carries from here, as a DIFFERENT verdict would have. The
+                    // periodic re-check stays, so a title whose tail is right gets it back after 18000 frames of evidence.
+                    if (s.r442_guard && g_r315_phase.load(std::memory_order_relaxed) == R315_TAIL)
+                    {
+                        unsigned long long r442_f = 0ull;
+                        if (mgpu::mvv::tail_suspect(r442_f))
+                        {
+                            ++s.r442_suspects;
+                            g_r315_phase.store(R315_EVALUATE, std::memory_order_relaxed);
+                            mgpu::calibrator::set_eval_copy(1);   // as the EVALUATE verdict does (R315b fix 3)
+                            s.r315_judge_handle = pub; s.r315_recheck_at = f + 18000ull; ++s.r315_decisions;
+                            char gl2[360];
+                            snprintf(gl2, sizeof gl2, "[MGPU][R442] TAIL GUARD at f=%llu: the vectors read at the tail of the frame were not this frame's "
+                                     "(R443 at game frame %llu) - the DLSS-CALL copy carries from here (verdict #%u, %u time(s) this arm). "
+                                     "Re-judged on gameplay frames in 18000 frames.", f, r442_f, s.r315_decisions, s.r442_suspects);
+                            mgpu::diag::warn(gl2);
+                        }
+                    }
                     const int ph = g_r315_phase.load(std::memory_order_relaxed);
                     if (ph != R315_WINDOW && pub != 0ull && s.r315_judge_handle != 0ull &&
                         (pub != s.r315_judge_handle || f >= s.r315_recheck_at))
@@ -26414,7 +26438,23 @@ void stream_poll()
                             // R326: no motion in the field -> not a judged frame. The window stays open and the
                             // DLSS-call copy keeps delivering until 24 frames WITH motion have been compared.
                             const bool flat = (tb != 0u && n != 0ull && flat_same * 100ull >= n * 99ull);
-                            if (flat)
+                            // R442 (MVecTailGuard=1 only): a frame without depth, or one the game's own upscaler did not run on
+                            // (R323's fact when HistoryGate stamps it; -1 = not known, passes), is a menu or a load screen: the two
+                            // copies agree there for nothing. Not counted; the DLSS-call copy keeps delivering.
+                            const bool r442_ungated = s.r442_guard &&
+                                                      !(depth_here && (int)s.slot_dlss[slot].load(std::memory_order_acquire) != 0);
+                            if (r442_ungated)
+                            {
+                                ++s.r442_ungated;
+                                if (s.r442_ungated == 1u || s.r442_ungated == 300u || s.r442_ungated == 3000u)
+                                {
+                                    char ug[220];
+                                    snprintf(ug, sizeof ug, "[MGPU][R442] JUDGE: frame f=%llu not counted - no depth or no DLSS from the game on it (a menu, "
+                                             "a load). %u such frame(s) this window; the DLSS-call copy delivers until 24 gameplay frames are judged.", f, s.r442_ungated);
+                                    mgpu::diag::info(ug);
+                                }
+                            }
+                            else if (flat)
                             {
                                 ++s.r315_flat;
                                 if (s.r315_flat == 1u || s.r315_flat == 100u || s.r315_flat == 1000u)
@@ -26457,6 +26497,7 @@ void stream_poll()
                                 g_r315_phase.store(tail_ok ? R315_TAIL : R315_EVALUATE, std::memory_order_relaxed);
                                 mgpu::calibrator::set_eval_copy(tail_ok ? 0 : 1);   // R315b fix 3: the DLSS-call copy stops only when the tail carries
                                 s.r315_judge_handle = pub; s.r315_recheck_at = f + 18000ull; ++s.r315_decisions;
+                                s.r442_ungated = 0u;   // R442: the count is per window
                                 char dl[420];
                                 snprintf(dl, sizeof dl,
                                          "[MGPU][R315] VERDICT #%u at f=%llu: %u of %u judged frames byte-identical between the copy at the DLSS "

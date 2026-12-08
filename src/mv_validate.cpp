@@ -42,6 +42,7 @@ const char kHLSL[] =
     "  uint  gMW;   uint  gMH;    uint  gW;     uint  gH;\n"
     "  float gSx;   float gSy;    float gStat;  float gAlpha;\n"
     "  uint  gFlags; float gEps;  float gDark;  float gFloor;\n"
+    "  float gFlat;  float gPad1; float gPad2;  float gPad3;\n"
     "};\n"
     "Texture2D<float4>   gT0    : register(t0);\n"
     "Texture2D<float4>   gT1    : register(t1);\n"
@@ -54,8 +55,8 @@ const char kHLSL[] =
     "SamplerState gLin : register(s0);\n"
     "SamplerState gPnt : register(s1);\n"
     "static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);\n"
-    "static const uint NC = 20u;\n"
-    "groupshared uint gAcc[20];\n"
+    "static const uint NC = 24u;\n"
+    "groupshared uint gAcc[24];\n"
     // luminance in the encoding the model sees; a float (scene-linear) frame is folded into 0..1
     "float lum(float3 c)\n"
     "{\n"
@@ -112,13 +113,15 @@ const char kHLSL[] =
     "    }\n"
     "    st &= ~(4u | 8u);\n"
     "    float2 outv = v;\n"
-    "    uint cls = 0u;\n"   // 0 ok, 1 static, 2 zeroed, 3 out, 4 not judged (no frame before)
+    "    uint cls = 0u;\n"   // 0 followed, 1 static, 2 zeroed, 3 out, 4 not judged (no frame before), 5 flat (undecidable)
     "    if (dl < gStat) { cls = 1u; outv = float2(0.0, 0.0); st &= ~(1u | 2u); st |= 4u; }\n"
     "    else if (!havea) { cls = 4u; st |= 8u; }\n"
     "    else if (outside) { cls = 3u; st |= 8u; }\n"
+    "    else if (es < gFlat && ef < gFlat) { cls = 5u; st |= 8u; }\n"   // R443: neither way explains anything: the picture is flat here
     "    else if (ef <= gAlpha * es + gEps) { cls = 0u; st &= ~(1u | 2u); st |= 8u; }\n"
+    "    else if (ef > 2.0 * es + gEps) { cls = 2u; outv = float2(0.0, 0.0); st |= (1u | 2u); }\n"   // R443: a gross failure is zeroed at once
     "    else\n"
-    "    {\n"
+    "    {\n"   // a marginal failure: zeroed on the second in a row (Feeder's hysteresis), one pass restores
     "      if ((st & 1u) != 0u) st |= 2u;\n"
     "      st |= 1u;\n"
     "      if ((st & 2u) != 0u) { cls = 2u; outv = float2(0.0, 0.0); }\n"
@@ -132,6 +135,10 @@ const char kHLSL[] =
     "    if (cls == 0u) add(2u, 1u);\n"
     "    if (cls == 2u) add(3u, 1u);\n"
     "    if (cls == 3u) add(9u, 1u);\n"
+    "    if (cls == 5u) add(18u, 1u);\n"
+    "    if (dl > 8.0) add(19u, 1u);\n"      // R443: the length histogram, in place of the clamped mean
+    "    if (dl > 64.0) add(20u, 1u);\n"
+    "    if (dl > 512.0) add(21u, 1u);\n"
     "    add(4u, dq);\n"
     "    if (cls == 0u || cls == 2u)\n"
     "    {\n"
@@ -197,7 +204,7 @@ typedef HRESULT (WINAPI *pfn_d3dcompile)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHAD
 
 const unsigned SLOTS = 8u;            // t0..t2, u0..u4
 const unsigned SETS = 4u;             // parity x (pre, post)
-const unsigned CONSTS = 12u;
+const unsigned CONSTS = 16u;
 const unsigned NCNT = 32u;            // counters (128 bytes)
 const unsigned WAVE_WIN = 300u;       // evaluates per WAVE line
 const unsigned LAND_SCORED = 120u;    // rest evaluates each candidate is judged on (mode 3)
@@ -209,8 +216,9 @@ struct consts_t
     UINT mw, mh, W, H;
     float sx, sy, stat, alpha;
     UINT flags; float eps, dark, floor_;
+    float flat, pad1, pad2, pad3;
 };
-static_assert(sizeof(consts_t) == CONSTS * 4u, "the kernel's constant block is 12 values");
+static_assert(sizeof(consts_t) == CONSTS * 4u, "the kernel's constant block is 16 values");
 
 // one evaluate's reading, from the counters
 struct rec
@@ -219,6 +227,7 @@ struct rec
     unsigned elapsed = 1u;
     unsigned cand = 0u;               // 0 as handed, 1 validated, 2 the zero field (what the model was handed)
     unsigned n = 0u, n_static = 0u, n_ok = 0u, n_zero = 0u, n_out = 0u;
+    unsigned n_flat = 0u, n_d8 = 0u, n_d64 = 0u, n_d512 = 0u;   // R443
     double m = 0.0;                   // mean |d| (vector px)
     double gain_ok = 1.0;             // e_follow / e_stay over the ok texels (below 1: following explains)
     double gain_zero = 1.0;           // the same over the zeroed texels (above 1: following does not)
@@ -275,6 +284,10 @@ unsigned g_win_n = 0u, g_win_alt = 0u, g_win_pairs = 0u;
 double g_win_static = 0.0, g_win_ok = 0.0, g_win_zero = 0.0, g_win_out = 0.0, g_win_m = 0.0;
 double g_win_ok_min = 1.0, g_win_ok_max = 0.0, g_win_gain_ok = 0.0, g_win_gain_zero = 0.0;
 unsigned g_win_gain_n = 0u;
+double g_win_flat = 0.0, g_win_d8 = 0.0, g_win_d64 = 0.0, g_win_d512 = 0.0;   // R443
+unsigned g_prev_n = 0u; unsigned long long g_prev_f = 0ull; double g_prev_m = 0.0, g_prev_static = 0.0;   // R443: the evaluate before
+std::atomic<bool> g_suspect{false};                                       // R443: set at the signature, read and cleared by tail_suspect()
+unsigned g_suspect_n = 0u; unsigned long long g_suspect_f = 0ull;
 
 // the landing (mode 3)
 unsigned g_cand = 0u;                 // the candidate handed now
@@ -504,6 +517,9 @@ void release_all()
     g_win_n = g_win_alt = g_win_pairs = 0u;
     g_win_static = g_win_ok = g_win_zero = g_win_out = g_win_m = 0.0;
     g_win_ok_min = 1.0; g_win_ok_max = 0.0; g_win_gain_ok = g_win_gain_zero = 0.0; g_win_gain_n = 0u;
+    g_win_flat = g_win_d8 = g_win_d64 = g_win_d512 = 0.0;
+    g_prev_n = 0u; g_prev_f = 0ull; g_prev_m = g_prev_static = 0.0;
+    g_suspect.store(false, std::memory_order_relaxed); g_suspect_n = 0u; g_suspect_f = 0ull;
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
     g_rebuilds_seen = 0u; g_sig_sx = g_sig_sy = 0.0f;
@@ -627,7 +643,7 @@ void csv_open()
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu\\mgpu_wave_%04u%02u%02u_%02u%02u%02u.csv", dir,
                  (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay, (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     if (_wfopen_s(&g_csv, path, L"wb") != 0) { g_csv = nullptr; return; }
-    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov\n");
+    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512\n");
 }
 
 const char *cand_name(unsigned c) { return (c == 0u) ? "as handed" : (c == 1u) ? "validated" : "the zero field"; }
@@ -639,16 +655,21 @@ void say_wave(unsigned long long f)
     static const char *const names[7] = { "0-1", "2-3", "4-7", "8-15", "16-31", "32-63", "64+" };
     char l[1500];
     int w = snprintf(l, sizeof l, "[MGPU][R440] WAVE at game frame %llu, %u evaluates with vectors (%s handed): vectors static %.1f%%, "
-                     "followed %.1f%%, zeroed %.1f%%, out %.1f%%, motion m %.2f px; following explains %.2f of staying on the "
+                     "followed %.1f%%, zeroed %.1f%%, out %.1f%%, flat %.1f%%; length over 8 px %.1f%%, over 64 px %.1f%%, over 512 px %.1f%%; "
+                     "motion m %.2f px (clamped at 64); following explains %.2f of staying on the "
                      "followed texels, %.2f on the zeroed; ok-share per evaluate %.2f..%.2f, %u of %u consecutive pairs differ "
-                     "by more than 0.30%s. At rest, by evaluates since the stop (n, rho, phi, beta):",
+                     "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm. At rest, by evaluates since the stop (n, rho, phi, beta):",
                      f, g_win_n, cand_name(g_cand),
                      (g_win_n != 0u) ? 100.0 * g_win_static / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_ok / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_zero / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_out / g_win_n : 0.0,
+                     (g_win_n != 0u) ? 100.0 * g_win_flat / g_win_n : 0.0,
+                     (g_win_n != 0u) ? 100.0 * g_win_d8 / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_d64 / g_win_n : 0.0,
+                     (g_win_n != 0u) ? 100.0 * g_win_d512 / g_win_n : 0.0,
                      (g_win_n != 0u) ? g_win_m / g_win_n : 0.0,
                      (g_win_gain_n != 0u) ? g_win_gain_ok / g_win_gain_n : 0.0, (g_win_gain_n != 0u) ? g_win_gain_zero / g_win_gain_n : 0.0,
                      g_win_ok_min, g_win_ok_max, g_win_alt, g_win_pairs,
-                     (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "");
+                     (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "",
+                     g_suspect_n);
     for (int i = 0; i < 7 && w > 0 && (size_t)w + 80u < sizeof l; ++i)
     {
         const bin &b = g_bins[i];
@@ -666,6 +687,7 @@ void say_wave(unsigned long long f)
     g_win_n = g_win_alt = g_win_pairs = 0u;
     g_win_static = g_win_ok = g_win_zero = g_win_out = g_win_m = 0.0;
     g_win_ok_min = 1.0; g_win_ok_max = 0.0; g_win_gain_ok = g_win_gain_zero = 0.0; g_win_gain_n = 0u;
+    g_win_flat = g_win_d8 = g_win_d64 = g_win_d512 = 0.0;
 }
 
 void land_restart(const char *why, unsigned long long f)
@@ -845,6 +867,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     c.eps = 0.004f * 9.0f;      // one 8-bit step over the 3x3 box
     c.dark = 0.10f;
     c.floor_ = 0.004f;          // one 8-bit step
+    c.flat = 0.006f * 9.0f;     // R443: under a step and a half over the box, neither way says anything
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
@@ -909,7 +932,7 @@ void post(ID3D12GraphicsCommandList *cl, ID3D12Resource *out, unsigned parity)
     c.mw = g_mw; c.mh = g_mh; c.W = g_W; c.H = g_H;
     c.stat = g_stat; c.alpha = 0.70f;
     c.flags = (g_cur.judged ? 2u : 0u) | (g_hdr ? 8u : 0u);
-    c.eps = 0.004f * 9.0f; c.dark = 0.10f; c.floor_ = 0.004f;
+    c.eps = 0.004f * 9.0f; c.dark = 0.10f; c.floor_ = 0.004f; c.flat = 0.006f * 9.0f;
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
@@ -946,6 +969,7 @@ void collect()
     }
     rec &r = g_cur;
     r.n = cnt[0]; r.n_static = cnt[1]; r.n_ok = cnt[2]; r.n_zero = cnt[3]; r.n_out = cnt[9];
+    r.n_flat = cnt[18]; r.n_d8 = cnt[19]; r.n_d64 = cnt[20]; r.n_d512 = cnt[21];   // R443
     r.m = (r.n != 0u) ? (double)cnt[4] / 16.0 / (double)r.n : 0.0;
     r.gain_ok = (cnt[5] != 0u && r.n_ok != 0u) ? (double)cnt[6] / ((double)cnt[5] - (double)cnt[8] + 1.0) : 1.0;
     r.gain_zero = (cnt[8] != 0u) ? (double)cnt[7] / ((double)cnt[8] + 1.0) : 1.0;
@@ -958,15 +982,35 @@ void collect()
     if (r.m < (double)g_rest) ++g_r; else g_r = 0u;
     r.r = g_r;
     ++g_evals;
+    // R443: the signature of a vector texture that is not this frame's - the evaluate before was still (99 % static,
+    // under 1 px) and this one, the very next game frame, has every texel moving with a fifth of them leaving the frame.
+    // No camera does that. Counted, said, and offered to gpu1_context (tail_suspect) for the R442 guard.
+    if (r.n != 0u && g_prev_n != 0u && r.elapsed == 1u && r.f == g_prev_f + 1ull &&
+        g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 5u >= r.n)
+    {
+        ++g_suspect_n; g_suspect_f = r.f;
+        g_suspect.store(true, std::memory_order_release);
+        if (g_suspect_n <= 3u || (g_suspect_n % 100u) == 0u)
+        {
+            char sl[300];
+            snprintf(sl, sizeof sl, "[MGPU][R443] the vectors handed at game frame %llu are NOT this frame's: the frame before was still "
+                     "(%.0f%% static, %.2f px) and this one has every texel moving, %.0f%% of them leaving the frame. Seen %u time(s) this arm.",
+                     r.f, 100.0 * g_prev_static, g_prev_m, 100.0 * (double)r.n_out / (double)r.n, g_suspect_n);
+            mgpu::diag::warn(sl);
+        }
+    }
+    g_prev_n = r.n; g_prev_f = r.f; g_prev_m = r.m; g_prev_static = (r.n != 0u) ? (double)r.n_static / (double)r.n : 0.0;
 
     // the file
     if (g_csv != nullptr)
     {
-        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u\n",
+        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f\n",
                 g_evals, r.f, r.elapsed, r.cand, r.m, r.r,
                 (r.n != 0u) ? (double)r.n_static / r.n : 0.0, (r.n != 0u) ? (double)r.n_ok / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_zero / r.n : 0.0, (r.n != 0u) ? (double)r.n_out / r.n : 0.0,
-                r.gain_ok, r.gain_zero, r.rho, r.phi, r.beta, r.rho_mov, r.n_rest, r.n_mov);
+                r.gain_ok, r.gain_zero, r.rho, r.phi, r.beta, r.rho_mov, r.n_rest, r.n_mov,
+                (r.n != 0u) ? (double)r.n_flat / r.n : 0.0, (r.n != 0u) ? (double)r.n_d8 / r.n : 0.0,
+                (r.n != 0u) ? (double)r.n_d64 / r.n : 0.0, (r.n != 0u) ? (double)r.n_d512 / r.n : 0.0);
         if ((++g_csv_rows % 60u) == 0u) fflush(g_csv);
     }
     // the window
@@ -978,6 +1022,7 @@ void collect()
         const double ok_m = (moving > 0.0) ? (double)r.n_ok / moving : 1.0;   // of the moving texels, the share followed
         g_win_static += (double)r.n_static / r.n; g_win_ok += (double)r.n_ok / r.n;
         g_win_zero += (double)r.n_zero / r.n; g_win_out += (double)r.n_out / r.n; g_win_m += r.m;
+        g_win_flat += (double)r.n_flat / r.n; g_win_d8 += (double)r.n_d8 / r.n; g_win_d64 += (double)r.n_d64 / r.n; g_win_d512 += (double)r.n_d512 / r.n;   // R443
         if (moving >= 0.05 * r.n)   // the alternation test needs motion on the texels
         {
             if (ok_m < g_win_ok_min) g_win_ok_min = ok_m;
@@ -1001,6 +1046,14 @@ void collect()
     }
     if ((g_evals % WAVE_WIN) == 0ull) say_wave(r.f);
     land_step(r);
+}
+
+bool tail_suspect(unsigned long long &f)
+{
+    if (!active() || !g_suspect.load(std::memory_order_acquire)) return false;
+    g_suspect.store(false, std::memory_order_relaxed);
+    f = g_suspect_f;
+    return true;
 }
 
 void release()
