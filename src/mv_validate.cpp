@@ -55,8 +55,8 @@ const char kHLSL[] =
     "SamplerState gLin : register(s0);\n"
     "SamplerState gPnt : register(s1);\n"
     "static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);\n"
-    "static const uint NC = 24u;\n"
-    "groupshared uint gAcc[24];\n"
+    "static const uint NC = 26u;\n"   // R451: 24 = sum of e_stay over the tested texels (x 64), 25 = their count
+    "groupshared uint gAcc[26];\n"
     // luminance in the encoding the model sees; a float (scene-linear) frame is folded into 0..1
     "float lum(float3 c)\n"
     "{\n"
@@ -159,6 +159,7 @@ const char kHLSL[] =
     "    if (dl > 64.0) add(20u, 1u);\n"
     "    if (dl > 512.0) add(21u, 1u);\n"
     "    add(4u, dq);\n"
+    "    if (cls != 1u && cls != 4u) { add(24u, (uint)(es * 64.0 + 0.5)); add(25u, 1u); }\n"   // R451: did the PICTURE change here
     "    if (cls == 0u || cls == 2u)\n"
     "    {\n"
     "      add(5u, (uint)(es * 64.0 + 0.5));\n"
@@ -245,7 +246,14 @@ const char kHLSL[] =
     "  uint no = gCnt.Load(36u);\n"
     "  uint sd = gCnt.Load(16u);\n"
     "  bool hand = ((gFlags & 128u) != 0u);\n"
-    "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 5u >= n);\n"
+    // R451: a wild start and a garbage frame look alike by their vectors (every texel moving, a share off-screen);
+    // they differ in the picture: at a stop the game frame did not change from the one before (e_stay near zero),
+    // at a wild start it changed everywhere. The signature needs the mean e_stay over the tested blocks under two
+    // 8-bit steps over the 3x3 box (gEps is one).
+    "  uint se = gCnt.Load(96u);\n"
+    "  uint ne = gCnt.Load(100u);\n"
+    "  bool stillpic = (ne != 0u) && ((float)se < (float)ne * 2.0 * gEps * 64.0);\n"
+    "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 5u >= n) && stillpic;\n"
     "  bool rest = (sd < n * 16u) || ((gFlags & 64u) != 0u);\n"
     "  uint2 p = id.xy * gStep;\n"   // R450: per block
     "  bool inside = (p.x < gMW && p.y < gMH);\n"
@@ -301,6 +309,7 @@ struct rec
     unsigned n = 0u, n_static = 0u, n_ok = 0u, n_zero = 0u, n_out = 0u;
     unsigned n_flat = 0u, n_d8 = 0u, n_d64 = 0u, n_d512 = 0u;   // R443
     unsigned n_sig = 0u, n_whole = 0u;                           // R445: the kernel saw the signature / zeroed the frame whole
+    double es_mean = 0.0;                                        // R451: mean e_stay over the tested texels (the picture's own change over the 3x3 box)
     double m = 0.0;                   // mean |d| (vector px)
     double gain_ok = 1.0;             // e_follow / e_stay over the ok texels (below 1: following explains)
     double gain_zero = 1.0;           // the same over the zeroed texels (above 1: following does not)
@@ -749,7 +758,7 @@ void csv_open()
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu\\mgpu_wave_%04u%02u%02u_%02u%02u%02u.csv", dir,
                  (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay, (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     if (_wfopen_s(&g_csv, path, L"wb") != 0) { g_csv = nullptr; return; }
-    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512,sig,whole\n");
+    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512,sig,whole,es_mean\n");
 }
 
 const char *cand_name(unsigned c) { return (c == 0u) ? "as handed" : (c == 1u) ? "validated" : "the zero field"; }
@@ -1153,6 +1162,7 @@ void collect()
     r.n = cnt[0]; r.n_static = cnt[1]; r.n_ok = cnt[2]; r.n_zero = cnt[3]; r.n_out = cnt[9];
     r.n_flat = cnt[18]; r.n_d8 = cnt[19]; r.n_d64 = cnt[20]; r.n_d512 = cnt[21];   // R443
     r.n_sig = cnt[22]; r.n_whole = cnt[23];   // R445
+    r.es_mean = (cnt[25] != 0u) ? (double)cnt[24] / 64.0 / (double)cnt[25] : 0.0;   // R451
     if (r.n_whole != 0u) ++g_whole_n;
     r.m = (r.n != 0u) ? (double)cnt[4] / 4.0 / (double)r.n : 0.0;   // R449: counter 4 is sum of min(|d|,64) x 4
     r.gain_ok = (cnt[5] != 0u && r.n_ok != 0u) ? (double)cnt[6] / ((double)cnt[5] - (double)cnt[8] + 1.0) : 1.0;
@@ -1170,7 +1180,8 @@ void collect()
     // under 1 px) and this one, the very next game frame, has every texel moving with a fifth of them leaving the frame.
     // No camera does that. Counted, said, and offered to gpu1_context (tail_suspect) for the R442 guard.
     if (r.n != 0u && g_prev_n != 0u && r.elapsed == 1u && r.f == g_prev_f + 1ull &&
-        g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 5u >= r.n)
+        g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 5u >= r.n &&
+        r.es_mean < 2.0 * 0.004 * 9.0)   // R451: and the picture itself did not change
     {
         ++g_suspect_n; g_suspect_f = r.f;
         g_suspect.store(true, std::memory_order_release);
@@ -1199,14 +1210,14 @@ void collect()
     // the file
     if (g_csv != nullptr)
     {
-        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f,%u,%u\n",
+        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f,%u,%u,%.4f\n",
                 g_evals, r.f, r.elapsed, r.cand, r.m, r.r,
                 (r.n != 0u) ? (double)r.n_static / r.n : 0.0, (r.n != 0u) ? (double)r.n_ok / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_zero / r.n : 0.0, (r.n != 0u) ? (double)r.n_out / r.n : 0.0,
                 r.gain_ok, r.gain_zero, r.rho, r.phi, r.beta, r.rho_mov, r.n_rest, r.n_mov,
                 (r.n != 0u) ? (double)r.n_flat / r.n : 0.0, (r.n != 0u) ? (double)r.n_d8 / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_d64 / r.n : 0.0, (r.n != 0u) ? (double)r.n_d512 / r.n : 0.0,
-                r.n_sig, r.n_whole);
+                r.n_sig, r.n_whole, r.es_mean);
         if ((++g_csv_rows % 60u) == 0u) fflush(g_csv);
     }
     // the window
