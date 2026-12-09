@@ -42,7 +42,7 @@ const char kHLSL[] =
     "  uint  gMW;   uint  gMH;    uint  gW;     uint  gH;\n"
     "  float gSx;   float gSy;    float gStat;  float gAlpha;\n"
     "  uint  gFlags; float gEps;  float gDark;  float gFloor;\n"
-    "  float gFlat;  float gPad1; float gPad2;  float gPad3;\n"
+    "  float gFlat;  uint  gStep; float gPad2;  float gPad3;\n"
     "};\n"
     "Texture2D<float4>   gT0    : register(t0);\n"
     "Texture2D<float4>   gT1    : register(t1);\n"
@@ -78,21 +78,22 @@ const char kHLSL[] =
     // state bits: 1 the last test failed; 2 zeroed (two failures in a row); 4 static this evaluate; 8 ok this
     // evaluate (followed, or pending its second failure); 16 the sign of the last shown change (1 = negative);
     // 32 that change was above the floor; 64 the texel was judged by POST before (N_A is this texel's)
+    // R450: one thread per BLOCK of gStep x gStep texels. The block's origin texel is the sample (its vector, the
+    // picture at the block's centre); every texel of the block takes the verdict and the state, and is handed
+    // its OWN vector (or zero). Step 1 is the texel-exact kernel; 2 at rest, 4 in motion (pre() picks it).
     "[numthreads(8, 8, 1)]\n"
     "void CS_Pre(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)\n"
     "{\n"
     "  acc_begin(gi);\n"
-    "  bool inside = (id.x < gMW && id.y < gMH);\n"
+    "  uint2 p = id.xy * gStep;\n"
+    "  bool inside = (p.x < gMW && p.y < gMH);\n"
     "  if (inside)\n"
     "  {\n"
-    "    uint2 p = id.xy;\n"
     "    float2 sz = float2((float)gMW, (float)gMH);\n"
     "    float2 inv = 1.0 / sz;\n"
-    "    float2 uv = (float2(p) + 0.5) * inv;\n"
+    "    float2 uv = (float2(p) + 0.5 * (float)gStep) * inv;\n"
     "    uint st = ((gFlags & 1u) != 0u) ? 0u : gState[p];\n"
-    "    if ((gFlags & 1u) != 0u) gZero[p] = float2(0.0, 0.0);\n"
     "    float lb = lum(gT0.SampleLevel(gLin, uv, 0.0).rgb);\n"
-    "    gLum[p] = lb;\n"
     "    float2 v = gT1.Load(int3((int)p.x, (int)p.y, 0)).xy;\n"
     "    float2 d = v * float2(gSx, gSy);\n"
     "    float dl = length(d);\n"
@@ -132,9 +133,21 @@ const char kHLSL[] =
     // the evaluate before's in R448, which left one frame of zeros at every start of motion - SK3). In motion the
     // game's vector is handed: a zero on a texel that moved tells the model it stood still and it trails history
     // onto it; the game's wrong vector the model's own history check rejects. State bit 2 marks it for LAND.
-    "    if (cls == 2u) outv = v;\n"
-    "    gOut[p] = outv;\n"
-    "    gState[p] = st;\n"
+    "    bool zero_all = (cls == 1u);\n"   // R450: the static verdict zeroes the block; a failed block keeps its own vectors (LAND decides)
+    "    for (uint by = 0u; by < gStep; ++by)\n"
+    "    {\n"
+    "      for (uint bx = 0u; bx < gStep; ++bx)\n"
+    "      {\n"
+    "        uint2 q2 = p + uint2(bx, by);\n"
+    "        if (q2.x < gMW && q2.y < gMH)\n"
+    "        {\n"
+    "          if ((gFlags & 1u) != 0u) gZero[q2] = float2(0.0, 0.0);\n"
+    "          gOut[q2] = zero_all ? float2(0.0, 0.0) : gT1.Load(int3((int)q2.x, (int)q2.y, 0)).xy;\n"
+    "          gState[q2] = st;\n"
+    "          gLum[q2] = lb;\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
     "    uint dq = (uint)(min(dl, 64.0) * 4.0 + 0.5);\n"
     "    add(0u, 1u);\n"
     "    if (cls == 1u) add(1u, 1u);\n"
@@ -160,12 +173,12 @@ const char kHLSL[] =
     "void CS_Post(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)\n"
     "{\n"
     "  acc_begin(gi);\n"
-    "  bool inside = (id.x < gMW && id.y < gMH);\n"
+    "  uint2 p = id.xy * gStep;\n"   // R450: per block, the origin texel
+    "  bool inside = (p.x < gMW && p.y < gMH);\n"
     "  if (inside)\n"
     "  {\n"
-    "    uint2 p = id.xy;\n"
     "    float2 sz = float2((float)gMW, (float)gMH);\n"
-    "    float2 uv = (float2(p) + 0.5) / sz;\n"
+    "    float2 uv = (float2(p) + 0.5 * (float)gStep) / sz;\n"
     "    uint st = gState[p];\n"
     "    float nb = lum(gT0.SampleLevel(gLin, uv, 0.0).rgb);\n"
     "    float na = gLum[p];\n"
@@ -199,8 +212,14 @@ const char kHLSL[] =
     "      st &= ~(16u | 32u);\n"
     "    }\n"
     "    st |= 64u;\n"
-    "    gLum[p] = nb;\n"
-    "    gState[p] = st;\n"
+    "    for (uint by = 0u; by < gStep; ++by)\n"
+    "    {\n"
+    "      for (uint bx = 0u; bx < gStep; ++bx)\n"
+    "      {\n"
+    "        uint2 q2 = p + uint2(bx, by);\n"
+    "        if (q2.x < gMW && q2.y < gMH) { gLum[q2] = nb; gState[q2] = st; }\n"
+    "      }\n"
+    "    }\n"
     "  }\n"
     "  acc_end(gi);\n"
     "}\n"
@@ -228,11 +247,22 @@ const char kHLSL[] =
     "  bool hand = ((gFlags & 128u) != 0u);\n"
     "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 5u >= n);\n"
     "  bool rest = (sd < n * 16u) || ((gFlags & 64u) != 0u);\n"
-    "  bool inside = (id.x < gMW && id.y < gMH);\n"
+    "  uint2 p = id.xy * gStep;\n"   // R450: per block
+    "  bool inside = (p.x < gMW && p.y < gMH);\n"
     "  if (hand && inside)\n"
     "  {\n"
-    "    if (sig) gOut[id.xy] = float2(0.0, 0.0);\n"
-    "    else if (rest && (gState[id.xy] & 2u) != 0u) gOut[id.xy] = float2(0.0, 0.0);\n"
+    "    bool z = sig || (rest && (gState[p] & 2u) != 0u);\n"
+    "    if (z)\n"
+    "    {\n"
+    "      for (uint by = 0u; by < gStep; ++by)\n"
+    "      {\n"
+    "        for (uint bx = 0u; bx < gStep; ++bx)\n"
+    "        {\n"
+    "          uint2 q2 = p + uint2(bx, by);\n"
+    "          if (q2.x < gMW && q2.y < gMH) gOut[q2] = float2(0.0, 0.0);\n"
+    "        }\n"
+    "      }\n"
+    "    }\n"
     "  }\n"
     "  if (sig && id.x == 0u && id.y == 0u)\n"
     "  {\n"
@@ -258,7 +288,7 @@ struct consts_t
     UINT mw, mh, W, H;
     float sx, sy, stat, alpha;
     UINT flags; float eps, dark, floor_;
-    float flat, pad1, pad2, pad3;
+    float flat; UINT step; float pad2, pad3;   // R450: step = the block side (1, 2 or 4 texels) this evaluate's kernels run on
 };
 static_assert(sizeof(consts_t) == CONSTS * 4u, "the kernel's constant block is 16 values");
 
@@ -346,6 +376,8 @@ std::atomic<unsigned long long> g_stop_f{0ull};
 bool g_guard = false;                 // the key
 bool g_motion_zero = false;           // R448 (MVecValidateMotion=1): the per-texel zeroing in motion too; absent = at rest only
 bool g_csv_on = false;                // MVecValidateCsv=1: the per-evaluate file (ours, on a test rig); absent = the WAVE line only
+UINT g_cur_step = 1u;                 // R450: the block side this evaluate's kernels run on (1 / 2 / 4)
+unsigned long long g_step_n[3] = {};  // R450: evaluates at step 1 / 2 / 4 this arm, for the WAVE line
 const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
 unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
 unsigned g_guard_n = 0u; double g_guard_zero = 0.0, g_guard_ok = 0.0; unsigned g_guard_acc = 0u;   // the evidence, for the line
@@ -591,6 +623,7 @@ void release_all()
     g_mov_run = 0u; g_last_mov_f = 0ull; g_stop_n = 0u; g_stop_f.store(0ull, std::memory_order_relaxed);   // R444
     g_motion_zero = false;   // R448
     g_csv_on = false;
+    g_cur_step = 1u; g_step_n[0] = g_step_n[1] = g_step_n[2] = 0ull;   // R450
     g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
@@ -732,7 +765,7 @@ void say_wave(unsigned long long f)
                      "motion m %.2f px (clamped at 64); following explains %.2f of staying on the "
                      "followed texels, %.2f on the zeroed; ok-share per evaluate %.2f..%.2f, %u of %u consecutive pairs differ "
                      "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm, by the kernel %u frame(s) this window, "
-                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s. At rest, by evaluates since the stop (n, rho, phi, beta):",
+                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s; grid 1/2/4: %llu/%llu/%llu evaluates this arm. At rest, by evaluates since the stop (n, rho, phi, beta):",
                      f, g_win_n, (g_mode == 1) ? "as handed" : (g_mode == 2) ? ((g_guard && g_guard_down) ? "as handed, validation stood down" : "validated") : cand_name(g_cand),   // R445: the label said the calibrator's candidate in mode 2
                      (g_win_n != 0u) ? 100.0 * g_win_static / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_ok / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_zero / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_out / g_win_n : 0.0,
@@ -743,7 +776,8 @@ void say_wave(unsigned long long f)
                      (g_win_gain_n != 0u) ? g_win_gain_ok / g_win_gain_n : 0.0, (g_win_gain_n != 0u) ? g_win_gain_zero / g_win_gain_n : 0.0,
                      g_win_ok_min, g_win_ok_max, g_win_alt, g_win_pairs,
                      (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "",
-                     g_suspect_n, g_win_sig, g_win_whole, g_whole_n, g_stop_n, g_guard_n, g_guard_down ? " - DOWN NOW" : "");
+                     g_suspect_n, g_win_sig, g_win_whole, g_whole_n, g_stop_n, g_guard_n, g_guard_down ? " - DOWN NOW" : "",
+                     g_step_n[0], g_step_n[1], g_step_n[2]);
     for (int i = 0; i < 7 && w > 0 && (size_t)w + 80u < sizeof l; ++i)
     {
         const bin &b = g_bins[i];
@@ -893,7 +927,8 @@ bool arm(const arm_info &i)
              "(format %d) is tested against the pair of game frames the card holds - following the vector must explain this frame "
              "better than not moving; a vector under %.2f px is an exact zero; a texel that fails twice is zeroed until it passes. %s "
              "The wave (m, r, rho, phi, beta) goes to a [R440] WAVE line every %u evaluates (six times, then every 1800)%s; rest = "
-             "motion under %.2f px. It never holds a frame, takes no lock, rebuilds nothing.",
+             "motion under %.2f px. The test runs on 2x2 blocks at rest and 4x4 in motion (R450; every texel is handed its own "
+             "vector, the block decides). It never holds a frame, takes no lock, rebuilds nothing.",
              mode, g_mw, g_mh, (int)i.mv_fmt, (double)stat,
              (mode == 1) ? "1: measure only, the model is handed what it was."
              : (mode == 2) ? (g_guard ? (g_motion_zero ? "2: the model is handed the validated copy, zeroing in motion too (MVecValidateMotion=1); MVecValidateGuard=1 (R447): it stands down to the game's vectors when in motion the test zeroes most moving texels."
@@ -1005,13 +1040,21 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     c.dark = 0.10f;
     c.floor_ = 0.004f;          // one 8-bit step
     c.flat = 0.006f * 9.0f;     // R443: under a step and a half over the box, neither way says anything
+    // R450: the grid. The first evaluate (the state and the zero field are written) runs texel-exact; at rest, or
+    // when the evaluate before is not known, 2x2 blocks; in motion (the evaluate before at 4 px or more) 4x4 - in
+    // motion the handed copy is the game's vectors either way and the kernels only count. A finer grid than the
+    // state asks for is never a wrong answer, so the first frame after a stop runs coarse and the next one fine.
+    const UINT step = (!g_init_done) ? 1u : (have_a && g_prev_n != 0u && g_prev_m >= 4.0 && !prev_still) ? 4u : 2u;
+    c.step = step;
+    const UINT gx = ((g_mw + step - 1u) / step + 7u) / 8u, gy = ((g_mh + step - 1u) / step + 7u) / 8u;
+    g_cur_step = step; ++g_step_n[(step == 1u) ? 0 : (step == 2u) ? 1 : 2];
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
     cl->SetPipelineState(g_pso_pre);
     cl->SetComputeRoot32BitConstants(0, CONSTS, &c, 0);
     cl->SetComputeRootDescriptorTable(1, gpu_slot(set));
-    cl->Dispatch((g_mw + 7u) / 8u, (g_mh + 7u) / 8u, 1u);
+    cl->Dispatch(gx, gy, 1u);
     uav_barrier(cl, g_out);
     uav_barrier(cl, g_cnt);
     uav_barrier(cl, g_state);
@@ -1019,7 +1062,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     if (!g_init_done) uav_barrier(cl, g_zero);
     {   // R445 / R449: the landing reads PRE's count of this frame; same constants, same table; every evaluate
         cl->SetPipelineState(g_pso_land);
-        cl->Dispatch((g_mw + 7u) / 8u, (g_mh + 7u) / 8u, 1u);
+        cl->Dispatch(gx, gy, 1u);
         uav_barrier(cl, g_out);
         uav_barrier(cl, g_cnt);
     }
@@ -1071,13 +1114,14 @@ void post(ID3D12GraphicsCommandList *cl, ID3D12Resource *out, unsigned parity)
     c.stat = g_stat; c.alpha = 0.70f;
     c.flags = (g_cur.judged ? 2u : 0u) | (g_hdr ? 8u : 0u);
     c.eps = 0.004f * 9.0f; c.dark = 0.10f; c.floor_ = 0.004f; c.flat = 0.006f * 9.0f;
+    c.step = g_cur_step;   // R450: the grid PRE ran on this evaluate
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
     cl->SetPipelineState(g_pso_post);
     cl->SetComputeRoot32BitConstants(0, CONSTS, &c, 0);
     cl->SetComputeRootDescriptorTable(1, gpu_slot(set));
-    cl->Dispatch((g_mw + 7u) / 8u, (g_mh + 7u) / 8u, 1u);
+    cl->Dispatch(((g_mw + g_cur_step - 1u) / g_cur_step + 7u) / 8u, ((g_mh + g_cur_step - 1u) / g_cur_step + 7u) / 8u, 1u);   // R450
     uav_barrier(cl, g_cnt);
     uav_barrier(cl, g_lumn);
     uav_barrier(cl, g_state);
