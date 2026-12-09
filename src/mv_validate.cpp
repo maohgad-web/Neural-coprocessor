@@ -388,8 +388,26 @@ bool g_guard = false;                 // the key
 bool g_motion_zero = false;           // R448 (MVecValidateMotion=1): the per-texel zeroing in motion too; absent = at rest only
 bool g_csv_on = false;                // MVecValidateCsv=1: the per-evaluate file (ours, on a test rig); absent = the WAVE line only
 UINT g_cur_step = 1u;                 // R450: the block side this evaluate's kernels run on (1 / 2 / 4)
-double g_rest_es = 0.0; unsigned g_rest_es_n = 0u;   // R452: the picture's own change on still evaluates (running mean, box units); the floor
+double g_rest_es = 0.0; unsigned g_rest_es_n = 0u;   // R452/R453: the floor in use (box units) and how many still evaluates stand behind it
 const double LINE_MULT = 2.5;         // R452: a frame signs when its change is under this multiple of the floor (F2: garbage 1.0x, wild starts 4-7x)
+// R453: the floor is read per STILL EPISODE (a run of still evaluates; it counts from eight), and the median of the last three
+// episodes decides - a menu opened mid-game is one episode with a near-zero floor, and one outlier does not move a median of
+// three. While only the first episode exists its running mean is the floor, from eight evaluates on. FLOOR_MIN: a title whose
+// still frames do not change at all would give a floor of zero and a line nothing could pass; one 8-bit step over the box.
+const double FLOOR_MIN = 0.004 * 9.0;
+double g_ep_sum = 0.0; unsigned g_ep_n = 0u;          // the episode being measured
+double g_ep_floor[3] = {}; unsigned g_ep_count = 0u;  // the last three closed episodes (ring) and how many were ever closed
+void floor_refresh()
+{
+    double v[4]; unsigned k = (g_ep_count < 3u) ? g_ep_count : 3u;   // three closed and the open one
+    for (unsigned i = 0u; i < k; ++i) v[i] = g_ep_floor[i];
+    if (g_ep_n >= 8u) { v[k] = g_ep_sum / (double)g_ep_n; ++k; }   // the open episode counts once it has eight
+    if (k == 0u) { g_rest_es = 0.0; g_rest_es_n = 0u; return; }
+    for (unsigned i = 1u; i < k; ++i) for (unsigned j = i; j > 0u && v[j - 1u] > v[j]; --j) { const double t = v[j]; v[j] = v[j - 1u]; v[j - 1u] = t; }
+    double m = v[k / 2u];   // the upper median: with two episodes the higher one, so a menu beside a gameplay stop does not halve the floor
+    if (m < FLOOR_MIN) m = FLOOR_MIN;
+    g_rest_es = m; g_rest_es_n = 8u;   // the gate opens on the first episode's eighth evaluate, as before
+}
 unsigned long long g_step_n[3] = {};  // R450: evaluates at step 1 / 2 / 4 this arm, for the WAVE line
 const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
 unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
@@ -638,6 +656,7 @@ void release_all()
     g_csv_on = false;
     g_cur_step = 1u; g_step_n[0] = g_step_n[1] = g_step_n[2] = 0ull;   // R450
     g_rest_es = 0.0; g_rest_es_n = 0u;   // R452
+    g_ep_sum = 0.0; g_ep_n = 0u; g_ep_count = 0u; g_ep_floor[0] = g_ep_floor[1] = g_ep_floor[2] = 0.0;   // R453
     g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
@@ -779,7 +798,7 @@ void say_wave(unsigned long long f)
                      "motion m %.2f px (clamped at 64); following explains %.2f of staying on the "
                      "followed texels, %.2f on the zeroed; ok-share per evaluate %.2f..%.2f, %u of %u consecutive pairs differ "
                      "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm, by the kernel %u frame(s) this window, "
-                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s; grid 1/2/4: %llu/%llu/%llu evaluates this arm; the picture's change at rest %.3f (floor, %u still evaluates). At rest, by evaluates since the stop (n, rho, phi, beta):",
+                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s; grid 1/2/4: %llu/%llu/%llu evaluates this arm; the picture's change at rest %.3f (the floor; %u still episode(s) closed, %u evaluates in the open one). At rest, by evaluates since the stop (n, rho, phi, beta):",
                      f, g_win_n, (g_mode == 1) ? "as handed" : (g_mode == 2) ? ((g_guard && g_guard_down) ? "as handed, validation stood down" : "validated") : cand_name(g_cand),   // R445: the label said the calibrator's candidate in mode 2
                      (g_win_n != 0u) ? 100.0 * g_win_static / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_ok / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_zero / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_out / g_win_n : 0.0,
@@ -791,7 +810,7 @@ void say_wave(unsigned long long f)
                      g_win_ok_min, g_win_ok_max, g_win_alt, g_win_pairs,
                      (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "",
                      g_suspect_n, g_win_sig, g_win_whole, g_whole_n, g_stop_n, g_guard_n, g_guard_down ? " - DOWN NOW" : "",
-                     g_step_n[0], g_step_n[1], g_step_n[2], g_rest_es, g_rest_es_n);
+                     g_step_n[0], g_step_n[1], g_step_n[2], g_rest_es, g_ep_count, g_ep_n);
     for (int i = 0; i < 7 && w > 0 && (size_t)w + 80u < sizeof l; ++i)
     {
         const bin &b = g_bins[i];
@@ -1171,9 +1190,15 @@ void collect()
     r.n_sig = cnt[22]; r.n_whole = cnt[23];   // R445
     r.es_mean = (cnt[25] != 0u) ? (double)cnt[24] / 64.0 / (double)cnt[25] : 0.0;   // R451
     if (r.n != 0u && cnt[25] != 0u && r.n_static * 10u >= r.n * 9u && r.m < 1.0)
-    {   // R452: a still evaluate measures the floor (running mean over the last ~64, so a scene change moves it)
-        const double w = (g_rest_es_n < 64u) ? 1.0 / (double)(g_rest_es_n + 1u) : 1.0 / 64.0;
-        g_rest_es += (r.es_mean - g_rest_es) * w; ++g_rest_es_n;
+    {   // R453: a still evaluate adds to the open episode
+        g_ep_sum += r.es_mean; ++g_ep_n;
+        floor_refresh();
+    }
+    else if (g_ep_n != 0u)
+    {   // the episode closed: it counts if it had eight evaluates; the ring keeps the last three
+        if (g_ep_n >= 8u) { g_ep_floor[g_ep_count % 3u] = g_ep_sum / (double)g_ep_n; ++g_ep_count; }
+        g_ep_sum = 0.0; g_ep_n = 0u;
+        floor_refresh();
     }
     if (r.n_whole != 0u) ++g_whole_n;
     r.m = (r.n != 0u) ? (double)cnt[4] / 4.0 / (double)r.n : 0.0;   // R449: counter 4 is sum of min(|d|,64) x 4
