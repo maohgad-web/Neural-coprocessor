@@ -248,12 +248,13 @@ const char kHLSL[] =
     "  bool hand = ((gFlags & 128u) != 0u);\n"
     // R451: a wild start and a garbage frame look alike by their vectors (every texel moving, a share off-screen);
     // they differ in the picture: at a stop the game frame did not change from the one before (e_stay near zero),
-    // at a wild start it changed everywhere. The signature needs the mean e_stay over the tested blocks under two
-    // 8-bit steps over the 3x3 box (gEps is one).
+    // at a wild start it changed everywhere. Measured (F2, Cyberpunk PT): garbage frames 0.17-0.19 (the denoiser's
+    // own change at rest), wild starts 0.68-1.33, so the line is ten 8-bit steps over the 3x3 box (gEps is one):
+    // 0.36. The off-screen share is a tenth, not a fifth (F2: garbage frames at 15 %); the picture test discriminates.
     "  uint se = gCnt.Load(96u);\n"
     "  uint ne = gCnt.Load(100u);\n"
-    "  bool stillpic = (ne != 0u) && ((float)se < (float)ne * 2.0 * gEps * 64.0);\n"
-    "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 5u >= n) && stillpic;\n"
+    "  bool stillpic = (ne != 0u) && ((float)se < (float)ne * 10.0 * gEps * 64.0);\n"
+    "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 10u >= n) && stillpic;\n"
     "  bool rest = (sd < n * 16u) || ((gFlags & 64u) != 0u);\n"
     "  uint2 p = id.xy * gStep;\n"   // R450: per block
     "  bool inside = (p.x < gMW && p.y < gMH);\n"
@@ -1180,8 +1181,8 @@ void collect()
     // under 1 px) and this one, the very next game frame, has every texel moving with a fifth of them leaving the frame.
     // No camera does that. Counted, said, and offered to gpu1_context (tail_suspect) for the R442 guard.
     if (r.n != 0u && g_prev_n != 0u && r.elapsed == 1u && r.f == g_prev_f + 1ull &&
-        g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 5u >= r.n &&
-        r.es_mean < 2.0 * 0.004 * 9.0)   // R451: and the picture itself did not change
+        g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 10u >= r.n &&
+        r.es_mean < 10.0 * 0.004 * 9.0)   // R451: and the picture itself did not change (under 0.36; F2: garbage 0.17-0.19, wild starts 0.68+)
     {
         ++g_suspect_n; g_suspect_f = r.f;
         g_suspect.store(true, std::memory_order_release);
