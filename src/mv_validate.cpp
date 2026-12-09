@@ -42,7 +42,7 @@ const char kHLSL[] =
     "  uint  gMW;   uint  gMH;    uint  gW;     uint  gH;\n"
     "  float gSx;   float gSy;    float gStat;  float gAlpha;\n"
     "  uint  gFlags; float gEps;  float gDark;  float gFloor;\n"
-    "  float gFlat;  uint  gStep; float gPad2;  float gPad3;\n"
+    "  float gFlat;  uint  gStep; float gLine;  float gPad3;\n"
     "};\n"
     "Texture2D<float4>   gT0    : register(t0);\n"
     "Texture2D<float4>   gT1    : register(t1);\n"
@@ -159,7 +159,7 @@ const char kHLSL[] =
     "    if (dl > 64.0) add(20u, 1u);\n"
     "    if (dl > 512.0) add(21u, 1u);\n"
     "    add(4u, dq);\n"
-    "    if (cls != 1u && cls != 4u) { add(24u, (uint)(es * 64.0 + 0.5)); add(25u, 1u); }\n"   // R451: did the PICTURE change here
+    "    if (cls != 4u) { add(24u, (uint)(es * 64.0 + 0.5)); add(25u, 1u); }\n"   // R451/R452: the picture's own change, statics included (the still frames measure the floor)
     "    if (cls == 0u || cls == 2u)\n"
     "    {\n"
     "      add(5u, (uint)(es * 64.0 + 0.5));\n"
@@ -248,12 +248,13 @@ const char kHLSL[] =
     "  bool hand = ((gFlags & 128u) != 0u);\n"
     // R451: a wild start and a garbage frame look alike by their vectors (every texel moving, a share off-screen);
     // they differ in the picture: at a stop the game frame did not change from the one before (e_stay near zero),
-    // at a wild start it changed everywhere. Measured (F2, Cyberpunk PT): garbage frames 0.17-0.19 (the denoiser's
-    // own change at rest), wild starts 0.68-1.33, so the line is ten 8-bit steps over the 3x3 box (gEps is one):
-    // 0.36. The off-screen share is a tenth, not a fifth (F2: garbage frames at 15 %); the picture test discriminates.
+    // at a wild start it changed everywhere. R452: no absolute line - the CPU keeps the picture's own change at REST
+    // (the still evaluates, measured live on this rig and title: the denoiser's floor, whatever it is here) and hands
+    // gLine = that floor x 2.5 in the counter's units; the frame signs only under it. F2 (Cyberpunk PT): garbage frames
+    // at 1.0x the floor, wild starts at 4-7x. gLine 0 = no floor measured yet: nothing signs. Off-screen share: a tenth.
     "  uint se = gCnt.Load(96u);\n"
     "  uint ne = gCnt.Load(100u);\n"
-    "  bool stillpic = (ne != 0u) && ((float)se < (float)ne * 10.0 * gEps * 64.0);\n"
+    "  bool stillpic = (ne != 0u) && (gLine > 0.0) && ((float)se < (float)ne * gLine);\n"
     "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 10u >= n) && stillpic;\n"
     "  bool rest = (sd < n * 16u) || ((gFlags & 64u) != 0u);\n"
     "  uint2 p = id.xy * gStep;\n"   // R450: per block
@@ -297,7 +298,7 @@ struct consts_t
     UINT mw, mh, W, H;
     float sx, sy, stat, alpha;
     UINT flags; float eps, dark, floor_;
-    float flat; UINT step; float pad2, pad3;   // R450: step = the block side (1, 2 or 4 texels) this evaluate's kernels run on
+    float flat; UINT step; float line, pad3;   // R450: step = the block side (1, 2 or 4 texels); R452: line = the picture gate (rest floor x 2.5, counter units)
 };
 static_assert(sizeof(consts_t) == CONSTS * 4u, "the kernel's constant block is 16 values");
 
@@ -387,6 +388,8 @@ bool g_guard = false;                 // the key
 bool g_motion_zero = false;           // R448 (MVecValidateMotion=1): the per-texel zeroing in motion too; absent = at rest only
 bool g_csv_on = false;                // MVecValidateCsv=1: the per-evaluate file (ours, on a test rig); absent = the WAVE line only
 UINT g_cur_step = 1u;                 // R450: the block side this evaluate's kernels run on (1 / 2 / 4)
+double g_rest_es = 0.0; unsigned g_rest_es_n = 0u;   // R452: the picture's own change on still evaluates (running mean, box units); the floor
+const double LINE_MULT = 2.5;         // R452: a frame signs when its change is under this multiple of the floor (F2: garbage 1.0x, wild starts 4-7x)
 unsigned long long g_step_n[3] = {};  // R450: evaluates at step 1 / 2 / 4 this arm, for the WAVE line
 const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
 unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
@@ -634,6 +637,7 @@ void release_all()
     g_motion_zero = false;   // R448
     g_csv_on = false;
     g_cur_step = 1u; g_step_n[0] = g_step_n[1] = g_step_n[2] = 0ull;   // R450
+    g_rest_es = 0.0; g_rest_es_n = 0u;   // R452
     g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
@@ -759,7 +763,7 @@ void csv_open()
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu\\mgpu_wave_%04u%02u%02u_%02u%02u%02u.csv", dir,
                  (unsigned)st.wYear, (unsigned)st.wMonth, (unsigned)st.wDay, (unsigned)st.wHour, (unsigned)st.wMinute, (unsigned)st.wSecond);
     if (_wfopen_s(&g_csv, path, L"wb") != 0) { g_csv = nullptr; return; }
-    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512,sig,whole,es_mean\n");
+    fprintf(g_csv, "eval,frame,elapsed,handed,m,r,static,ok,zeroed,out,gain_ok,gain_zero,rho,phi,beta,rho_mov,n_rest,n_mov,flat,d_over8,d_over64,d_over512,sig,whole,es_mean,es_rest\n");
 }
 
 const char *cand_name(unsigned c) { return (c == 0u) ? "as handed" : (c == 1u) ? "validated" : "the zero field"; }
@@ -775,7 +779,7 @@ void say_wave(unsigned long long f)
                      "motion m %.2f px (clamped at 64); following explains %.2f of staying on the "
                      "followed texels, %.2f on the zeroed; ok-share per evaluate %.2f..%.2f, %u of %u consecutive pairs differ "
                      "by more than 0.30%s; not-this-frame's signature seen %u time(s) this arm, by the kernel %u frame(s) this window, "
-                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s; grid 1/2/4: %llu/%llu/%llu evaluates this arm. At rest, by evaluates since the stop (n, rho, phi, beta):",
+                     "%u handed the zero field whole (%u this arm); stops after a wild move %u this arm; validation stood down %u time(s)%s; grid 1/2/4: %llu/%llu/%llu evaluates this arm; the picture's change at rest %.3f (floor, %u still evaluates). At rest, by evaluates since the stop (n, rho, phi, beta):",
                      f, g_win_n, (g_mode == 1) ? "as handed" : (g_mode == 2) ? ((g_guard && g_guard_down) ? "as handed, validation stood down" : "validated") : cand_name(g_cand),   // R445: the label said the calibrator's candidate in mode 2
                      (g_win_n != 0u) ? 100.0 * g_win_static / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_ok / g_win_n : 0.0,
                      (g_win_n != 0u) ? 100.0 * g_win_zero / g_win_n : 0.0, (g_win_n != 0u) ? 100.0 * g_win_out / g_win_n : 0.0,
@@ -787,7 +791,7 @@ void say_wave(unsigned long long f)
                      g_win_ok_min, g_win_ok_max, g_win_alt, g_win_pairs,
                      (g_win_pairs >= 20u && g_win_alt * 2u >= g_win_pairs) ? " - THE FIT ALTERNATES FROM ONE EVALUATE TO THE NEXT" : "",
                      g_suspect_n, g_win_sig, g_win_whole, g_whole_n, g_stop_n, g_guard_n, g_guard_down ? " - DOWN NOW" : "",
-                     g_step_n[0], g_step_n[1], g_step_n[2]);
+                     g_step_n[0], g_step_n[1], g_step_n[2], g_rest_es, g_rest_es_n);
     for (int i = 0; i < 7 && w > 0 && (size_t)w + 80u < sizeof l; ++i)
     {
         const bin &b = g_bins[i];
@@ -1056,6 +1060,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     // state asks for is never a wrong answer, so the first frame after a stop runs coarse and the next one fine.
     const UINT step = (!g_init_done) ? 1u : (have_a && g_prev_n != 0u && g_prev_m >= 4.0 && !prev_still) ? 4u : 2u;
     c.step = step;
+    c.line = (g_rest_es_n >= 8u) ? (float)(g_rest_es * LINE_MULT * 64.0) : 0.0f;   // R452: after eight still evaluates
     const UINT gx = ((g_mw + step - 1u) / step + 7u) / 8u, gy = ((g_mh + step - 1u) / step + 7u) / 8u;
     g_cur_step = step; ++g_step_n[(step == 1u) ? 0 : (step == 2u) ? 1 : 2];
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
@@ -1125,6 +1130,7 @@ void post(ID3D12GraphicsCommandList *cl, ID3D12Resource *out, unsigned parity)
     c.flags = (g_cur.judged ? 2u : 0u) | (g_hdr ? 8u : 0u);
     c.eps = 0.004f * 9.0f; c.dark = 0.10f; c.floor_ = 0.004f; c.flat = 0.006f * 9.0f;
     c.step = g_cur_step;   // R450: the grid PRE ran on this evaluate
+    c.line = 0.0f;
     ID3D12DescriptorHeap *heaps[1] = { g_heap };
     cl->SetDescriptorHeaps(1, heaps);
     cl->SetComputeRootSignature(g_rs);
@@ -1164,6 +1170,11 @@ void collect()
     r.n_flat = cnt[18]; r.n_d8 = cnt[19]; r.n_d64 = cnt[20]; r.n_d512 = cnt[21];   // R443
     r.n_sig = cnt[22]; r.n_whole = cnt[23];   // R445
     r.es_mean = (cnt[25] != 0u) ? (double)cnt[24] / 64.0 / (double)cnt[25] : 0.0;   // R451
+    if (r.n != 0u && cnt[25] != 0u && r.n_static * 10u >= r.n * 9u && r.m < 1.0)
+    {   // R452: a still evaluate measures the floor (running mean over the last ~64, so a scene change moves it)
+        const double w = (g_rest_es_n < 64u) ? 1.0 / (double)(g_rest_es_n + 1u) : 1.0 / 64.0;
+        g_rest_es += (r.es_mean - g_rest_es) * w; ++g_rest_es_n;
+    }
     if (r.n_whole != 0u) ++g_whole_n;
     r.m = (r.n != 0u) ? (double)cnt[4] / 4.0 / (double)r.n : 0.0;   // R449: counter 4 is sum of min(|d|,64) x 4
     r.gain_ok = (cnt[5] != 0u && r.n_ok != 0u) ? (double)cnt[6] / ((double)cnt[5] - (double)cnt[8] + 1.0) : 1.0;
@@ -1182,7 +1193,7 @@ void collect()
     // No camera does that. Counted, said, and offered to gpu1_context (tail_suspect) for the R442 guard.
     if (r.n != 0u && g_prev_n != 0u && r.elapsed == 1u && r.f == g_prev_f + 1ull &&
         g_prev_static >= 0.90 && g_prev_m < 1.0 && r.n_static * 100u < r.n && r.n_out * 10u >= r.n &&
-        r.es_mean < 10.0 * 0.004 * 9.0)   // R451: and the picture itself did not change (under 0.36; F2: garbage 0.17-0.19, wild starts 0.68+)
+        g_rest_es_n >= 8u && r.es_mean < g_rest_es * LINE_MULT)   // R451/R452: and the picture changed no more than it does at rest here
     {
         ++g_suspect_n; g_suspect_f = r.f;
         g_suspect.store(true, std::memory_order_release);
@@ -1211,14 +1222,14 @@ void collect()
     // the file
     if (g_csv != nullptr)
     {
-        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f,%u,%u,%.4f\n",
+        fprintf(g_csv, "%llu,%llu,%u,%u,%.3f,%u,%.4f,%.4f,%.4f,%.4f,%.3f,%.3f,%.4f,%.4f,%.2f,%.5f,%u,%u,%.4f,%.4f,%.4f,%.4f,%u,%u,%.4f,%.4f\n",
                 g_evals, r.f, r.elapsed, r.cand, r.m, r.r,
                 (r.n != 0u) ? (double)r.n_static / r.n : 0.0, (r.n != 0u) ? (double)r.n_ok / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_zero / r.n : 0.0, (r.n != 0u) ? (double)r.n_out / r.n : 0.0,
                 r.gain_ok, r.gain_zero, r.rho, r.phi, r.beta, r.rho_mov, r.n_rest, r.n_mov,
                 (r.n != 0u) ? (double)r.n_flat / r.n : 0.0, (r.n != 0u) ? (double)r.n_d8 / r.n : 0.0,
                 (r.n != 0u) ? (double)r.n_d64 / r.n : 0.0, (r.n != 0u) ? (double)r.n_d512 / r.n : 0.0,
-                r.n_sig, r.n_whole, r.es_mean);
+                r.n_sig, r.n_whole, r.es_mean, g_rest_es);
         if ((++g_csv_rows % 60u) == 0u) fflush(g_csv);
     }
     // the window
