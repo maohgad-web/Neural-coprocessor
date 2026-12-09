@@ -127,14 +127,15 @@ const char kHLSL[] =
     "      if ((st & 2u) != 0u) { cls = 2u; outv = float2(0.0, 0.0); }\n"
     "      else { cls = 0u; st |= 8u; }\n"
     "    }\n"
-    // R448: in motion (flag 64: the evaluate before moved) a failed texel is counted as zeroed - the wave and the
-    // CSV read as before - but handed as the game gave it: a zero on a texel that moved tells the model it stood
-    // still and the model trails history onto it; the game's wrong vector the model's own history check rejects.
-    // At rest the zeroing stands (the partial garbage of a still frame); R445 takes a whole frame regardless.
-    "    if (cls == 2u && (gFlags & 64u) != 0u) outv = v;\n"
+    // R448 / R449: a failed texel is counted as zeroed (the wave and the CSV read as before) but PRE writes it
+    // through; CS_Land zeroes it after this frame's own count says the picture is at rest (R449: the decision was
+    // the evaluate before's in R448, which left one frame of zeros at every start of motion - SK3). In motion the
+    // game's vector is handed: a zero on a texel that moved tells the model it stood still and it trails history
+    // onto it; the game's wrong vector the model's own history check rejects. State bit 2 marks it for LAND.
+    "    if (cls == 2u) outv = v;\n"
     "    gOut[p] = outv;\n"
     "    gState[p] = st;\n"
-    "    uint dq = (uint)(min(dl, 64.0) * 16.0 + 0.5);\n"
+    "    uint dq = (uint)(min(dl, 64.0) * 4.0 + 0.5);\n"
     "    add(0u, 1u);\n"
     "    if (cls == 1u) add(1u, 1u);\n"
     "    if (cls == 0u) add(2u, 1u);\n"
@@ -209,21 +210,34 @@ const char kHLSL[] =
     // is handed anything), the texture is not this frame's: the validated copy becomes the zero field whole,
     // off-screen texels included (flag 32 = this evaluate hands the validated copy). Counter 22 = the signature
     // fired, 23 = the frame was zeroed whole. No flag 16: the kernel is a no-op.
+    // R449: LAND runs on every evaluate that hands the validated copy (flag 128), after PRE's count of THIS frame:
+    //   whole  - flag 16 (the evaluate before was still) and the signature (static < 1 %, out >= 20 %): the zero field
+    //            over the whole copy (R445);
+    //   rest   - the frame's mean |d| under 4 px (counter 4 is sum of min(|d|,64) x 16), or flag 64 (zero in motion
+    //            too, MVecValidateMotion=1): the texels PRE marked failed (state bit 2) are zeroed;
+    //   else   - the copy stays as PRE wrote it: the game's vectors with the statics at exact zero.
+    // Counter 22 = the signature fired, 23 = zeroed whole. Flag 128 clear (mode 1, or stood down): counters only.
     "[numthreads(8, 8, 1)]\n"
     "void CS_Land(uint3 id : SV_DispatchThreadID)\n"
     "{\n"
-    "  if ((gFlags & 16u) == 0u) return;\n"
     "  uint n = gCnt.Load(0u);\n"
+    "  if (n == 0u) return;\n"
     "  uint ns = gCnt.Load(4u);\n"
     "  uint no = gCnt.Load(36u);\n"
-    "  bool sig = (n != 0u) && (ns * 100u < n) && (no * 5u >= n);\n"
-    "  if (!sig) return;\n"
-    "  bool whole = ((gFlags & 32u) != 0u);\n"
-    "  if (whole && id.x < gMW && id.y < gMH) gOut[id.xy] = float2(0.0, 0.0);\n"
-    "  if (id.x == 0u && id.y == 0u)\n"
+    "  uint sd = gCnt.Load(16u);\n"
+    "  bool hand = ((gFlags & 128u) != 0u);\n"
+    "  bool sig = ((gFlags & 16u) != 0u) && (ns * 100u < n) && (no * 5u >= n);\n"
+    "  bool rest = (sd < n * 16u) || ((gFlags & 64u) != 0u);\n"
+    "  bool inside = (id.x < gMW && id.y < gMH);\n"
+    "  if (hand && inside)\n"
+    "  {\n"
+    "    if (sig) gOut[id.xy] = float2(0.0, 0.0);\n"
+    "    else if (rest && (gState[id.xy] & 2u) != 0u) gOut[id.xy] = float2(0.0, 0.0);\n"
+    "  }\n"
+    "  if (sig && id.x == 0u && id.y == 0u)\n"
     "  {\n"
     "    gCnt.InterlockedAdd(88u, 1u);\n"
-    "    if (whole) gCnt.InterlockedAdd(92u, 1u);\n"
+    "    if (hand) gCnt.InterlockedAdd(92u, 1u);\n"
     "  }\n"
     "}\n";
 
@@ -331,6 +345,7 @@ std::atomic<unsigned long long> g_stop_f{0ull};
 // pass rebuild. Off: as built.
 bool g_guard = false;                 // the key
 bool g_motion_zero = false;           // R448 (MVecValidateMotion=1): the per-texel zeroing in motion too; absent = at rest only
+bool g_csv_on = false;                // MVecValidateCsv=1: the per-evaluate file (ours, on a test rig); absent = the WAVE line only
 const double GUARD_MOVE = 4.0; const unsigned GUARD_N = 90u; const unsigned long long GUARD_REJUDGE = 18000ull;
 unsigned g_guard_run = 0u; bool g_guard_down = false; unsigned long long g_guard_until = 0ull;
 unsigned g_guard_n = 0u; double g_guard_zero = 0.0, g_guard_ok = 0.0; unsigned g_guard_acc = 0u;   // the evidence, for the line
@@ -367,9 +382,9 @@ bool module_dir(wchar_t *path, size_t n)
     return true;
 }
 
-int read_keys(float &stat, float &rest, bool &guard, bool &motion)
+int read_keys(float &stat, float &rest, bool &guard, bool &motion, bool &csv)
 {
-    stat = 0.20f; rest = 0.50f; guard = false; motion = false;
+    stat = 0.20f; rest = 0.50f; guard = false; motion = false; csv = false;
     wchar_t dir[MAX_PATH], path[MAX_PATH];
     if (!module_dir(dir, MAX_PATH)) return 0;
     _snwprintf_s(path, MAX_PATH, _TRUNCATE, L"%lsmgpu.ini", dir);
@@ -392,6 +407,8 @@ int read_keys(float &stat, float &rest, bool &guard, bool &motion)
     if (v != nullptr && atoi(v) == 1) guard = true;
     v = mgpu::config::find(buf.data(), got, "MVecValidateMotion");  // R448
     if (v != nullptr && atoi(v) == 1) motion = true;
+    v = mgpu::config::find(buf.data(), got, "MVecValidateCsv");     // the file, off by default
+    if (v != nullptr && atoi(v) == 1) csv = true;
     return m;
 }
 
@@ -573,6 +590,7 @@ void release_all()
     g_win_sig = g_win_whole = g_whole_n = 0u;                                                   // R445
     g_mov_run = 0u; g_last_mov_f = 0ull; g_stop_n = 0u; g_stop_f.store(0ull, std::memory_order_relaxed);   // R444
     g_motion_zero = false;   // R448
+    g_csv_on = false;
     g_guard = false; g_guard_run = 0u; g_guard_down = false; g_guard_until = 0ull; g_guard_n = 0u; g_guard_zero = g_guard_ok = 0.0; g_guard_acc = 0u;   // R447
     g_cand = 0u; g_land_state = 0u; g_land_scored = g_land_held = 0u;
     for (int i = 0; i < 3; ++i) { g_land_phi[i] = g_land_rho[i] = 0.0; g_land_n[i] = 0u; }
@@ -838,8 +856,8 @@ void land_step(const rec &r)
 bool arm(const arm_info &i)
 {
     release_all();
-    float stat = 0.2f, rest = 0.5f; bool guard = false, motion = false;
-    const int mode = read_keys(stat, rest, guard, motion);
+    float stat = 0.2f, rest = 0.5f; bool guard = false, motion = false, csv = false;
+    const int mode = read_keys(stat, rest, guard, motion, csv);
     if (mode == 0) return false;   // key absent or 0: the module does not exist
     char l[1000];
     if (i.dev == nullptr || i.W < 64u || i.H < 64u || i.mw < 16u || i.mh < 16u)
@@ -867,13 +885,14 @@ bool arm(const arm_info &i)
     }
     g_mode = mode; g_stat = stat; g_rest = rest; g_guard = guard && (mode == 2);   // R447: mode 2 only
     g_motion_zero = motion;   // R448
-    csv_open();
+    g_csv_on = csv;
+    if (g_csv_on) csv_open();
     g_up.store(true, std::memory_order_release);
     snprintf(l, sizeof l,
              "[MGPU][R440] MVEC VALIDATE ON (MVecValidate=%d): on every evaluate with vectors each texel of the %ux%u vector texture "
              "(format %d) is tested against the pair of game frames the card holds - following the vector must explain this frame "
              "better than not moving; a vector under %.2f px is an exact zero; a texel that fails twice is zeroed until it passes. %s "
-             "The wave (m, r, rho, phi, beta) goes to mgpu\\mgpu_wave_*.csv per evaluate and to a [R440] WAVE line every %u; rest = "
+             "The wave (m, r, rho, phi, beta) goes to a [R440] WAVE line every %u evaluates (six times, then every 1800)%s; rest = "
              "motion under %.2f px. It never holds a frame, takes no lock, rebuilds nothing.",
              mode, g_mw, g_mh, (int)i.mv_fmt, (double)stat,
              (mode == 1) ? "1: measure only, the model is handed what it was."
@@ -882,7 +901,7 @@ bool arm(const arm_info &i)
                                        : (g_motion_zero ? "2: the model is handed the validated copy, zeroing in motion too (MVecValidateMotion=1)."
                                                        : "2: the model is handed the validated copy - zeroed per texel at rest, whole on a frame that is not this frame's, the game's own in motion (R448)."))
                            : "3: the calibrator - 'as handed', 'validated' and 'the zero field' are judged at rest, the steadiest is handed, it stops.",
-             WAVE_WIN, (double)rest);
+             WAVE_WIN, g_csv_on ? " and to mgpu\\mgpu_wave_*.csv per evaluate (MVecValidateCsv=1)" : "", (double)rest);
     mgpu::diag::info(l);
     return true;
 }
@@ -979,10 +998,9 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     if (!have_a && hand == 1u) hand = 0u;   // no frame before: nothing was validated; the game's vectors as they are
     // R445: the evaluate before was still and this is the very next game frame (its reading came in collect())
     const bool prev_still = have_a && el == 1u && g_prev_n != 0u && g_prev_f + 1ull == fr.f && g_prev_static >= 0.90 && g_prev_m < 1.0;
-    // R448: the evaluate before was in motion (its reading came in collect()); no per-texel zeroing on this one unless asked
-    const bool prev_moving = !g_motion_zero && have_a && g_prev_n != 0u && g_prev_m >= 4.0;
+    // R448 / R449: 64 = zero the failed texels in motion too (MVecValidateMotion=1); 128 = this evaluate hands the validated copy
     c.flags = (g_init_done ? 0u : 1u) | (have_a ? 2u : 0u) | (g_hdr ? 8u : 0u) | (prev_still ? 16u : 0u) | ((prev_still && hand == 1u) ? 32u : 0u) |
-              (prev_moving ? 64u : 0u);
+              (g_motion_zero ? 64u : 0u) | ((hand == 1u) ? 128u : 0u);
     c.eps = 0.004f * 9.0f;      // one 8-bit step over the 3x3 box
     c.dark = 0.10f;
     c.floor_ = 0.004f;          // one 8-bit step
@@ -999,8 +1017,7 @@ ID3D12Resource *pre(ID3D12GraphicsCommandList *cl, const pre_frame &fr)
     uav_barrier(cl, g_state);
     uav_barrier(cl, g_lumg[wr]);
     if (!g_init_done) uav_barrier(cl, g_zero);
-    if (prev_still)
-    {   // R445: the frame-level landing reads PRE's counters; same constants, same table
+    {   // R445 / R449: the landing reads PRE's count of this frame; same constants, same table; every evaluate
         cl->SetPipelineState(g_pso_land);
         cl->Dispatch((g_mw + 7u) / 8u, (g_mh + 7u) / 8u, 1u);
         uav_barrier(cl, g_out);
@@ -1093,7 +1110,7 @@ void collect()
     r.n_flat = cnt[18]; r.n_d8 = cnt[19]; r.n_d64 = cnt[20]; r.n_d512 = cnt[21];   // R443
     r.n_sig = cnt[22]; r.n_whole = cnt[23];   // R445
     if (r.n_whole != 0u) ++g_whole_n;
-    r.m = (r.n != 0u) ? (double)cnt[4] / 16.0 / (double)r.n : 0.0;
+    r.m = (r.n != 0u) ? (double)cnt[4] / 4.0 / (double)r.n : 0.0;   // R449: counter 4 is sum of min(|d|,64) x 4
     r.gain_ok = (cnt[5] != 0u && r.n_ok != 0u) ? (double)cnt[6] / ((double)cnt[5] - (double)cnt[8] + 1.0) : 1.0;
     r.gain_zero = (cnt[8] != 0u) ? (double)cnt[7] / ((double)cnt[8] + 1.0) : 1.0;
     r.n_rest = cnt[10]; r.n_flip = cnt[13]; r.n_dark = cnt[15]; r.n_mov = cnt[16];
@@ -1181,7 +1198,7 @@ void collect()
         }
         else if (r.n_mov != 0u) { ++g_mov.n; g_mov.rho += r.rho_mov; }
     }
-    if ((g_evals % WAVE_WIN) == 0ull) say_wave(r.f);
+    if (g_evals <= 6ull * WAVE_WIN ? (g_evals % WAVE_WIN) == 0ull : (g_evals % (6ull * WAVE_WIN)) == 0ull) say_wave(r.f);   // 300 x 6, then every 1800
     land_step(r);
     guard_step(r);   // R447
 }
