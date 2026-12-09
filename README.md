@@ -32,6 +32,24 @@ Turn it on in the panel, or edit `mgpu.ini` yourself. You can find example `mgpu
 
 * * *
 
+## New in 0.7.0
+
+**An optional release, and why it takes this shape.** I consider 0.6.0 stable. 0.7.0 exists for the strobe or flicker some people see with path tracing: the picture pulsing for a moment after a fast camera move, when the camera comes to rest. If 0.6.0 works for you, stay on it. The improvements I still want to make are not code defects: nothing is written wrong. They come from what each game hands the model, and how, and that is not something any documentation can tell me ahead of time for a given setup. Find the fault, fix it, ship, does not work for that, and I could not release changes for it without risking regressions everywhere else. The path I found is this: the bridge measures what it is handed, on your machine, with equations it evaluates every frame, and corrects only what it can prove is wrong. 0.7.0 is the first step of that, with the motion vectors: for each pixel, following the motion vector must explain this frame better than staying still - `|B(x) - A(x + v)| < 0.7 x |B(x) - A(x)|`, with `A` and `B` the two game frames and `v` the vector. A frame where every pixel fails that while the picture itself did not change is not this frame's, and the model is handed a still frame instead. It is the first release where the bridge runs a small GPU program of its own on the second card.
+
+**A check on the motion vectors before the model sees them.** The game hands DLSS a motion vector for every pixel. With path tracing on I could reproduce that for a frame or two after the camera stops, the vectors handed to the model are not that frame's. The bridge now tests the vectors on the second card against the two game frames it holds, every frame; a frame whose vectors are not its own is handed as a still frame. It calibrates itself from moments when the camera is still, so it needs a second or two of standing still in gameplay before it acts. It costs under 0.3 ms per frame on the second card at 1440p in my measurements, nothing measurable on the game's card, and nothing is read from the game's memory: it works on copies the bridge already receives. `MVecValidate=0` turns it off. The equations and the log line are in [`docs/EQUATIONS.md`](docs/EQUATIONS.md).
+
+**A guard for the end-of-frame vector copy.** 0.6.0 chose where to read the vectors once, early; on Cyberpunk 2077 that choice was wrong after the first fast camera move. The bridge now decides from gameplay frames and goes back to the safe copy when the check sees a frame that is not the frame's own. `MVecTailGuard=0` turns it off.
+
+**Titles where the check finds nothing stay as they were.** Resident Evil 4, DragonSword and Blood of the Dawnwalker: the vectors are left as they are. Skyrim Special Edition: the vectors the bridge finds do not describe the motion; the check sees that within two seconds and stands down to 0.6.0's behaviour, with one line in the log, `[R447]`.
+
+**Depth from a depth + stencil buffer** with `DepthSource` or `DepthContract` set: the depth plane is copied instead of refused.
+
+**Per-pass tuning keys and a Pass 2 box in the panel.** `SkinStrength2`, `ToneStrength2`, `StructureStrength2`, `Style2`, `AutoMask2`. Added as keys; not run this round.
+
+Take the new `mgpu.ini`.
+
+* * *
+
 ## New in 0.6.0
 
 **Improved camera responsiveness and even frame pacing.** The camera responds much faster, and frames are shown more evenly across all hardware even at lower framerates. Help the most on 60 Hz displays and  games like Elden ring that natively locks its frame rate to 60 FPS.
@@ -163,6 +181,10 @@ Also in 0.2.0:
 
 **0.5.1** - fixes washed-out HDR in games that turn HDR on after they start (`ChainColorSpace=auto`), and the version shown in the log.
 
+**0.6.0** - faster camera response and even frame pacing, stable DLSS Frame Generation 2x, Dynamic mode, a workaround for the path tracing flicker, VSync off by default. See New in 0.6.0.
+
+**0.7.0** - optional: a check on the motion vectors for the path tracing strobe or flicker, running on the second card; a guard for where the vectors are read; depth from depth + stencil buffers; per-pass tuning keys. See New in 0.7.0.
+
 * * *
 
 ## Performance Results
@@ -196,6 +218,17 @@ Also in 0.2.0:
 **Key Finding:** Moving neural post-processing to a second GPU restores 86% of available performance gains from upscaling, compared to 39% when running on the render card.
 
 * * *
+
+## Titles run on 0.7.0
+
+| Title | API | Notes |
+| --- | --- | --- |
+| Cyberpunk 2077 | DirectX 12 | path tracing on and off, Ray Reconstruction on and off |
+| Phantom Blade Zero | DirectX 12 | path tracing, Ray Reconstruction only, ray tracing only |
+| DragonSword Awakening | DirectX 12 | |
+| The Blood of Dawnwalker | DirectX 12 | |
+| Resident Evil 4 | DirectX 12 | no DLSS; bridge-found vectors |
+| Skyrim Special Edition | DirectX 11 | the check stands down |
 
 ## Titles run on 0.6.0
 
@@ -392,6 +425,13 @@ Two cables from two cards into one monitor was explored and did not reach anythi
 | `NRFrameFilter=0` | The frame-generation vector filter, in the panel's Experimental settings. Off in the shipped file since 0.3.1 |
 | `SFPath` | Absent by default, and absent is not off: the detector runs, the repair does not, and the add-on sets `1` itself if it sees the fault. `0` stops that. New in 0.2.5 |
 | `Frames=0` | Stop after this many frames. `0` runs until you quit. A bounded run is what prints a summary |
+| `MVecValidate=2` | The motion vector check on the second card. `2` hands the model the checked vectors (default). `1` measures only and writes a `[R440] WAVE` line to the log. `0` or absent: off, as 0.6.0. New in 0.7.0 |
+| `MVecValidateGuard=1` | With `MVecValidate=2`: the check stands down to the game's vectors on a title where it would zero most of the motion. On by default. New in 0.7.0 |
+| `MVecTailGuard=1` | The end-of-frame vector copy is chosen from gameplay frames and given up when the check sees a frame that is not the frame's own. On by default. `0` or absent: as 0.6.0. New in 0.7.0 |
+| `MVecValidateMotion` | Absent by default. `1` lets the check zero failed vectors in motion too; off, because a zero on a moving pixel makes the model trail. New in 0.7.0 |
+| `MVecValidateCsv` | Absent by default. `1` writes the check's reading per frame to `mgpu\mgpu_wave_*.csv`; for test rigs. New in 0.7.0 |
+| `ResidualGuides` | Absent by default. `1` or `2` changes the vectors and depth a Residual pass is handed. Discovery key, not run this round. New in 0.7.0 |
+| `SkinStrength2` etc. | `ToneStrength2`, `StructureStrength2`, `Style2`, `AutoMask2`: the second pass's own tuning, also in the panel's Pass 2 box. Absent: the pass uses the shared values. New in 0.7.0 |
 
 Keys contributed by others (`NRScale`, `PanelOverPicture`, the R300 keys and more) are listed in [`docs/CONTRIBUTED_KEYS.md`](docs/CONTRIBUTED_KEYS.md). All are off until set.
 
